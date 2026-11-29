@@ -330,6 +330,30 @@ class EmbeddingCache:
 
         return results
     
+    def estimate_embedding_count(self, pipeline_hash, embedding_name):
+        """Count cache filenames for progress estimates, without opening NPZs.
+
+        The regular corpus scan still validates identities and contents.
+        External cache changes may make this estimate stale.
+        """
+        directory = (self.root_directory
+                     / self._cache_hash_directory_name(pipeline_hash)
+                     / self._safe_filename(embedding_name))
+        if not directory.is_dir():
+            return 0
+        # Unsorted directory enumeration: no need to allocate or sort paths.
+        # Match the same visible NPZ names as the real corpus iterator.
+        count = 0
+        with os.scandir(directory) as recordings:
+            for recording in recordings:
+                if not recording.is_dir():
+                    continue
+                with os.scandir(recording.path) as entries:
+                    count += sum(1 for entry in entries
+                                 if not entry.name.startswith('.')
+                                 and entry.name.endswith('.npz'))
+        return count
+
     def iter_embedding_refs(
         self,
         pipeline_hash,

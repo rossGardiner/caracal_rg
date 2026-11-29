@@ -64,6 +64,9 @@ class ActiveLearningClassifierDefinition:
     active_learning_parameters: ActiveLearningParameters = ActiveLearningParameters()
     labels: tuple[LabelledEmbedding, ...] = ()
     imported_examples: tuple[ImportedPositiveExamples, ...] = ()
+    # Retain previous weights as a training starting point, but do not use
+    # them for new detections until the current labels have been fitted.
+    weights_stale: bool = False
 
     def __post_init__(self):
         classifier_id = str(self.classifier_id).strip()
@@ -93,6 +96,8 @@ class ActiveLearningClassifierDefinition:
                 "active_learning_parameters must be ActiveLearningParameters"
             )
 
+        if not isinstance(self.weights_stale, bool):
+            raise TypeError("weights_stale must be a boolean")
         labels = tuple(self.labels)
         if not all(isinstance(item, LabelledEmbedding) for item in labels):
             raise TypeError("labels must contain LabelledEmbedding objects")
@@ -248,6 +253,7 @@ class ActiveLearningClassifierDefinition:
             ),
             "labels": [item.to_dict() for item in self.labels],
             "imported_examples": [item.to_dict() for item in self.imported_examples],
+            "weights_stale": self.weights_stale,
         }
 
     @classmethod
@@ -289,6 +295,7 @@ class ActiveLearningClassifierDefinition:
                 active_learning_parameters=active_learning_parameters,
                 labels=labels,
                 imported_examples=tuple(ImportedPositiveExamples.from_dict(item) for item in payload.get("imported_examples", [])),
+                weights_stale=payload.get("weights_stale", False),
             )
         except (KeyError, TypeError, ValueError) as exc:
             raise ValueError("Invalid classifier definition") from exc

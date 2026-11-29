@@ -31,6 +31,8 @@ class ReviewReason(Enum):
 class ActiveLearningStage(Enum):
     """Coarse stages reported while one active-learning round is running."""
 
+    COUNTING = "Checking existing embeddings…"
+    LOADING_LABELS = "Prepare training data"
     SAMPLING_NEGATIVES = "Sampling bootstrap negatives"
     TRAINING = "Training classifier"
     SCORING = "Scoring corpus"
@@ -40,9 +42,8 @@ class ActiveLearningStage(Enum):
 class ActiveLearningProgress:
     """Progress heartbeat for one synchronous active-learning round.
 
-    ``total`` is only supplied when the operation has a cheap, meaningful
-    total (classifier epochs).  Corpus scans deliberately remain indeterminate
-    so reporting progress never causes a second full scan just to count items.
+    ``total`` is an epoch count or a cheap filename-based corpus estimate.
+    Unknown totals remain indeterminate; no extra vector reads are needed.
     """
 
     stage: ActiveLearningStage
@@ -133,9 +134,9 @@ class ReviewCandidate:
 
 @dataclass(frozen=True)
 class ActiveLearningRoundResult:
-    """Result of one train, score, and candidate-selection round."""
+    """Result of one round; training is None for a score-only round."""
 
-    training: BinaryClassifierTrainingResult
+    training: Optional[BinaryClassifierTrainingResult]
     bootstrap_negative_refs: tuple[EmbeddingRef, ...]
     review_queue: tuple[ReviewCandidate, ...]
     scored_unlabelled_count: int
@@ -238,6 +239,8 @@ class ActiveLearner:
     def run_round(self, progress_callback=None):
         """Train from current labels and produce a fresh review queue.
 
+        A fitted head can also produce a review queue without positive labels.
+
         ``progress_callback`` is optional and receives
         :class:`ActiveLearningProgress` values.  It is intentionally a plain
         callable rather than a Qt signal so this domain service remains usable
@@ -245,6 +248,25 @@ class ActiveLearner:
         """
 
         positive_refs = tuple(sorted(self.positive_refs))
+        total = None
+        if progress_callback is not None and (self.positive_count or self.classifier.is_fitted):
+            self._emit_progress(progress_callback, ActiveLearningStage.COUNTING, completed=0)
+            try:
+                total = self.corpus.estimate_count() or None
+            except OSError:
+                # Progress estimates must not make an otherwise valid round fail.
+                pass
+        if not self.positive_count and self.classifier.is_fitted:
+            # A pretrained head can propose examples before any positive labels
+            # exist. No pseudo-labels, optimisation or weight writes are needed.
+            review_queue, scored_count = self._score_corpus(progress_callback, total=total)
+            self._last_result = ActiveLearningRoundResult(
+                training=None,
+                bootstrap_negative_refs=(),
+                review_queue=review_queue,
+                scored_unlabelled_count=scored_count,
+            )
+            return self._last_result
         if not self.positive_count:
             raise RuntimeError(
                 "At least one positive embedding is required before "
@@ -254,7 +276,9 @@ class ActiveLearner:
         negative_refs, bootstrap_batch = self._training_negatives(
             positive_count=self.positive_count,
             progress_callback=progress_callback,
+            total=total,
         )
+        self._emit_progress(progress_callback, ActiveLearningStage.LOADING_LABELS, completed=0)
         positive_batch = self.corpus.load_refs(positive_refs)
         matrices = [positive_batch.vectors] if positive_refs else []
         matrices.extend(item.vectors() for item in self.imported_examples)
@@ -287,7 +311,7 @@ class ActiveLearner:
             ),
         )
         review_queue, scored_count = self._score_corpus(
-            progress_callback=progress_callback
+            progress_callback=progress_callback, total=total,
         )
 
         self._last_result = ActiveLearningRoundResult(
@@ -298,7 +322,7 @@ class ActiveLearner:
         )
         return self._last_result
 
-    def _training_negatives(self, positive_count, progress_callback=None):
+    def _training_negatives(self, positive_count, progress_callback=None, *, total=None):
         desired_count = (
             positive_count
             * self.classifier.parameters.negative_to_positive_ratio
@@ -315,7 +339,7 @@ class ActiveLearner:
             self._emit_progress(
                 progress_callback,
                 ActiveLearningStage.SAMPLING_NEGATIVES,
-                completed=0,
+                completed=0, total=total,
             )
 
         bootstrap_batch = self.corpus.sample(
@@ -328,20 +352,20 @@ class ActiveLearner:
                 else lambda scanned: self._emit_progress(
                     progress_callback,
                     ActiveLearningStage.SAMPLING_NEGATIVES,
-                    completed=scanned,
+                    completed=scanned, total=total if total and scanned <= total else None,
                 )
             ),
         )
         return tuple(human_refs), bootstrap_batch
 
-    def _score_corpus(self, progress_callback=None):
+    def _score_corpus(self, progress_callback=None, *, total=None):
         selector = _ReviewSelector(self.parameters)
         labelled = self.labelled_refs
 
         self._emit_progress(
             progress_callback,
             ActiveLearningStage.SCORING,
-            completed=0,
+            completed=0, total=total,
         )
 
         for batch in self.corpus.iter_batches(
@@ -349,7 +373,7 @@ class ActiveLearner:
             progress_callback=lambda scanned: self._emit_progress(
                 progress_callback,
                 ActiveLearningStage.SCORING,
-                completed=scanned,
+                completed=scanned, total=total if total and scanned <= total else None,
             ),
         ):
             probabilities = self.classifier.predict_proba(batch.vectors)

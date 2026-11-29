@@ -103,7 +103,7 @@ class ActiveLearningClassifierStore:
         )
 
     def has_model_state(self, classifier_id: str) -> bool:
-        """Cheap readiness check; labelling deletes the previous fitted state."""
+        """Check for persisted weights; the definition records whether they are stale."""
         return self._model_path(classifier_id).is_file()
 
     def model_state_signature(self, classifier_id: str):

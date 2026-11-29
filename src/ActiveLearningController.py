@@ -97,6 +97,8 @@ class ActiveLearningController(QObject):
 
         self.view.classifier_selected.connect(self.select_classifier)
         self.view.new_classifier_requested.connect(self.new_classifier)
+        self.view.add_pretrained_requested.connect(self.add_pretrained_classifier)
+        self.view.export_classifier_requested.connect(self.export_shared_classifier)
         self.view.configure_classifier_requested.connect(self.configure_selected_classifier)
         self.view.delete_classifier_requested.connect(self.delete_selected_classifier)
         self.view.pipeline_selected.connect(self.select_pipeline)
@@ -219,13 +221,116 @@ class ActiveLearningController(QObject):
         self.refresh_view()
         return True
 
+    def _shared_pipeline_space(self, definition):
+        pipeline = self.pipeline_factory.build(definition, metadata_only=True)
+        creator = pipeline.get_link(EmbeddingsCreator)
+        if creator.get_config_hash() != pipeline.get_config_hash():
+            raise ValueError("Embedding creator must be the final hash-affecting stage")
+        return EmbeddingSpaceKey(creator.get_config_hash(), creator.embedding_name)
+
+    def add_shared_model(self, directory, pipeline_name, *, name=None):
+        """Copy a library head into the project and bind to its local corpus."""
+        from src.ModelLibrary import ModelLibrary, pipeline_signature
+        from src.BinaryEmbeddingClassifier import BinaryClassifierParameters
+        definition = self._definitions[pipeline_name]
+        data, state = ModelLibrary.load(directory)
+        if data['pipeline'] != pipeline_signature(definition, self.pipeline_factory):
+            raise ValueError('Incompatible embedding pipeline')
+        name = data['name'] if name is None else name.strip()
+        if any(item.name == name for item in self.model.classifier_definitions):
+            raise FileExistsError(name)
+        item = replace(ActiveLearningClassifierDefinition.create(name),
+                       classifier_parameters=BinaryClassifierParameters(hidden_dimension=data['hidden_dimension']))
+        item = item.with_binding(pipeline_name=pipeline_name, embedding_space=self._shared_pipeline_space(definition))
+        # Save weights first; publish only once both project writes succeed.
+        self.classifier_store.save_model_state(item.classifier_id, state)
+        try:
+            self.classifier_store.save(self.model.classifier_definitions + (item,))
+        except Exception:
+            self.classifier_store.delete_model_state(item.classifier_id)
+            raise
+        self._invalidate_pending_prepare()
+        self._invalidate_pending_round()
+        self.model.add_classifier(item)
+        self.refresh_view()
+        return item
+
+    @Slot()
+    def add_pretrained_classifier(self, pipeline_name=None):
+        from PySide6.QtWidgets import QInputDialog, QMessageBox
+        from src.ModelLibrary import ModelLibrary, pipeline_signature
+        from src.ModelLibraryDialog import ModelLibraryDialog
+        from src import ModelLibraryText as Text
+        from src.ErrorDialogs import show_error
+        if self.model.round_running or self.model.status is ActiveLearningStatus.PREPARING:
+            return None
+        if pipeline_name is None:
+            names = list(self._definitions)
+            if not names:
+                QMessageBox.information(self.view, Text.LIBRARY, "Select an embedding pipeline before importing audio.")
+                return None
+            index = names.index(self.model.selected_pipeline_name) if self.model.selected_pipeline_name in names else 0
+            pipeline_name, ok = QInputDialog.getItem(self.view, Text.LIBRARY, "Select training pipeline…", names, index, False)
+            if not ok:
+                return None
+        try:
+            library = ModelLibrary()
+            library.seed_bundled_models()
+            signature = pipeline_signature(self._definitions[pipeline_name], self.pipeline_factory)
+            dialog = ModelLibraryDialog(library, signature, self.view)
+            if not dialog.exec():
+                return None
+            data, _ = library.load(dialog.selected_directory)
+            existing = tuple(item.name for item in self.model.classifier_definitions)
+            name = self.view.prompt_new_classifier_name(existing, default_name=data['name'])
+            if name is None:
+                return None
+            item = self.add_shared_model(dialog.selected_directory, pipeline_name, name=name)
+        except FileExistsError:
+            QMessageBox.warning(self.view, Text.LIBRARY, Text.DUPLICATE)
+            return None
+        except Exception as exc:
+            show_error(self.view, Text.LIBRARY, Text.FAILED + "\n" + str(exc))
+            return None
+        self.prepare_selected_pipeline()
+        return item
+
+    @Slot()
+    def export_shared_classifier(self):
+        from PySide6.QtWidgets import QMessageBox
+        from src.ModelLibrary import ModelLibrary, pipeline_signature, FORMAT
+        from src import ModelLibraryText as Text
+        from src.ErrorDialogs import show_error
+        item = self.model.selected_classifier
+        if item is None or self.model.round_running or self.model.status is ActiveLearningStatus.PREPARING:
+            return
+        try:
+            definition = self._definitions[item.pipeline_name]
+            if self._shared_pipeline_space(definition) != item.embedding_space:
+                QMessageBox.warning(self.view, Text.LIBRARY, Text.MISMATCH)
+                return
+            state = self.classifier_store.load_model_state(item.classifier_id)
+            if state is None or item.weights_stale:
+                raise ValueError('No saved fitted weights')
+            data = {'format': FORMAT, 'version': 1, 'name': item.name,
+                    'embedding_dimension': state['embedding_dimension'],
+                    'hidden_dimension': item.classifier_parameters.hidden_dimension,
+                    'pipeline': pipeline_signature(definition, self.pipeline_factory)}
+            library = ModelLibrary()
+            library.save(data, state)
+            QMessageBox.information(self.view, Text.LIBRARY, Text.EXPORTED)
+        except FileExistsError:
+            QMessageBox.warning(self.view, Text.LIBRARY, Text.DUPLICATE)
+        except Exception as exc:
+            show_error(self.view, Text.LIBRARY, Text.FAILED + "\n" + str(exc))
+
     @Slot()
     def configure_selected_classifier(self, show_imports=False):
         """Edit the selected classifier's durable training/review configuration.
 
-        Model changes invalidate fitted weights. Review-only changes retain the
-        fitted weights, but both require re-preparation so the runtime learner
-        is recreated with the new parameters.
+        Training changes mark weights stale but retain compatible weights for
+        warm-starting. An architecture change discards incompatible weights.
+        Both training and review changes require re-preparation.
         """
         definition = self.model.selected_classifier
         if (
@@ -280,6 +385,11 @@ class ActiveLearningController(QObject):
             updated.classifier_parameters != definition.classifier_parameters
             or updated.imported_examples != definition.imported_examples
         )
+        architecture_changed = (updated.classifier_parameters.hidden_dimension !=
+                                definition.classifier_parameters.hidden_dimension)
+        if training_changed:
+            updated = replace(updated, weights_stale=(not architecture_changed and
+                self.classifier_store.has_model_state(definition.classifier_id)))
         previous_definitions = self.model.classifier_definitions
         replacements = tuple(
             updated if item.classifier_id == definition.classifier_id else item
@@ -289,7 +399,7 @@ class ActiveLearningController(QObject):
             # Persist before altering the runtime. If removing fitted weights
             # fails, attempt to restore the previous saved configuration.
             self.classifier_store.save(replacements)
-            if training_changed:
+            if architecture_changed:
                 try:
                     self.classifier_store.delete_model_state(definition.classifier_id)
                 except OSError:
@@ -421,6 +531,8 @@ class ActiveLearningController(QObject):
 
     @Slot()
     def run_round(self):
+        if self.model.round_running:
+            return
         if not self.model.is_ready:
             self.model.round_error = (
                 "Prepare a training pipeline before running active learning"
@@ -428,7 +540,7 @@ class ActiveLearningController(QObject):
             self.refresh_view()
             return
 
-        if self.model.positive_label_count == 0:
+        if not self.model.can_run_round:
             self.model.round_error = (
                 "Add at least one positive example before running a round"
             )
@@ -594,14 +706,21 @@ class ActiveLearningController(QObject):
             return
 
         try:
-            self._persist_runtime_labels()
-            definition = self.model.selected_classifier
-            state = self.model.learner.classifier.export_state()
-            if definition is not None and state is not None:
-                self.classifier_store.save_model_state(
-                    definition.classifier_id,
-                    state,
-                )
+            # A score-only round must not change the fitted state or mark
+            # previously stale weights as trained on the new labels.
+            if result.training is not None:
+                self._persist_runtime_labels()
+                definition = self.model.selected_classifier
+                state = self.model.learner.classifier.export_state()
+                if definition is not None and state is not None:
+                    self.classifier_store.save_model_state(
+                        definition.classifier_id, state,
+                    )
+                    updated = replace(definition, weights_stale=False)
+                    replacements = tuple(updated if item.classifier_id == updated.classifier_id else item
+                                         for item in self.model.classifier_definitions)
+                    self.classifier_store.save(replacements)
+                    self.model.replace_classifier(updated)
         except (OSError, TypeError, ValueError, RuntimeError) as exc:
             self.model.set_round_failed(
                 f"Round completed, but classifier could not be saved: {exc}"
@@ -685,6 +804,7 @@ class ActiveLearningController(QObject):
         updated = definition.with_label(ref, label)
         if updated is definition:
             return True, f"{definition.name}: label already set; no changes needed."
+        updated = replace(updated, weights_stale=self.classifier_store.has_model_state(classifier_id))
         previous = self.model.classifier_definitions
         replacements = tuple(
             updated if item.classifier_id == classifier_id else item
@@ -692,13 +812,6 @@ class ActiveLearningController(QObject):
         )
         try:
             self.classifier_store.save(replacements)
-            try:
-                # A changed human training label makes existing fitted weights
-                # stale, exactly as for labels created in Active Learning.
-                self.classifier_store.delete_model_state(classifier_id)
-            except OSError:
-                self.classifier_store.save(previous)
-                raise
         except (OSError, TypeError, ValueError) as exc:
             return False, f"Could not save label for {definition.name}: {exc}"
 
@@ -751,6 +864,7 @@ class ActiveLearningController(QObject):
         if not changed:
             return True, f"{definition.name}: all {len(selected):,} selected labels already match."
         updated = definition.with_labels_bulk(selected, label)
+        updated = replace(updated, weights_stale=self.classifier_store.has_model_state(classifier_id))
         previous = self.model.classifier_definitions
         replacements = tuple(
             updated if item.classifier_id == classifier_id else item
@@ -758,11 +872,6 @@ class ActiveLearningController(QObject):
         )
         try:
             self.classifier_store.save(replacements)
-            try:
-                self.classifier_store.delete_model_state(classifier_id)
-            except OSError:
-                self.classifier_store.save(previous)
-                raise
         except (OSError, TypeError, ValueError) as exc:
             return False, f"Could not save bulk labels for {definition.name}: {exc}"
 
@@ -790,9 +899,13 @@ class ActiveLearningController(QObject):
             return
 
         updated = definition.with_labels_from(learner)
+        if updated == definition:
+            return
+        updated = replace(updated, weights_stale=self.classifier_store.has_model_state(updated.classifier_id))
+        replacements = tuple(updated if item.classifier_id == updated.classifier_id else item
+                             for item in self.model.classifier_definitions)
+        self.classifier_store.save(replacements)
         self.model.replace_classifier(updated)
-        self.classifier_store.delete_model_state(updated.classifier_id)
-        self._save_definitions()
 
     def _save_definitions(self):
         self.classifier_store.save(self.model.classifier_definitions)
@@ -876,6 +989,9 @@ class ActiveLearningController(QObject):
         )
         if stored_state is not None:
             classifier.restore_state(stored_state)
+            first_ref = next(iter(corpus.iter_refs()), None)
+            if first_ref is not None and corpus.load_refs((first_ref,)).embedding_dimension != classifier.embedding_dimension:
+                raise ValueError("Saved classifier embedding dimension does not match the corpus")
 
         learner = ActiveLearner(
             corpus=corpus,

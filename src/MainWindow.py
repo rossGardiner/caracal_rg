@@ -312,11 +312,13 @@ class MainWindow(QMainWindow):
                     dock.hide()
             self.setCentralWidget(self.guided_view)
             self._guided_mode = True
+            self._place_detections_view(in_guided=True)
             self.guided_view.set_active(True)
         else:
             if not self.guided_view.prepare_for_advanced_mode():
                 return
             self.guided_view.set_active(False)
+            self._place_detections_view(in_guided=False)
             self.takeCentralWidget()
             self.guided_view.setParent(self)  # Retain the same project-owned view.
             self._guided_mode = False
@@ -330,6 +332,23 @@ class MainWindow(QMainWindow):
             self._guided_dock_visibility.clear()
         self.workspace_toolbar.setVisible(not enabled)
         self._sync_mode_actions()
+
+    def _place_detections_view(self, *, in_guided):
+        """Transfer the same MVC widget, never its dock or controller."""
+        if self.detections_dock is None or self.guided_view is None:
+            return
+        advanced = self.detections_dock.widget()
+        guided = self.guided_view.detections_host
+        source, target = (advanced, guided) if in_guided else (guided, advanced)
+        if target.widget() is self.detections_view:
+            return
+        if source.widget() is not self.detections_view or target.widget() is not None:
+            raise RuntimeError("Unexpected detections view ownership")
+        # setWidget alone deletes any previous scroll-area child. Explicitly
+        # take ownership first; keep the dock registered for layout saving.
+        view = source.takeWidget()
+        target.setWidget(view)
+        view.show()
 
     def project_workspace_state(self):
         """Persist the Advanced layout, not temporarily hidden Guided docks."""
@@ -368,6 +387,7 @@ class MainWindow(QMainWindow):
             self._redock_workspace(dock)
         if self._guided_mode:
             self.guided_view.set_active(False)
+            self._place_detections_view(in_guided=False)
             self.takeCentralWidget()
             self._guided_mode = False
         if self.guided_view is not None:
@@ -806,9 +826,10 @@ class MainWindow(QMainWindow):
         """Reveal and select one composed application view."""
 
         if self._guided_mode:
-            self.set_guided_mode(False)
-            if self._guided_mode:
-                return
+            self.statusBar().showMessage(
+                "Choose View → Advanced Mode to open this workspace.", 5000
+            )
+            return
         dock = self._view_docks.get(
             id(view)
         )
