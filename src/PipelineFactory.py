@@ -134,14 +134,25 @@ class PipelineFactory:
     def build(
         self,
         definition: PipelineDefinition,
+        *, metadata_only: bool = False,
     ) -> Pipeline:
         """Construct a fresh callback graph from definition data."""
 
         self.validate_definition(definition)
 
+        # A source-driven generic graph must have one source, at the head.
+        kinds = [stage.stage_type for stage in definition.stages]
+        if "generic_audio_source" in kinds and (
+            kinds[0] != "generic_audio_source"
+            or kinds.count("generic_audio_source") != 1
+            or "caracal_streamer" in kinds
+        ):
+            raise ValueError("GenericAudioSource must be the only source and the first stage")
+
         context = _BuildContext(
             factory=self,
             definition=definition,
+            metadata_only=metadata_only,
         )
 
         links = [
@@ -159,7 +170,9 @@ class _BuildContext:
         self,
         factory: PipelineFactory,
         definition: PipelineDefinition,
+        metadata_only: bool = False,
     ):
+        self.metadata_only = metadata_only
         self.factory = factory
         self.definition = definition
         self._instances: dict[int, PipelineLink] = {}
@@ -256,15 +269,25 @@ def _build_caracal_streamer(parameters, context):
     return CaracalStreamer(rootpath=rootpath)
 
 
+def _build_generic_audio_source(parameters, context):
+    from src.GenericAudioSource import GenericAudioSource
+
+    return GenericAudioSource(path=parameters["path"], recursive=parameters["recursive"])
+
+
 def _build_audio_buffer_loader(parameters, context):
     from src.AudioBufferLoader import AudioBufferLoader
 
-    return AudioBufferLoader(
+    generic = context.definition.stages[0].stage_type == "generic_audio_source"
+    loader = AudioBufferLoader(
         chunk_grid=CanonicalChunkGrid(
             chunk_duration_s=parameters["chunk_duration_s"],
         ),
-        is_caracal=parameters["is_caracal"],
+        is_caracal=False if generic else parameters["is_caracal"],
     )
+    if generic:
+        loader.reader.cache_recording_metadata = True
+    return loader
 
 
 def _build_high_pass_filter(parameters, context):
@@ -316,6 +339,7 @@ def _build_embeddings_creator(parameters, context):
         model_path=parameters["model_path"],
         use_cuda=parameters["use_cuda"],
         embedding_name=parameters["embedding_name"],
+        _metadata_only=context.metadata_only,
     )
 
 
@@ -364,7 +388,7 @@ def _validate_parameter_value(
         if not math.isfinite(validated):
             raise ValueError(f"{parameter.name} must be a finite number")
 
-    elif kind in {"text", "file", "directory"}:
+    elif kind in {"text", "file", "directory", "file_or_directory"}:
         if not isinstance(value, str):
             raise TypeError(f"{parameter.name} must be text")
         validated = value
@@ -400,6 +424,15 @@ DEFAULT_STAGE_TYPES = (
             ),
         ),
         builder=_build_caracal_streamer,
+    ),
+    StageType(
+        stage_type="generic_audio_source",
+        label="Generic audio source",
+        parameters=(
+            StageParameter("path", "Audio file or directory", "file_or_directory", ""),
+            StageParameter("recursive", "Include subdirectories", "boolean", False),
+        ),
+        builder=_build_generic_audio_source,
     ),
     StageType(
         stage_type="audio_buffer_loader",

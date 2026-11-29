@@ -18,6 +18,7 @@ class PipelineController(QObject):
     """Coordinate pipeline editing, execution, telemetry, and presentation."""
 
     pipeline_activation_ready = Signal(str, object)
+    explorer_activation_changed = Signal()
     pipeline_definitions_changed = Signal(object)
 
     def __init__(
@@ -40,6 +41,9 @@ class PipelineController(QObject):
         self.definition_store = definition_store
         self._activation_request_id = 0
         self._activation_pipeline_name = None
+        self._activation_definition = None
+        self._active_explorer_definition = None
+        self.explorer_activation_error = None
         self.activation_jobs = LatestJobRunner(
             name="pipeline-activation-jobs",
             parent=self,
@@ -94,6 +98,8 @@ class PipelineController(QObject):
 
         self.runner.prepared.connect(self._on_prepared)
         self.runner.started.connect(self._on_started)
+        self.runner.workload_ready.connect(self._on_workload_ready)
+        self.runner.coverage_ready.connect(self._on_coverage_ready)
         self.runner.progress.connect(self._on_progress)
         self.runner.finished.connect(self._on_finished)
         self.runner.stopped.connect(self._on_stopped)
@@ -113,6 +119,68 @@ class PipelineController(QObject):
         self.model.select_pipeline(name)
         self._apply_selected_definition()
         self.refresh_view()
+
+    GUIDED_PIPELINE_NAME = "Guided embedding pipeline"
+
+    def configure_guided_pipeline(self, data_root: str, model_path: str) -> str:
+        """Persist a conventional embedding pipeline for the guided workspace.
+
+        The definition is a project-owned copy of the built-in template.  No
+        alternative runtime, worker, cache, or stage implementation is created.
+        Saving is atomic with respect to the controller's in-memory state.
+        """
+        if self._run_is_active() or self.model.activation_pending:
+            raise RuntimeError("Wait for the current pipeline operation to finish")
+        data_root = str(data_root).strip()
+        model_path = str(model_path).strip()
+        if not data_root or not model_path:
+            raise ValueError("Select both a data directory and an embedding model")
+
+        template = self._new_pipeline_template
+        # Do not overwrite an unrelated user pipeline that happens to have
+        # chosen the reserved guided-workflow name.
+        existing = self.pipeline_definitions.get(self.GUIDED_PIPELINE_NAME)
+        if existing is not None and (
+            existing.name in self._builtin_pipeline_names
+            or tuple(stage.stage_type for stage in existing.stages)
+            != tuple(stage.stage_type for stage in template.stages)
+        ):
+            raise ValueError("A different pipeline already uses the guided pipeline name")
+
+        # Guided Mode edits the same definition as Advanced Mode. Keep all
+        # other parameters and labels, including unsaved Advanced edits.
+        source = existing if existing is not None else template
+        stages = []
+        for stage in source.stages:
+            parameters = dict(stage.parameters)
+            if stage.stage_type == "caracal_streamer":
+                parameters["rootpath"] = data_root
+            elif stage.stage_type == "embeddings_creator":
+                parameters["model_path"] = model_path
+            stages.append(StageDefinition(stage.stage_type, stage.label, parameters))
+        definition = PipelineDefinition(
+            name=self.GUIDED_PIPELINE_NAME,
+            description=(existing.description if existing is not None else
+                         "Embedding pipeline configured through Guided Mode."),
+            stages=tuple(stages),
+        )
+        self.pipeline_factory.validate_definition(definition)
+        self._persist_definition(definition)
+        # A completed run of a previous pipeline/configuration is not evidence
+        # that embeddings for this new configuration have been generated.
+        if self.model.selected_pipeline != definition.name or existing != definition:
+            self._reset_run_state()
+            self.model.status = PipelineRunStatus.IDLE
+        self.pipeline_definitions[definition.name] = definition
+        self.model.set_available_pipelines(
+            tuple(self.pipeline_definitions), selected_pipeline=definition.name
+        )
+        self._apply_selected_definition()
+        self._refresh_pipeline_names()
+        self._emit_pipeline_definitions_changed()
+        self.model.error = None
+        self.refresh_view()
+        return definition.name
 
     @Slot()
     def new_pipeline(self):
@@ -172,19 +240,22 @@ class PipelineController(QObject):
             self._show_model_error(f"Could not save pipeline: {exc}")
             return
 
-        persisted = dict(self._persisted_user_definitions)
-        persisted[definition.name] = definition
-
         try:
-            self.definition_store.save(tuple(persisted.values()))
+            self._persist_definition(definition)
         except (OSError, TypeError, ValueError) as exc:
             self._show_model_error(f"Could not save pipeline: {exc}")
             return
 
-        self._persisted_user_definitions = persisted
         self.model.error = None
         self._apply_selected_definition()
         self.refresh_view()
+
+    def _persist_definition(self, definition):
+        """Use the same atomic project-local store from either workspace."""
+        persisted = dict(self._persisted_user_definitions)
+        persisted[definition.name] = definition.copy()
+        self.definition_store.save(tuple(persisted.values()))
+        self._persisted_user_definitions = persisted
 
     @Slot()
     def delete_pipeline(self):
@@ -218,25 +289,48 @@ class PipelineController(QObject):
 
     @Slot()
     def use_in_explorer(self):
-        """Build a detached copy of the selected pipeline for Explorer use."""
-
+        """Explicit Advanced Mode activation of the selected pipeline."""
         if self._run_is_active() or self.model.activation_pending:
             return
+        self._activate_in_explorer(self._selected_definition())
 
-        definition = self._selected_definition().copy()
+    def ensure_in_explorer(self, name, *, expected_hash=None):
+        """Use the same activation path, unless the required context is loaded.
+
+        Compare detached definitions as well as the runtime hash: editing a
+        named pipeline must not leave Explorer on its previous configuration.
+        This does not change the selection in the pipeline editor.
+        """
+        definition = self.pipeline_definitions.get(name)
+        if definition is None or self._run_is_active():
+            return False
+        if self.model.activation_pending:
+            # Let the in-flight activation finish; never enqueue duplicates.
+            return self._activation_definition == definition
+        if (self.model.active_pipeline_name == name
+                and self.model.active_pipeline_hash is not None
+                and self._active_explorer_definition == definition
+                and (expected_hash is None
+                     or self.model.active_pipeline_hash == expected_hash)):
+            return True
+        self._activate_in_explorer(definition)
+        return True
+
+    def _activate_in_explorer(self, definition):
+        definition = definition.copy()
+        self._activation_definition = definition
         self._activation_pipeline_name = definition.name
         self._activation_request_id += 1
         request_id = self._activation_request_id
         self.model.activation_pending = True
         self.model.error = None
+        self.explorer_activation_error = None
         self.refresh_view()
+        self.explorer_activation_changed.emit()
 
         self.activation_jobs.submit(
             request_id,
-            partial(
-                self.pipeline_factory.build,
-                definition,
-            ),
+            partial(self.pipeline_factory.build, definition),
         )
 
     @Slot(int, object)
@@ -265,20 +359,30 @@ class PipelineController(QObject):
     def set_active_pipeline(self, name: str, pipeline_hash: str):
         """Record a successful Explorer activation."""
 
+        self._active_explorer_definition = (
+            self._activation_definition
+            if self._activation_pipeline_name == name else None
+        )
+        self._activation_definition = None
         self.model.activation_pending = False
         self._activation_pipeline_name = None
+        self.explorer_activation_error = None
         self.model.active_pipeline_name = str(name)
         self.model.active_pipeline_hash = str(pipeline_hash)
         if self.model.selected_pipeline == name:
             self.model.pipeline_hash = str(pipeline_hash)
         self.model.error = None
         self.refresh_view()
+        self.explorer_activation_changed.emit()
 
     def pipeline_activation_failed(self, message: str):
         self.model.activation_pending = False
         self._activation_pipeline_name = None
+        self._activation_definition = None
+        self.explorer_activation_error = str(message)
         self._show_model_error(str(message))
         self.refresh_view()
+        self.explorer_activation_changed.emit()
 
     @Slot(int)
     def add_stage(self, after_index: int):
@@ -368,13 +472,14 @@ class PipelineController(QObject):
         self._move_stage(index, index + 1)
 
     @Slot()
-    def start(self):
+    def start(self, *, incremental=False):
         """Start a fresh instance of the selected pipeline."""
 
         if self._run_is_active():
             return
 
         self._reset_run_state()
+        self.model.incremental = incremental
         self.model.status = PipelineRunStatus.STARTING
         self.refresh_view()
 
@@ -384,7 +489,8 @@ class PipelineController(QObject):
             partial(
                 self.pipeline_factory.build,
                 definition,
-            )
+            ),
+            incremental=incremental,
         ):
             self.model.status = PipelineRunStatus.FAILED
             self._show_model_error("A pipeline is already running")
@@ -445,6 +551,17 @@ class PipelineController(QObject):
             self.model.status = PipelineRunStatus.RUNNING
             self.refresh_view()
 
+    @Slot(float, int)
+    def _on_workload_ready(self, total_audio_seconds: float, total_recordings: int):
+        self.model.total_audio_seconds = total_audio_seconds
+        self.model.total_recordings = total_recordings
+        self.refresh_view()
+
+    @Slot(object)
+    def _on_coverage_ready(self, coverage):
+        self.model.initial_coverage = coverage
+        self.refresh_view()
+
     @Slot(int, float, float, float, float)
     def _on_progress(
         self,
@@ -492,6 +609,15 @@ class PipelineController(QObject):
 
     def _replace_selected_definition(self, *, stages):
         definition = self._selected_definition()
+        # Reflect the generic source's automatic decoder choice in the saved
+        # definition as well as the runtime graph.
+        if stages[0].stage_type == "generic_audio_source":
+            stages = [
+                StageDefinition(stage.stage_type, stage.label,
+                                {**stage.parameters, "is_caracal": False})
+                if stage.stage_type == "audio_buffer_loader" else stage
+                for stage in stages
+            ]
         replacement = PipelineDefinition(
             name=definition.name,
             description=definition.description,
@@ -589,8 +715,12 @@ class PipelineController(QObject):
 
     def _reset_run_state(self):
         self.model.pipeline_hash = None
+        self.model.incremental = False
+        self.model.initial_coverage = None
         self.model.chunks_processed = 0
         self.model.audio_seconds_processed = 0.0
+        self.model.total_audio_seconds = None
+        self.model.total_recordings = None
         self.model.elapsed_seconds = 0.0
         self.model.chunks_per_second = 0.0
         self.model.realtime_factor = 0.0

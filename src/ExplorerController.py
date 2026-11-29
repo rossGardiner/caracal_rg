@@ -207,9 +207,9 @@ class ExplorerController(QObject):
     ) -> _PreparedPipelineActivation:
         """Resolve Explorer services and parse recordings off-thread."""
 
-        from src.CaracalStreamer import CaracalStreamer
+        from src.AudioPacketSource import AudioPacketSource
 
-        source = pipeline.get_link(CaracalStreamer)
+        source = pipeline.get_link(AudioPacketSource)
         loader = pipeline.get_link(AudioBufferLoader)
         cache_loader = pipeline.get_link(EmbeddingCacheLoader)
         embeddings_creator = pipeline.get_link(EmbeddingsCreator)
@@ -251,7 +251,7 @@ class ExplorerController(QObject):
             return
 
         self.status_changed.emit(
-            f"Preparing Explorer recordings... {completed}/{total} syslogs"
+            f"Preparing Explorer recordings... {completed}/{total}"
         )
 
     @Slot(int, object)

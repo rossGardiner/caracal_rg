@@ -158,6 +158,7 @@ class ActiveLearner:
         corpus: EmbeddingCorpus,
         classifier: BinaryEmbeddingClassifier,
         parameters: Optional[ActiveLearningParameters] = None,
+        imported_examples=(),
     ):
         if not isinstance(corpus, EmbeddingCorpus):
             raise TypeError("corpus must be an EmbeddingCorpus")
@@ -174,6 +175,9 @@ class ActiveLearner:
                 "parameters must be ActiveLearningParameters"
             )
 
+        self.imported_examples = tuple(imported_examples)
+        if any(item.space != corpus.space for item in self.imported_examples):
+            raise ValueError("Imported examples do not match the corpus")
         self._labels = {}
         self._last_result = None
 
@@ -184,6 +188,10 @@ class ActiveLearner:
     @property
     def positive_refs(self):
         return self._refs_with_label(BinaryLabel.POSITIVE)
+
+    @property
+    def positive_count(self):
+        return len(self.positive_refs) + sum(item.count for item in self.imported_examples)
 
     @property
     def negative_refs(self):
@@ -237,17 +245,20 @@ class ActiveLearner:
         """
 
         positive_refs = tuple(sorted(self.positive_refs))
-        if not positive_refs:
+        if not self.positive_count:
             raise RuntimeError(
-                "At least one human-positive embedding is required before "
+                "At least one positive embedding is required before "
                 "active learning can run"
             )
 
         negative_refs, bootstrap_batch = self._training_negatives(
-            positive_count=len(positive_refs),
+            positive_count=self.positive_count,
             progress_callback=progress_callback,
         )
         positive_batch = self.corpus.load_refs(positive_refs)
+        matrices = [positive_batch.vectors] if positive_refs else []
+        matrices.extend(item.vectors() for item in self.imported_examples)
+        positive_vectors = np.concatenate(matrices, axis=0)
         human_negative_batch = self.corpus.load_refs(negative_refs)
         negative_vectors = self._join_negative_vectors(
             human_negative_batch.vectors,
@@ -266,7 +277,7 @@ class ActiveLearner:
             total=self.classifier.parameters.epochs,
         )
         training = self.classifier.fit(
-            positive_batch.vectors,
+            positive_vectors,
             negative_vectors,
             progress_callback=lambda completed, total: self._emit_progress(
                 progress_callback,

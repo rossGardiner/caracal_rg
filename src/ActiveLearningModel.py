@@ -61,6 +61,8 @@ class ActiveLearningModel:
     review_index: int = 0
     review_skipped_refs: set[EmbeddingRef] = field(default_factory=set)
     last_round_result: ActiveLearningRoundResult | None = None
+    # Explicit review decisions, unlike navigation or asynchronous restoration.
+    review_edit_revision: int = 0
 
     def __post_init__(self):
         self.set_available_pipelines(
@@ -94,7 +96,7 @@ class ActiveLearningModel:
     @property
     def positive_label_count(self):
         if self.learner is not None:
-            return len(self.learner.positive_refs)
+            return self.learner.positive_count
         if self.selected_classifier is not None:
             return self.selected_classifier.positive_count
         return 0
@@ -530,7 +532,9 @@ class ActiveLearningModel:
         if candidate is None:
             return
         if self.learner is not None and self.learner.label_for(candidate.ref) is None:
-            self.review_skipped_refs.add(candidate.ref)
+            if candidate.ref not in self.review_skipped_refs:
+                self.review_skipped_refs.add(candidate.ref)
+                self.review_edit_revision += 1
         self.advance_candidate()
 
     def clear_review_disposition(self, ref: EmbeddingRef):

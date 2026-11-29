@@ -111,6 +111,8 @@ class PipelineRunner(QObject):
 
     prepared = Signal(str)
     started = Signal()
+    workload_ready = Signal(float, int)  # estimated audio seconds, recordings
+    coverage_ready = Signal(object)
     progress = Signal(int, float, float, float, float)
     finished = Signal()
     stopped = Signal()
@@ -130,7 +132,7 @@ class PipelineRunner(QObject):
         self._chunks_processed = 0
         self._audio_seconds_processed = 0.0
 
-    def start(self, pipeline_builder: Callable[[], Pipeline]) -> bool:
+    def start(self, pipeline_builder: Callable[[], Pipeline], *, incremental=False) -> bool:
         """Build and run a fresh pipeline on a daemon thread."""
 
         if not callable(pipeline_builder):
@@ -147,7 +149,7 @@ class PipelineRunner(QObject):
 
             self._thread = threading.Thread(
                 target=self._run,
-                args=(pipeline_builder,),
+                args=(pipeline_builder, incremental),
                 name="pipeline-runner",
                 daemon=True,
             )
@@ -206,8 +208,10 @@ class PipelineRunner(QObject):
 
         self.stop()
 
-    def _run(self, pipeline_builder: Callable[[], Pipeline]):
+    def _run(self, pipeline_builder: Callable[[], Pipeline], incremental=False):
         run_started = False
+        terminal = self.finished
+        terminal_args = ()
 
         try:
             pipeline = pipeline_builder()
@@ -228,8 +232,13 @@ class PipelineRunner(QObject):
                 on_pause_ended=self._record_pause_ended,
             )
 
+            if incremental:
+                from src.EmbeddingWorkPlanner import IncrementalWork
+                work = IncrementalWork(pipeline, lambda: gate.next_audio(None))
+                work.loader.incremental_work = work
             pipeline.append(benchmark)
-            pipeline.append(gate)
+            if not incremental:
+                pipeline.append(gate)
 
             # Runtime control/measurement must never change cache compatibility.
             if pipeline.get_config_hash() != original_hash:
@@ -247,19 +256,33 @@ class PipelineRunner(QObject):
                     run_started = True
 
             if stop_requested:
-                self.stopped.emit()
+                terminal = self.stopped
                 return
 
             if pause_requested:
                 gate.pause()
 
+            # Only sources offering workload metadata report a percentage.
+            # This hook is runtime-only and does not change the pipeline hash.
+            set_workload_callback = getattr(
+                pipeline.head, "set_workload_callback", None
+            )
+            if callable(set_workload_callback):
+                set_workload_callback(self.workload_ready.emit)
+
             self.started.emit()
 
             try:
-                pipeline.run()
+                if incremental:
+                    packets, coverage = work.prepare(pipeline)
+                    self.coverage_ready.emit(coverage)
+                    work.check()
+                    pipeline.head.stream(packets)
+                else:
+                    pipeline.run()
             except _PipelineStopped:
                 self._emit_progress()
-                self.stopped.emit()
+                terminal = self.stopped
                 return
 
             self._emit_progress()
@@ -268,22 +291,22 @@ class PipelineRunner(QObject):
                 stop_requested = self._stop_requested
 
             if stop_requested:
-                self.stopped.emit()
-            else:
-                self.finished.emit()
+                terminal = self.stopped
 
         except Exception as exc:
             if run_started:
                 self._emit_progress()
 
             # Preserve the complete stage traceback for both the terminal and GUI.
-            self.failed.emit(traceback.format_exc().rstrip())
+            terminal = self.failed
+            terminal_args = (traceback.format_exc().rstrip(),)
         finally:
             with self._lock:
                 self._gate = None
                 self._thread = None
                 self._pause_requested = False
                 self._stop_requested = False
+            terminal.emit(*terminal_args)
 
     def _record_completed_item(self, audio):
         audio_seconds = self._audio_duration_seconds(audio)

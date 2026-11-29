@@ -1,0 +1,1040 @@
+"""A small, optional guided workflow over an existing Caracal project session.
+
+Guided Mode has no pipeline runner, model store, playback engine, or worker of
+its own.  All work is delegated to the same controllers used by Advanced Mode.
+"""
+
+from pathlib import Path
+
+from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, QTimer, Signal, Slot
+from PySide6.QtWidgets import (
+    QAbstractItemView, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout,
+    QGroupBox, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMessageBox,
+    QProgressBar, QPushButton, QScrollArea, QStackedWidget, QTableWidget,
+    QTableWidgetItem, QVBoxLayout, QWidget,
+)
+
+from src.PipelineController import PipelineController
+from src.PipelineDefinitions import DEFAULT_MODEL_PATH
+from src import GuidedModeText as Text
+from src import ImportedPositiveText as ImportText
+from src.GuidedModeStyle import GUIDED_STYLE
+from src.GuidedWorkflowState import SetupCheck, check_setup
+from src.PipelineRunModel import PipelineRunStatus
+from src.ActiveLearningModel import ActiveLearningStatus
+from src.EmbeddingWorkPlanner import Coverage, inventory
+from src.PreparationProgressPlot import PreparationProgressPlot
+
+
+_ACTIVE_RUN = {
+    PipelineRunStatus.STARTING, PipelineRunStatus.RUNNING,
+    PipelineRunStatus.PAUSED, PipelineRunStatus.STOPPING,
+}
+
+
+class _SetupSignals(QObject):
+    finished = Signal(int, object)
+
+
+class _SetupWorker(QRunnable):
+    def __init__(self, generation, root, model):
+        super().__init__()
+        self.generation = generation
+        self.root = root
+        self.model = model
+        self.signals = _SetupSignals()
+
+    def run(self):
+        try:
+            result = check_setup(self.root, self.model)
+        except Exception:
+            # Ensure the UI does not remain stuck checking after an unexpected
+            # discovery failure. Log technical details outside the main GUI.
+            import traceback
+            traceback.print_exc()
+            result = SetupCheck(self.root, self.model)
+        self.signals.finished.emit(self.generation, result)
+
+
+class _CoverageWorker(QRunnable):
+    def __init__(self, generation, factory, definition):
+        super().__init__()
+        self.generation = generation
+        self.factory = factory
+        self.definition = definition
+        self.signals = _SetupSignals()
+
+    def run(self):
+        try:
+            result = inventory(self.factory.build(self.definition, metadata_only=True))
+        except Exception:
+            import traceback
+            result = traceback.format_exc()
+        self.signals.finished.emit(self.generation, result)
+
+
+def _explainer(text, parent):
+    label = QLabel(text, parent)
+    label.setWordWrap(True)
+    label.setObjectName("guided_explanation")
+    return label
+
+
+def _value(text="—"):
+    label = QLabel(text)
+    label.setWordWrap(True)
+    label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+    return label
+
+
+def _button(text, handler):
+    button = QPushButton(text)
+    button.clicked.connect(handler)
+    return button
+
+
+class GuidedMode(QWidget):
+    """Four navigable steps, never a second application or project."""
+
+    advanced_requested = Signal()
+
+    def __init__(self, *, pipeline, active_learning, detections,
+                 open_explorer, quick_review, parent=None):
+        super().__init__(parent)
+        self.setObjectName("guided_mode")
+        self.pipeline = pipeline
+        self.active_learning = active_learning
+        self.detections = detections
+        self._open_explorer = open_explorer
+        self._quick_review = quick_review
+        self._last_definition = None
+        self._loaded_inputs = None
+        self._restore_step = None
+        self._last_detection_page = None
+        self._setup_generation = 0
+        self._setup_result = None
+        self._setup_worker = None
+        self._setup_pending = False
+        self._coverage = None
+        self._coverage_definition = None
+        self._coverage_generation = 0
+        self._coverage_pending = False
+        self._coverage_error = None
+        self._coverage_worker = None
+        self._previous_run_status = None
+        self._stop_and_train = False
+        self._graph_definition = None
+        self.setStyleSheet(GUIDED_STYLE)
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(24, 22, 24, 22)
+        outer.setSpacing(16)
+
+        title_row = QHBoxLayout()
+        title = QLabel(Text.TITLE, self)
+        title.setStyleSheet("font-size: 23px; font-weight: 700;")
+        title_row.addWidget(title)
+        title_row.addStretch()
+        title_row.addWidget(_button(Text.ADVANCED_MODE, self.advanced_requested.emit))
+        outer.addLayout(title_row)
+
+        workspace = QHBoxLayout()
+        workspace.setSpacing(20)
+        sidebar = QWidget(self)
+        sidebar.setObjectName("guided_sidebar")
+        sidebar.setFixedWidth(235)
+        step_bar = QVBoxLayout(sidebar)
+        step_bar.setContentsMargins(12, 16, 12, 16)
+        step_bar.setSpacing(8)
+        sidebar_heading = QLabel(Text.WORKFLOW, sidebar)
+        sidebar_heading.setStyleSheet("font-weight: 600;")
+        step_bar.addWidget(sidebar_heading)
+        self.step_buttons = []
+        for step, name in enumerate(Text.STEP_NAMES):
+            button = QPushButton(f"{step + 1}. {name}")
+            button.setObjectName(f"guided_step_{step}")
+            button.setProperty("guidedStep", True)
+            button.setCheckable(True)
+            button.clicked.connect(lambda checked=False, index=step: self.go_to(index))
+            step_bar.addWidget(button)
+            self.step_buttons.append(button)
+        step_bar.addStretch()
+        step_bar.addWidget(QLabel(Text.AUDIO_PREPARED))
+        self.sidebar_coverage = _value()
+        step_bar.addWidget(self.sidebar_coverage)
+        self.sidebar_progress = QProgressBar()
+        self.sidebar_progress.setRange(0, 1000)
+        self.sidebar_progress.setTextVisible(False)
+        step_bar.addWidget(self.sidebar_progress)
+        workspace.addWidget(sidebar)
+
+        content = QVBoxLayout()
+        self.step_progress = QLabel(self)
+        content.addWidget(self.step_progress)
+        self.pages = QStackedWidget(self)
+        self.pages.setObjectName("guided_pages")
+        self.pages.addWidget(self._setup_page())
+        self.pages.addWidget(self._embeddings_page())
+        self.pages.addWidget(self._training_page())
+        self.pages.addWidget(self._detections_page())
+        content.addWidget(self.pages, 1)
+
+        navigation = QHBoxLayout()
+        self.back_button = _button(Text.BACK, lambda: self.go_to(self.pages.currentIndex() - 1))
+        self.next_button = _button(Text.CONTINUE_PREPARATION, self._advance)
+        self.next_button.setObjectName("guided_next")
+        navigation.addWidget(self.back_button)
+        navigation.addStretch()
+        navigation.addWidget(self.next_button)
+        content.addLayout(navigation)
+        workspace.addLayout(content, 1)
+        outer.addLayout(workspace, 1)
+
+        self._setup_timer = QTimer(self)
+        self._setup_timer.setSingleShot(True)
+        self._setup_timer.setInterval(300)
+        self._setup_timer.timeout.connect(self._start_setup_check)
+        self.data_path.textChanged.connect(self._queue_setup_check)
+        self.model_path.textChanged.connect(self._queue_setup_check)
+
+        self.timer = QTimer(self)
+        self.timer.setInterval(750)
+        self.timer.timeout.connect(self.refresh)
+        self._load_configuration()
+        self.go_to(0)
+
+    def set_active(self, active):
+        """Pause UI polling while Advanced Mode is visible; jobs keep running."""
+        if active:
+            self._invalidate_coverage()
+            self._queue_setup_check()
+            self.refresh()
+            self.timer.start()
+        else:
+            self.timer.stop()
+
+    def _page(self, heading, explanation):
+        panel = QWidget(self)
+        scroll = QScrollArea(self)
+        scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(panel)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(12, 8, 12, 12)
+        layout.setSpacing(16)
+        label = QLabel(heading, panel)
+        label.setStyleSheet("font-size: 19px; font-weight: 600;")
+        layout.addWidget(label)
+        if explanation:
+            layout.addWidget(_explainer(explanation, panel))
+        return scroll, layout
+
+    def _setup_page(self):
+        page, layout = self._page(Text.SETUP_HEADING, Text.SETUP_INTRO)
+        form = QFormLayout()
+        self.data_path = QLineEdit()
+        self.data_path.setObjectName("guided_data_path")
+        self.data_path.setPlaceholderText(Text.FOLDER_PLACEHOLDER)
+        data_row = QHBoxLayout()
+        data_row.addWidget(self.data_path, 1)
+        data_row.addWidget(_button(Text.BROWSE, self._browse_data))
+        form.addRow(Text.RECORDING_FOLDER, data_row)
+        layout.addLayout(form)
+        layout.addWidget(_explainer(Text.FOLDER_GUIDANCE, page))
+
+        self.setup_status = _value(Text.NO_SELECTION)
+        self.setup_status.setTextFormat(Qt.TextFormat.PlainText)
+        layout.addWidget(self.setup_status)
+        self.setup_model_status = _value("")
+        layout.addWidget(self.setup_model_status)
+        layout.addWidget(_explainer(Text.ORIGINALS, page))
+
+        self.advanced_settings = QGroupBox(Text.ADVANCED_SETTINGS)
+        self.advanced_settings.setCheckable(True)
+        self.advanced_settings.setChecked(False)
+        advanced_layout = QVBoxLayout(self.advanced_settings)
+        model_panel = QWidget()
+        model_form = QFormLayout(model_panel)
+        model_form.setContentsMargins(0, 0, 0, 0)
+        self.model_path = QLineEdit()
+        self.model_path.setObjectName("guided_model_path")
+        model_row = QHBoxLayout()
+        model_row.addWidget(self.model_path, 1)
+        model_row.addWidget(_button(Text.BROWSE, self._browse_model))
+        model_form.addRow(Text.EMBEDDING_MODEL, model_row)
+        advanced_layout.addWidget(model_panel)
+        model_panel.hide()
+        self.advanced_settings.toggled.connect(model_panel.setVisible)
+        layout.addWidget(self.advanced_settings)
+        layout.addStretch()
+        return page
+
+    def _embeddings_page(self):
+        page, layout = self._page(Text.PREPARE_HEADING, Text.PREPARE_INTRO)
+        layout.addWidget(_explainer(Text.EMBEDDING_EXPLANATION, page))
+        layout.addWidget(_explainer(" ".join((Text.PARTIAL_ALLOWED, Text.AUTO_SAVE,
+                                              Text.RESUMABLE, Text.REUSE_EMBEDDINGS)), page))
+        self.embedding_status = _value(Text.CHECKING_EMBEDDINGS)
+        layout.addWidget(self.embedding_status)
+        self.embedding_progress = QProgressBar()
+        self.embedding_progress.setObjectName("guided_embedding_progress")
+        self.embedding_progress.setRange(0, 1000)
+        layout.addWidget(self.embedding_progress)
+        self.embedding_progress_note = _explainer(
+            "Estimated from syslog durations, without scanning WAV files. "
+            "Missing or skipped recordings may prevent reaching 100%.", page,
+        )
+        layout.addWidget(self.embedding_progress_note)
+        statistics = QWidget()
+        form = QFormLayout(statistics)
+        self.embedding_audio = _value()
+        self.embedding_total = _value()
+        self.embedding_remaining = _value()
+        self.embedding_eta = _value()
+        form.addRow(Text.TOTAL_AUDIO, self.embedding_total)
+        form.addRow(Text.PREPARED_AUDIO, self.embedding_audio)
+        form.addRow(Text.REMAINING_AUDIO, self.embedding_remaining)
+        form.addRow(Text.ETA, self.embedding_eta)
+        layout.addWidget(statistics)
+        controls = QHBoxLayout()
+        self.embedding_start = _button(Text.START_PROCESSING, self._start_embeddings)
+        self.embedding_stop = _button(Text.STOP_PROCESSING, self.pipeline.stop)
+        controls.addWidget(self.embedding_start)
+        controls.addWidget(self.embedding_stop)
+        controls.addStretch()
+        layout.addLayout(controls)
+        self.embedding_graph = PreparationProgressPlot(page)
+        layout.addWidget(self.embedding_graph)
+        self.embedding_guidance = _explainer(Text.NO_EMBEDDINGS, page)
+        layout.addWidget(self.embedding_guidance)
+        self.embedding_details = QGroupBox(Text.TECHNICAL_DETAILS)
+        self.embedding_details.setCheckable(True)
+        self.embedding_details.setChecked(False)
+        details_layout = QVBoxLayout(self.embedding_details)
+        detail_panel = QWidget()
+        detail_form = QFormLayout(detail_panel)
+        self.embedding_speed = _value()
+        self.embedding_elapsed = _value()
+        detail_form.addRow(Text.PROCESSING_SPEED, self.embedding_speed)
+        detail_form.addRow(Text.ELAPSED, self.embedding_elapsed)
+        details_layout.addWidget(detail_panel)
+        detail_panel.hide()
+        self.embedding_details.toggled.connect(detail_panel.setVisible)
+        layout.addWidget(self.embedding_details)
+        self.embedding_error = _value("")
+        self.embedding_error.hide()
+        self.embedding_error_button = _button(Text.VIEW_ERROR, lambda: self.embedding_error.show())
+        self.embedding_error_button.hide()
+        layout.addWidget(self.embedding_error_button)
+        layout.addWidget(self.embedding_error)
+        layout.addStretch()
+        return page
+
+    def _training_page(self):
+        page, layout = self._page(
+            "Teach Caracal what to find",
+            "Create a classifier, label positive and negative examples, then train. "
+            "Repeat training and reviewing until its suggestions are useful.",
+        )
+        classifier_row = QHBoxLayout()
+        self.training_classifier = QComboBox()
+        self.training_classifier.setObjectName("guided_training_classifier")
+        self.training_classifier.currentIndexChanged.connect(self._select_training_classifier)
+        classifier_row.addWidget(self.training_classifier, 1)
+        classifier_row.addWidget(_button("New classifier…", self._new_classifier))
+        layout.addLayout(classifier_row)
+        self.training_status = _value()
+        layout.addWidget(self.training_status)
+        preparation = QHBoxLayout()
+        self.prepare_button = _button("Prepare training data", self._prepare_training)
+        preparation.addWidget(self.prepare_button)
+        self.import_audio_button = _button(ImportText.IMPORT, self._import_training_audio)
+        preparation.addWidget(self.import_audio_button)
+        preparation.addStretch()
+        layout.addLayout(preparation)
+        layout.addWidget(_explainer(
+            ImportText.INTRO + " " + ImportText.EXPLANATION + " "
+            "After training, use Quick Review below "
+            "to listen to suggested examples without changing your project.", page,
+        ))
+        self.training_labels = _value()
+        layout.addWidget(self.training_labels)
+        round_row = QHBoxLayout()
+        self.train_button = _button("Train / find examples", self.active_learning.run_round)
+        round_row.addWidget(self.train_button)
+        round_row.addStretch()
+        layout.addLayout(round_row)
+        self.training_round = _value()
+        layout.addWidget(self.training_round)
+        suggestions = QGroupBox("Review suggestions")
+        suggestions_layout = QVBoxLayout(suggestions)
+        self.candidate_description = _value("No suggested examples yet.")
+        suggestions_layout.addWidget(self.candidate_description)
+        listen_row = QHBoxLayout()
+        self.listen_button = _button("Listen / view spectrogram…", self._open_quick_review)
+        self.candidate_back = _button("← Example", self.active_learning.previous_candidate)
+        self.candidate_next = _button("Example →", self.active_learning.next_candidate)
+        listen_row.addWidget(self.listen_button)
+        listen_row.addWidget(self.candidate_back)
+        listen_row.addWidget(self.candidate_next)
+        suggestions_layout.addLayout(listen_row)
+        label_row = QHBoxLayout()
+        self.candidate_yes = _button("✓ This sound", self.active_learning.label_current_candidate_positive)
+        self.candidate_no = _button("✕ Not this sound", self.active_learning.label_current_candidate_negative)
+        self.candidate_skip = _button("Skip", self.active_learning.skip_current_candidate_as_unlabelled)
+        label_row.addWidget(self.candidate_yes)
+        label_row.addWidget(self.candidate_no)
+        label_row.addWidget(self.candidate_skip)
+        label_row.addStretch()
+        suggestions_layout.addLayout(label_row)
+        layout.addWidget(suggestions)
+        layout.addStretch()
+        return page
+
+    def _detections_page(self):
+        page, layout = self._page(
+            "Find and review detections",
+            "Use your trained classifier to search saved embeddings.",
+        )
+        controls = QHBoxLayout()
+        controls.addWidget(QLabel("Classifier"))
+        self.detection_classifier = QComboBox()
+        self.detection_classifier.setObjectName("guided_detection_classifier")
+        self.detection_classifier.currentIndexChanged.connect(self._select_detection_classifier)
+        controls.addWidget(self.detection_classifier, 1)
+        controls.addWidget(QLabel("Score ≥"))
+        self.score = QDoubleSpinBox()
+        self.score.setRange(0.0, 1.0)
+        self.score.setSingleStep(0.05)
+        self.score.setDecimals(2)
+        self.score.setValue(0.5)
+        controls.addWidget(self.score)
+        layout.addLayout(controls)
+        scan_row = QHBoxLayout()
+        self.scan_button = _button("Find detections", self._start_scan)
+        self.cancel_scan_button = _button("Cancel scan", self.detections.cancel_scan)
+        self.export_button = _button("Export CSV…", self.detections.export_csv)
+        scan_row.addWidget(self.scan_button)
+        scan_row.addWidget(self.cancel_scan_button)
+        scan_row.addWidget(self.export_button)
+        scan_row.addStretch()
+        layout.addLayout(scan_row)
+        self.detection_status = _value()
+        layout.addWidget(self.detection_status)
+        self.detection_coverage_warning = _explainer(Text.COVERAGE_WARNING, page)
+        layout.addWidget(self.detection_coverage_warning)
+        self.detection_progress = QProgressBar()
+        self.detection_progress.setRange(0, 0)
+        self.detection_progress.setTextVisible(False)
+        self.detection_progress.hide()
+        layout.addWidget(self.detection_progress)
+        self.detections_table = QTableWidget(0, 3)
+        self.detections_table.setObjectName("guided_detections_table")
+        self.detections_table.setHorizontalHeaderLabels(("Score", "Recording ID", "Chunk"))
+        self.detections_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.detections_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.detections_table.setMinimumHeight(240)
+        self.detections_table.cellDoubleClicked.connect(self._open_detection)
+        layout.addWidget(self.detections_table)
+        browse = QHBoxLayout()
+        self.previous_results = _button("← Results", lambda: self.detections.change_page(-1))
+        self.next_results = _button("Results →", lambda: self.detections.change_page(1))
+        self.open_result = _button("Open selection in Explorer", self._open_detection)
+        browse.addWidget(self.previous_results)
+        browse.addWidget(self.next_results)
+        browse.addStretch()
+        browse.addWidget(self.open_result)
+        layout.addLayout(browse)
+        layout.addWidget(_explainer(
+            "Double-click a detection to inspect it in Explorer. For grouping "
+            "and bulk labelling, switch to Advanced Mode.", page,
+        ))
+        layout.addStretch()
+        return page
+
+    def _setup_inputs(self):
+        return self.data_path.text().strip(), self.model_path.text().strip()
+
+    def _configured_inputs(self):
+        definition = self.pipeline.pipeline_definitions.get(PipelineController.GUIDED_PIPELINE_NAME)
+        if definition is None:
+            return None
+        return tuple(next((stage.parameters.get(key) for stage in definition.stages
+                           if stage.stage_type == kind), None)
+                     for kind, key in (("caracal_streamer", "rootpath"),
+                                       ("embeddings_creator", "model_path")))
+
+    def _setup_ready(self):
+        result = self._setup_result
+        return (result is not None and result.ready
+                and (result.root, result.model) == self._setup_inputs())
+
+    def _setup_committed(self):
+        return self._setup_ready() and self._configured_inputs() == self._setup_inputs()
+
+    def _can_configure(self):
+        return (self.pipeline.model.status not in _ACTIVE_RUN
+                and not self.pipeline.model.activation_pending)
+
+    def _queue_setup_check(self, *_args):
+        self._setup_generation += 1
+        self._setup_result = None
+        self._setup_pending = True
+        root, _ = self._setup_inputs()
+        self.setup_status.setText(Text.CHECKING if root else Text.NO_SELECTION)
+        self.setup_model_status.clear()
+        self._setup_timer.start()
+        self._refresh_navigation()
+
+    def _start_setup_check(self):
+        # At most one filesystem scan per view. A later edit replaces the
+        # queued request; older results never enable Continue.
+        if self._setup_worker is not None or not self._setup_pending:
+            return
+        self._setup_pending = False
+        worker = _SetupWorker(self._setup_generation, *self._setup_inputs())
+        worker.signals.finished.connect(self._finish_setup_check, Qt.ConnectionType.QueuedConnection)
+        self._setup_worker = worker
+        QThreadPool.globalInstance().start(worker)
+
+    @Slot(int, object)
+    def _finish_setup_check(self, generation, result):
+        self._setup_worker = None
+        if generation == self._setup_generation:
+            self._setup_result = result
+            if not result.root:
+                message = Text.NO_SELECTION
+            elif not result.folder_accessible:
+                message = Text.INVALID_FOLDER
+            elif result.session_count:
+                message = Text.SESSIONS_FOUND.format(count=result.session_count)
+            else:
+                message = Text.NO_RECORDINGS
+            if result.missing_count:
+                message += "\n" + Text.MISSING_SYSLOGS.format(count=result.missing_count)
+            self.setup_status.setText(message)
+            self.setup_model_status.setText(Text.MODEL_READY if result.model_exists else Text.MODEL_MISSING)
+            if not result.model_exists:
+                self.advanced_settings.setChecked(True)
+            if not self._setup_committed() and self.pages.currentIndex() > 0:
+                self.pages.setCurrentIndex(0)
+        if self._setup_pending and not self._setup_timer.isActive():
+            self._start_setup_check()
+        self.refresh()
+
+    def _coverage_now(self):
+        run = self.pipeline.model
+        if (run.incremental and run.selected_pipeline == PipelineController.GUIDED_PIPELINE_NAME
+                and run.status in _ACTIVE_RUN and run.initial_coverage is not None):
+            base = run.initial_coverage
+            return Coverage(base.total, min(base.total, base.prepared + run.audio_seconds_processed),
+                            base.chunks + run.chunks_processed, base.recordings)
+        return self._coverage
+
+    def _invalidate_coverage(self):
+        self._coverage_generation += 1
+        self._coverage = None
+        self._coverage_definition = None
+        self._coverage_pending = False
+        self._coverage_error = None
+
+    def _request_coverage(self, definition):
+        self._invalidate_coverage()
+        self._coverage_definition = definition.copy()
+        self._coverage_pending = True
+        worker = _CoverageWorker(self._coverage_generation, self.pipeline.pipeline_factory,
+                                 definition.copy())
+        worker.signals.finished.connect(self._coverage_finished)
+        self._coverage_worker = worker
+        QThreadPool.globalInstance().start(worker)
+
+    @Slot(int, object)
+    def _coverage_finished(self, generation, result):
+        if generation != self._coverage_generation:
+            return
+        self._coverage_pending = False
+        self._coverage_worker = None
+        if isinstance(result, Coverage):
+            self._coverage = result
+        else:
+            self._coverage_error = str(result)
+        if self._stop_and_train:
+            self._stop_and_train = False
+            if (self._coverage is not None and self._coverage.chunks
+                    and self.pipeline.model.status is not PipelineRunStatus.FAILED):
+                self.go_to(2)
+        self.refresh()
+
+    def _analysis_busy(self):
+        active = self.active_learning.model
+        return (active.round_running or active.status is ActiveLearningStatus.PREPARING
+                or self.detections.model.scanning)
+
+    def _refresh_navigation(self):
+        index = self.pages.currentIndex()
+        committed = self._setup_committed()
+        run = self.pipeline.model
+        busy = run.status in _ACTIVE_RUN
+        guided_run = run.selected_pipeline == PipelineController.GUIDED_PIPELINE_NAME
+        coverage = self._coverage_now()
+        has_audio = coverage is not None and coverage.chunks > 0
+        self.step_progress.setText(Text.STEP_PROGRESS.format(current=index + 1, total=self.pages.count()))
+        self.back_button.setEnabled(index > 0 and not busy)
+        self.next_button.setText(Text.CONTINUE_PREPARATION if index == 0 else
+                                 (Text.STOP_AND_TRAIN if busy else Text.CONTINUE_TRAINING)
+                                 if index == 1 else "Next →")
+        self.next_button.setVisible(index < self.pages.count() - 1)
+        if index == 0:
+            enabled = not busy and self._setup_ready() and (committed or self._can_configure())
+        elif index == 1:
+            enabled = committed and has_audio and (not busy or (guided_run and run.status in {
+                PipelineRunStatus.RUNNING, PipelineRunStatus.PAUSED}))
+        else:
+            enabled = committed and has_audio and not busy
+        self.next_button.setEnabled(enabled)
+        for step, button in enumerate(self.step_buttons):
+            button.setEnabled(step == index or (not busy and (step == 0 or
+                              (committed and (step == 1 or has_audio)))))
+            button.setChecked(step == index)
+
+    def _advance(self):
+        self._restore_step = None
+        index = self.pages.currentIndex()
+        if index == 0:
+            if self._save_setup():
+                self.go_to(1)
+        elif index == 1 and self.pipeline.model.status in _ACTIVE_RUN:
+            self._stop_and_train = True
+            self.pipeline.stop()
+        else:
+            self.go_to(index + 1)
+
+    def go_to(self, index):
+        self._restore_step = None
+        if index < 0 or index >= self.pages.count():
+            return
+        coverage = self._coverage_now()
+        if (self.pipeline.model.status in _ACTIVE_RUN and index != self.pages.currentIndex()
+                or index > 0 and not self._setup_committed()
+                or index > 1 and (coverage is None or not coverage.chunks)):
+            self._refresh_navigation()
+            return
+        if index == 1 and self.pages.currentIndex() > 1 and not self._coverage_pending:
+            self._invalidate_coverage()
+        self.pages.setCurrentIndex(index)
+        self.refresh()
+
+    def restore_step(self, index):
+        """Restore navigation only after asynchronous readiness checks finish."""
+        self._restore_step = index
+        self.refresh()
+
+    def _try_restore_step(self):
+        index = self._restore_step
+        if index is None:
+            return
+        if index == 0:
+            self._restore_step = None
+            self.pages.setCurrentIndex(0)
+        elif self._setup_committed():
+            coverage = self._coverage_now()
+            if index == 1 or (coverage is not None and coverage.chunks):
+                if self.pipeline.model.status not in _ACTIVE_RUN:
+                    self._restore_step = None
+                    self.pages.setCurrentIndex(index)
+            elif not self._coverage_pending:
+                self._restore_step = None
+                self.pages.setCurrentIndex(1)
+        elif self._setup_result is not None and not self._setup_ready():
+            self._restore_step = None
+
+    def _browse_data(self):
+        chosen = QFileDialog.getExistingDirectory(
+            self, "Select CARACAL recordings", self.data_path.text() or str(Path.home())
+        )
+        if chosen:
+            if chosen == self.data_path.text():
+                self._queue_setup_check()
+            else:
+                self.data_path.setText(chosen)
+            self.commit_setup()
+
+    def _browse_model(self):
+        chosen, _ = QFileDialog.getOpenFileName(
+            self, "Select ONNX model", self.model_path.text(), "ONNX models (*.onnx);;All files (*)"
+        )
+        if chosen:
+            if chosen == self.model_path.text():
+                self._queue_setup_check()
+            else:
+                self.model_path.setText(chosen)
+            # A model can be chosen before a recording directory.
+            if self.data_path.text().strip():
+                self.commit_setup()
+
+    def _load_configuration(self):
+        definition = self.pipeline.pipeline_definitions.get(PipelineController.GUIDED_PIPELINE_NAME)
+        self._last_definition = definition.copy() if definition is not None else None
+        self._invalidate_coverage()
+        configured = self._configured_inputs()
+        root, model = configured if configured is not None else ("", DEFAULT_MODEL_PATH)
+        self.data_path.setText(root or "")
+        self.model_path.setText(model if model is not None else DEFAULT_MODEL_PATH)
+        self._loaded_inputs = self._setup_inputs()
+        self._queue_setup_check()
+
+    def _save_setup(self):
+        return self._setup_ready() and self.commit_setup()
+
+    def has_pending_setup(self):
+        """Check for uncommitted text edits without writing or prompting."""
+        definition = self.pipeline.pipeline_definitions.get(PipelineController.GUIDED_PIPELINE_NAME)
+        if definition != self._last_definition:
+            return False  # Advanced Mode changed the authoritative definition.
+        inputs = self._setup_inputs()
+        return inputs != self._loaded_inputs and inputs != self._configured_inputs()
+
+    def commit_setup(self):
+        """Flush a guided edit into the shared definition before save/switch.
+
+        Filesystem readiness gates analysis, not project persistence. An
+        offline drive or a pending preflight must not lose a selected path.
+        """
+        old = self.pipeline.pipeline_definitions.get(PipelineController.GUIDED_PIPELINE_NAME)
+        if old != self._last_definition:
+            # Advanced Mode is authoritative when it has edited this definition.
+            self._load_configuration()
+        root, model = self._setup_inputs()
+        configured = self._configured_inputs()
+        if configured == (root, model) or self._loaded_inputs == (root, model):
+            return True  # No guided edit to commit; preserve Advanced settings.
+        if not self._can_configure() or self._analysis_busy():
+            return False
+        if old is not None:
+            old_root = next((stage.parameters.get("rootpath") for stage in old.stages
+                             if stage.stage_type == "caracal_streamer"), None)
+            old_model = next((stage.parameters.get("model_path") for stage in old.stages
+                              if stage.stage_type == "embeddings_creator"), None)
+            if old_root != root or old_model != model:
+                bound = [item.name for item in self.active_learning.model.classifier_definitions
+                         if item.embedding_space is not None
+                         and item.pipeline_name == PipelineController.GUIDED_PIPELINE_NAME]
+                if bound and QMessageBox.question(
+                    self, "Change analysis configuration?",
+                    "Changing the recording folder or model may make previously "
+                    "trained classifiers incompatible with this pipeline.\n\n"
+                    "Bound classifiers: " + ", ".join(bound) + "\n\nContinue?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No,
+                ) != QMessageBox.StandardButton.Yes:
+                    return False
+        try:
+            name = self.pipeline.configure_guided_pipeline(root, model)
+        except (OSError, RuntimeError, TypeError, ValueError) as exc:
+            QMessageBox.warning(self, "Could not save setup", str(exc))
+            self.setup_status.setText(str(exc))
+            return False
+        self._last_definition = self.pipeline.pipeline_definitions[name].copy()
+        self._loaded_inputs = self._setup_inputs()
+        self._invalidate_coverage()
+        self.refresh()
+        return True
+
+    def prepare_for_advanced_mode(self):
+        if not self.commit_setup():
+            return False
+        name = PipelineController.GUIDED_PIPELINE_NAME
+        if (self.pages.currentIndex() == 0 and name in self.pipeline.pipeline_definitions
+                and self._can_configure() and self.pipeline.model.selected_pipeline != name):
+            self.pipeline.select_pipeline(name)
+        return True
+
+    def _start_embeddings(self):
+        name = PipelineController.GUIDED_PIPELINE_NAME
+        if not self._setup_committed():
+            self.go_to(0)
+            return
+        if self._analysis_busy() or self.pipeline.model.status in _ACTIVE_RUN:
+            return
+        self._stop_and_train = False
+        self.pipeline.select_pipeline(name)
+        self.embedding_graph.begin()
+        self.pipeline.start(incremental=True)
+        self.refresh()
+
+    def _sync_classifier_options(self):
+        definitions = self.active_learning.model.classifier_definitions
+        signature = tuple((d.classifier_id, d.name) for d in definitions)
+        if getattr(self, "_classifier_signature", None) != signature:
+            self._classifier_signature = signature
+            for combo in (self.training_classifier, self.detection_classifier):
+                current = combo.currentData()
+                combo.blockSignals(True)
+                combo.clear()
+                for definition in definitions:
+                    combo.addItem(definition.name, definition.classifier_id)
+                index = combo.findData(current) if current else -1
+                combo.setCurrentIndex(index)
+                combo.blockSignals(False)
+        active_id = self.active_learning.model.selected_classifier_id
+        training_index = self.training_classifier.findData(active_id)
+        if self.training_classifier.currentIndex() != training_index:
+            self.training_classifier.blockSignals(True)
+            self.training_classifier.setCurrentIndex(training_index)
+            self.training_classifier.blockSignals(False)
+        detection_id = self.detections.model.classifier_id
+        detection_index = self.detection_classifier.findData(detection_id)
+        if self.detection_classifier.currentIndex() != detection_index:
+            self.detection_classifier.blockSignals(True)
+            self.detection_classifier.setCurrentIndex(detection_index)
+            self.detection_classifier.blockSignals(False)
+
+    def _select_training_classifier(self, index):
+        classifier_id = self.training_classifier.itemData(index) if index >= 0 else None
+        if classifier_id:
+            self.active_learning.select_classifier(classifier_id)
+            self.refresh()
+
+    def _select_detection_classifier(self, index):
+        classifier_id = self.detection_classifier.itemData(index) if index >= 0 else None
+        if classifier_id:
+            self.detections.select_classifier(classifier_id)
+            self.refresh()
+
+    def _new_classifier(self):
+        name, accepted = QInputDialog.getText(self, "New classifier", "Sound to find:")
+        if accepted:
+            if not self.active_learning.create_classifier_named(name):
+                QMessageBox.warning(self, "Could not create classifier",
+                                    self.active_learning.model.error or "Unknown error")
+            self.refresh()
+
+    def _ensure_training_explorer(self):
+        model = self.active_learning.model
+        name = model.bound_pipeline_name or PipelineController.GUIDED_PIPELINE_NAME
+        space = model.embedding_space or model.bound_embedding_space
+        return self.pipeline.ensure_in_explorer(
+            name, expected_hash=space.pipeline_hash if space is not None else None,
+        )
+
+    def _open_quick_review(self):
+        # Also cover restored projects and training prepared in Advanced Mode.
+        if self._ensure_training_explorer():
+            self._quick_review()
+
+    def _import_training_audio(self):
+        model = self.active_learning.model
+        pipeline_name = model.bound_pipeline_name or PipelineController.GUIDED_PIPELINE_NAME
+        if pipeline_name in self.pipeline.pipeline_definitions:
+            self.active_learning.select_pipeline(pipeline_name)
+        self.active_learning.configure_selected_classifier(show_imports=True)
+        self.refresh()
+
+    def _prepare_training(self):
+        model = self.active_learning.model
+        if model.selected_classifier is None:
+            QMessageBox.information(self, "Create a classifier", "Create or select a classifier first.")
+            return
+        pipeline_name = model.bound_pipeline_name or PipelineController.GUIDED_PIPELINE_NAME
+        if pipeline_name not in self.pipeline.pipeline_definitions:
+            QMessageBox.warning(self, "Configure embeddings",
+                                "Save a guided embedding pipeline in Setup first.")
+            return
+        self.active_learning.select_pipeline(pipeline_name)
+        self.active_learning.prepare_selected_pipeline()
+        self._ensure_training_explorer()
+        self.refresh()
+
+    def _start_scan(self):
+        classifier_id = self.detection_classifier.currentData()
+        if not classifier_id:
+            QMessageBox.information(self, "Select a classifier", "Create and train a classifier first.")
+            return
+        self.detections.select_classifier(classifier_id)
+        self.detections.generate(self.score.value())
+        self.refresh()
+
+    def _open_detection(self, row=None, _column=None):
+        if row is None or isinstance(row, bool):
+            row = self.detections_table.currentRow()
+        if row is None or row < 0 or row >= len(self.detections.model.rows):
+            return
+        self.detections.select_row(row)
+        self.detections.open_selected()
+        self._open_explorer()
+
+    def refresh(self):
+        """Render lightweight snapshots; never starts jobs or scans the filesystem."""
+        if self.pipeline is None:
+            return
+        self._sync_classifier_options()
+        guided = self.pipeline.pipeline_definitions.get(PipelineController.GUIDED_PIPELINE_NAME)
+        if guided != self._last_definition:
+            self._load_configuration()
+        run = self.pipeline.model
+        busy = run.status in _ACTIVE_RUN
+        guided_run = run.selected_pipeline == PipelineController.GUIDED_PIPELINE_NAME
+        if self._previous_run_status in _ACTIVE_RUN and not busy:
+            self._invalidate_coverage()
+        self._previous_run_status = run.status
+        if not busy and self._setup_committed() and guided != self._coverage_definition:
+            self._request_coverage(guided)
+        self._try_restore_step()
+        coverage = self._coverage_now() if self._setup_committed() else None
+        if guided != self._graph_definition:
+            self.embedding_graph.clear_history()
+            self._graph_definition = guided.copy() if guided is not None else None
+        graph_active = busy and guided_run and run.incremental
+        # Wait for the current run's inventory rather than plotting stale
+        # pre-run coverage. Keep the trace while the final inventory refreshes.
+        graph_coverage = None if graph_active and run.initial_coverage is None else coverage
+        self.embedding_graph.update_coverage(graph_coverage, graph_active)
+        has_audio = coverage is not None and coverage.chunks > 0
+        complete = coverage is not None and coverage.complete
+        self._refresh_navigation()
+        self.embedding_start.setEnabled(self._setup_committed() and not busy
+                                        and not run.activation_pending and not self._analysis_busy()
+                                        and not self._coverage_pending and not complete)
+        self.embedding_start.setText(Text.RESUME_PROCESSING if has_audio else Text.START_PROCESSING)
+        self.embedding_start.setVisible(not busy and not complete)
+        self.embedding_stop.setVisible(busy and guided_run)
+        self.embedding_stop.setEnabled(run.status in {PipelineRunStatus.STARTING,
+                                                      PipelineRunStatus.RUNNING, PipelineRunStatus.PAUSED})
+        error = self._coverage_error or (run.error if guided_run else None)
+        if self._coverage_pending:
+            status = Text.CHECKING_EMBEDDINGS
+        elif busy and guided_run:
+            status = {PipelineRunStatus.STARTING: Text.STARTING_PROCESSING,
+                      PipelineRunStatus.STOPPING: Text.STOPPING_PROCESSING}.get(run.status, Text.PROCESSING)
+        elif error:
+            status = Text.PROCESSING_FAILED
+        elif complete:
+            status = Text.ALL_PREPARED
+        elif guided_run and run.status is PipelineRunStatus.STOPPED:
+            status = Text.STOPPED_PROCESSING
+        else:
+            status = Text.REUSE_EMBEDDINGS if has_audio else Text.NO_EMBEDDINGS
+        self.embedding_status.setText(status)
+        self.embedding_guidance.setText(Text.PARTIAL_COMPLETE if has_audio else Text.NO_EMBEDDINGS)
+        self.embedding_guidance.setVisible(not complete and not busy)
+        self.detection_coverage_warning.setVisible(not complete)
+        self.embedding_error_button.setVisible(bool(error))
+        self.embedding_error.setText(error or "")
+        if not error:
+            self.embedding_error.hide()
+        if coverage is not None and coverage.total > 0:
+            remaining = max(0., coverage.total - coverage.prepared)
+            percentage = min(1000, round(1000 * coverage.prepared / coverage.total))
+            self.embedding_progress.setRange(0, 1000)
+            self.embedding_progress.setValue(percentage)
+            self.embedding_progress.setFormat("%p%")
+            self.sidebar_progress.setValue(percentage)
+            self.sidebar_coverage.setText(Text.COVERAGE_FORMAT.format(
+                prepared=f"{coverage.prepared / 3600:.2f}", total=f"{coverage.total / 3600:.2f}"))
+            self.embedding_total.setText(f"{coverage.total / 3600:.2f} h")
+            self.embedding_audio.setText(f"{coverage.prepared / 3600:.2f} h")
+            self.embedding_remaining.setText(f"{remaining / 3600:.2f} h")
+            self.embedding_eta.setText(f"{remaining / run.realtime_factor / 3600:.2f} h"
+                                      if busy and guided_run and run.realtime_factor > 0
+                                      else Text.CALCULATING if busy and guided_run else "—")
+        else:
+            self.embedding_progress.setRange(0, 0 if busy or self._coverage_pending else 1000)
+            self.embedding_progress.setValue(0)
+            self.sidebar_progress.setValue(0)
+            self.sidebar_coverage.setText("—")
+            for label in (self.embedding_total, self.embedding_audio, self.embedding_remaining, self.embedding_eta):
+                label.setText("—")
+        self.embedding_speed.setText(f"{run.realtime_factor:.2f}×" if guided_run else "—")
+        self.embedding_elapsed.setText(f"{run.elapsed_seconds:.1f} s" if guided_run else "—")
+
+        active = self.active_learning.model
+        self.training_status.setText(
+            f"Status: {active.status.value}" + (f"\n{active.error}" if active.error else "")
+        )
+        self.prepare_button.setEnabled(
+            not busy and has_audio and active.selected_classifier is not None and
+            active.status is not ActiveLearningStatus.PREPARING and
+            not active.round_running
+        )
+        self.import_audio_button.setEnabled(not busy and active.selected_classifier is not None
+                                            and not active.round_running
+                                            and active.status is not ActiveLearningStatus.PREPARING)
+        self.train_button.setEnabled(not busy and has_audio and active.is_ready and not active.round_running
+                                     and active.positive_label_count > 0)
+        self.training_labels.setText(
+            f"Labels: {active.positive_label_count} positive · {active.negative_label_count} negative"
+        )
+        if active.round_progress is not None and active.round_running:
+            progress = active.round_progress
+            part = (f" ({progress.completed}/{progress.total})" if progress.total else "")
+            round_message = f"{progress.stage.value}{part}"
+        elif active.round_running:
+            round_message = "Training / scoring…"
+        elif active.round_error:
+            round_message = active.round_error
+        elif active.last_round_result is not None:
+            round_message = "Round complete. Review suggested examples or train again."
+        elif active.positive_label_count == 0:
+            round_message = ImportText.INTRO
+        else:
+            round_message = ""
+        self.training_round.setText(round_message)
+        candidate = active.current_candidate
+        if candidate is None:
+            self.candidate_description.setText("No suggested examples yet. Train to generate a review queue.")
+        else:
+            position = active.review_position
+            self.candidate_description.setText(
+                f"Example {position[0]} of {position[1]} · "
+                f"Recording {candidate.ref.recording_id}, chunk {candidate.ref.chunk_index} "
+                f"· score {candidate.probability:.3f}"
+            )
+        can_label = active.is_ready and candidate is not None and not active.round_running
+        self.listen_button.setEnabled(can_label and not busy and not run.activation_pending)
+        for button in (self.candidate_yes, self.candidate_no,
+                       self.candidate_skip, self.candidate_next):
+            button.setEnabled(can_label)
+        self.candidate_back.setEnabled(can_label and active.can_go_previous_candidate)
+
+        model = self.detections.model
+        self.scan_button.setEnabled(
+            not busy and has_audio and not model.scanning and self.detection_classifier.currentData() is not None
+            and active.is_ready and not active.round_running
+            and model.classifier_id == active.selected_classifier_id
+        )
+        self.cancel_scan_button.setEnabled(model.scanning)
+        self.export_button.setEnabled(model.run is not None and not model.scanning)
+        self.detection_progress.setVisible(model.scanning)
+        self.detection_status.setText(
+            self.detections.view.status_label.text() +
+            (f"\n{model.total:,} matching detections" if model.run is not None else "")
+        )
+        self.previous_results.setEnabled(model.page > 0)
+        self.next_results.setEnabled((model.page + 1) * 200 < model.total)
+        self.open_result.setEnabled(bool(model.rows))
+        # Only redraw the table when its page content actually changes.
+        snapshot = (model.run.run_id if model.run else None, model.page,
+                    tuple((item.ref, item.score) for item in model.rows))
+        if snapshot != self._last_detection_page:
+            self._last_detection_page = snapshot
+            self.detections_table.setRowCount(len(model.rows))
+            for row, detection in enumerate(model.rows):
+                for col, value in enumerate((f"{detection.score:.3f}",
+                                             detection.ref.recording_id,
+                                             str(detection.ref.chunk_index))):
+                    self.detections_table.setItem(row, col, QTableWidgetItem(value))
+            self.detections_table.resizeColumnsToContents()
+
+        # Later stages retain their existing controls; do not claim completion
+        # for a different selected pipeline or an uncommitted setup.
+        statuses = (
+            "✓" if self._setup_committed() else "",
+            "✓" if self._setup_committed() and complete else "◐" if has_audio else "",
+            "",  # Classifier and detection readiness will be addressed in later phases.
+            "",
+        )
+        for index, button in enumerate(self.step_buttons):
+            text = f"{index + 1}. {Text.STEP_NAMES[index]}  {statuses[index]}".rstrip()
+            if button.text() != text:
+                button.setText(text)

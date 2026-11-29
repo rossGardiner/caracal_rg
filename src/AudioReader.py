@@ -1,4 +1,5 @@
 import math
+from bisect import bisect_right
 import os
 from dataclasses import dataclass
 
@@ -22,6 +23,7 @@ class AudioMetadata:
     channels: int
     duration_s: float
     file_count: int
+    file_end_samples: tuple[int, ...] = ()
 
 
 class AudioReader:
@@ -61,6 +63,10 @@ class AudioReader:
         self._cached_path = None
         self._cached_audio = None
         self._cached_sample_rate = None
+        # Opt-in for incremental batch reads of immutable recording packets.
+        self.cache_recording_metadata = False
+        self._metadata_packet = None
+        self._metadata = None
 
     # ======================================================
     # Recording information
@@ -81,9 +87,13 @@ class AudioReader:
                 f"AudioPacket {packet.id} has no audio paths"
             )
 
+        if self.cache_recording_metadata and self._metadata_packet is packet:
+            return self._metadata
+
         sample_rate = None
         expected_channels = None
         total_samples = 0
+        file_end_samples = []
 
         for audio_path in packet.audio_paths:
 
@@ -141,16 +151,17 @@ class AudioReader:
             total_samples += int(
                 info.frames
             )
+            file_end_samples.append(total_samples)
 
         assert sample_rate is not None
         assert expected_channels is not None
 
-        return AudioMetadata(
+        metadata = AudioMetadata(
             sample_rate=sample_rate,
             total_samples=total_samples,
             channels=(
                 1
-                if self.is_caracal
+                if self.is_caracal or self._generic_mono(packet)
                 else expected_channels
             ),
             duration_s=(
@@ -158,7 +169,17 @@ class AudioReader:
                 / sample_rate
             ),
             file_count=len(packet.audio_paths),
+            file_end_samples=tuple(file_end_samples),
         )
+        if self.cache_recording_metadata:
+            self._metadata_packet = packet
+            self._metadata = metadata
+        return metadata
+
+    def _generic_mono(self, packet):
+        # Only packets produced by the new generic source opt into mono mixing.
+        # Other existing non-CARACAL readers keep their channel semantics.
+        return not self.is_caracal and packet.misc_metadata.get("source") == "generic_audio"
 
     def get_info(
         self,
@@ -366,19 +387,11 @@ class AudioReader:
         parts = []
         file_start_sample = 0
 
-        for audio_path in packet.audio_paths:
-            file_info = sf.info(
-                audio_path
-            )
-
-            file_samples = int(
-                file_info.frames
-            )
-
-            file_end_sample = (
-                file_start_sample
-                + file_samples
-            )
+        file_ends = metadata.file_end_samples
+        for file_index in range(bisect_right(file_ends, start_sample), len(file_ends)):
+            audio_path = packet.audio_paths[file_index]
+            file_start_sample = file_ends[file_index - 1] if file_index else 0
+            file_end_sample = file_ends[file_index]
 
             if end_sample <= file_start_sample:
                 break
@@ -459,6 +472,9 @@ class AudioReader:
                 parts,
                 axis=0,
             )
+
+        if self._generic_mono(packet) and waveform.shape[1] > 1:
+            waveform = waveform.mean(axis=1, keepdims=True, dtype=np.float32)
 
         return (
             waveform,
@@ -604,12 +620,11 @@ class AudioReader:
                 "sample_count must be greater than zero"
             )
 
-        (
-            sample_rate,
-            total_samples,
-        ) = self.get_info(
-            packet
-        )
+        metadata = self.get_metadata(packet)
+        if self._generic_mono(packet):
+            return self._read_samples_direct(packet, start_sample, sample_count, metadata)
+        sample_rate = metadata.sample_rate
+        total_samples = metadata.total_samples
 
         if start_sample >= total_samples:
             raise ValueError(
@@ -625,44 +640,16 @@ class AudioReader:
 
         parts = []
 
-        #
-        # Logical starting sample of the current physical WAV.
-        #
-        file_start_sample = 0
-
-        for audio_path in packet.audio_paths:
-
-            file_info = sf.info(
-                audio_path
-            )
-
-            file_samples = int(
-                file_info.frames
-            )
-
-            file_end_sample = (
-                file_start_sample
-                + file_samples
-            )
-
-            # ----------------------------------------------
-            # No overlap with requested region
-            # ----------------------------------------------
-
-            if (
-                end_sample
-                <= file_start_sample
-            ):
+        # Locate the first overlapping WAV without re-reading earlier headers.
+        file_ends = metadata.file_end_samples
+        first_file = bisect_right(file_ends, start_sample)
+        for file_index in range(first_file, len(file_ends)):
+            audio_path = packet.audio_paths[file_index]
+            file_start_sample = file_ends[file_index - 1] if file_index else 0
+            file_end_sample = file_ends[file_index]
+            if end_sample <= file_start_sample:
                 break
-
-            if (
-                start_sample
-                >= file_end_sample
-            ):
-                file_start_sample = (
-                    file_end_sample
-                )
-
+            if file_end_sample <= file_start_sample:
                 continue
 
             # ----------------------------------------------
@@ -710,10 +697,6 @@ class AudioReader:
                     local_start:
                     local_end
                 ]
-            )
-
-            file_start_sample = (
-                file_end_sample
             )
 
         if not parts:
