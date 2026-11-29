@@ -119,11 +119,33 @@ def verify_dummy_data(root: Path) -> None:
             )
 
 
+def verify_classifier_models(root: Path, expected: tuple[str, ...] = ("lion",)) -> tuple[str, ...]:
+    """Check the shared classifier assets using the application's own loader."""
+    from src.ModelLibrary import ModelLibrary
+
+    if not root.is_dir():
+        raise SystemExit(f"Missing bundled classifier library: {root}")
+    names = tuple(sorted(p.name for p in root.iterdir()
+                         if p.is_dir() and not p.name.startswith(".")))
+    for name in expected:
+        if name not in names:
+            raise SystemExit(f"Missing bundled classifier: {root / name}")
+    for name in names:
+        directory = root / name
+        try:
+            ModelLibrary.load(directory)
+        except Exception as exc:
+            raise SystemExit(f"Invalid bundled classifier at {directory}: {exc}") from exc
+    return names
+
+
 def bundle(platform: str, model: Path) -> Path:
     # Real user recordings and embedding caches are referenced by path, not bundled.
     # Only the small synthetic sample dataset is packaged into the application.
     dummy_data = ROOT / "assets" / "dummy_data"
     verify_dummy_data(dummy_data)
+    classifier_models = ROOT / "assets" / "models"
+    classifier_names = verify_classifier_models(classifier_models)
     # During the application rename this resource was called caracal.qss.
     # Accept either checkout layout, and bundle both names so either version
     # of ApplicationTheme.py can find the stylesheet at runtime.
@@ -153,6 +175,7 @@ def bundle(platform: str, model: Path) -> Path:
         "--paths", str(ROOT),
         "--add-data", f"{model}{os.pathsep}assets",
         "--add-data", f"{dummy_data}{os.pathsep}assets/dummy_data",
+        "--add-data", f"{classifier_models}{os.pathsep}assets/models",
         "--add-data", f"{staged_styles / 'application.qss'}{os.pathsep}src/styles",
         "--add-data", f"{staged_styles / 'caracal.qss'}{os.pathsep}src/styles",
         # PipelineFactory loads the Caracal stage dynamically. Make sure it
@@ -166,13 +189,15 @@ def bundle(platform: str, model: Path) -> Path:
     run(args)
 
     # Check the generated distribution, not just the source checkout. This
-    # guards against accidentally shipping a build with missing example data.
+    # guards against accidentally shipping a build with missing assets.
     if platform.startswith("macos"):
-        bundled_data = ROOT / "dist" / f"{NAME}.app" / "Contents" / "Resources" / "assets" / "dummy_data"
+        bundled_assets = ROOT / "dist" / f"{NAME}.app" / "Contents" / "Resources" / "assets"
     else:
-        bundled_data = ROOT / "dist" / NAME / "assets" / "dummy_data"
-    verify_dummy_data(bundled_data)
-    print(f"Bundled Caracal example data: {bundled_data}", flush=True)
+        bundled_assets = ROOT / "dist" / NAME / "assets"
+    verify_dummy_data(bundled_assets / "dummy_data")
+    print(f"Bundled Caracal example data: {bundled_assets / 'dummy_data'}", flush=True)
+    verify_classifier_models(bundled_assets / "models", expected=classifier_names)
+    print(f"Bundled classifiers: {', '.join(classifier_names)}", flush=True)
 
     if platform.startswith(("windows", "linux")):
         # A frozen CUDA provider library is required for a GPU-capable build.

@@ -9,6 +9,12 @@
 !assets/dummy_data/
 !assets/dummy_data/**
 
+# Ship the portable classifiers with desktop builds.
+!assets/models/
+!assets/models/**/
+!assets/models/**/metadata.json
+!assets/models/**/weights.pt
+
 # Allow the release builder and test-data generator in a fresh checkout.
 !scripts/
 !scripts/*.py
