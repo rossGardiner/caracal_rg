@@ -161,7 +161,7 @@ class AudioReader:
             total_samples=total_samples,
             channels=(
                 1
-                if self.is_caracal
+                if self.is_caracal or self._generic_mono(packet)
                 else expected_channels
             ),
             duration_s=(
@@ -175,6 +175,11 @@ class AudioReader:
             self._metadata_packet = packet
             self._metadata = metadata
         return metadata
+
+    def _generic_mono(self, packet):
+        # Only packets produced by the new generic source opt into mono mixing.
+        # Other existing non-CARACAL readers keep their channel semantics.
+        return not self.is_caracal and packet.misc_metadata.get("source") == "generic_audio"
 
     def get_info(
         self,
@@ -382,19 +387,11 @@ class AudioReader:
         parts = []
         file_start_sample = 0
 
-        for audio_path in packet.audio_paths:
-            file_info = sf.info(
-                audio_path
-            )
-
-            file_samples = int(
-                file_info.frames
-            )
-
-            file_end_sample = (
-                file_start_sample
-                + file_samples
-            )
+        file_ends = metadata.file_end_samples
+        for file_index in range(bisect_right(file_ends, start_sample), len(file_ends)):
+            audio_path = packet.audio_paths[file_index]
+            file_start_sample = file_ends[file_index - 1] if file_index else 0
+            file_end_sample = file_ends[file_index]
 
             if end_sample <= file_start_sample:
                 break
@@ -475,6 +472,9 @@ class AudioReader:
                 parts,
                 axis=0,
             )
+
+        if self._generic_mono(packet) and waveform.shape[1] > 1:
+            waveform = waveform.mean(axis=1, keepdims=True, dtype=np.float32)
 
         return (
             waveform,
@@ -621,6 +621,8 @@ class AudioReader:
             )
 
         metadata = self.get_metadata(packet)
+        if self._generic_mono(packet):
+            return self._read_samples_direct(packet, start_sample, sample_count, metadata)
         sample_rate = metadata.sample_rate
         total_samples = metadata.total_samples
 

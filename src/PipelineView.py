@@ -540,6 +540,10 @@ class _StageEditorDialog(QDialog):
         buttons.rejected.connect(self.reject)
 
         layout = QVBoxLayout(self)
+        if stage_type.stage_type == "generic_audio_source":
+            description = QLabel("Load standard audio files. Sampling rates and audio formats are detected automatically.")
+            description.setWordWrap(True)
+            layout.addWidget(description)
         layout.addLayout(form)
         layout.addWidget(buttons)
 
@@ -633,13 +637,23 @@ class _StageEditorDialog(QDialog):
             return editor
 
         line_edit = QLineEdit(str(value))
-        if parameter.kind not in {"file", "directory"}:
+        if parameter.kind not in {"file", "directory", "file_or_directory"}:
             return line_edit
 
         container = QWidget()
         layout = QHBoxLayout(container)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(line_edit)
+
+        if parameter.kind == "file_or_directory":
+            for kind, label in (("audio_file", "Select audio file"),
+                                ("audio_directory", "Select audio directory")):
+                browse = QPushButton(label)
+                browse.clicked.connect(
+                    lambda checked=False, k=kind, target=line_edit: self._browse_path(k, target)
+                )
+                layout.addWidget(browse)
+            return container
 
         browse = QPushButton("Browse…")
         browse.clicked.connect(
@@ -650,16 +664,16 @@ class _StageEditorDialog(QDialog):
         return container
 
     def _browse_path(self, kind: str, target: QLineEdit):
-        if kind == "directory":
+        if kind in {"directory", "audio_directory"}:
             path = QFileDialog.getExistingDirectory(
                 self,
-                "Choose directory",
+                "Select audio directory" if kind == "audio_directory" else "Choose directory",
                 target.text(),
             )
         else:
             path, _ = QFileDialog.getOpenFileName(
                 self,
-                "Choose file",
+                "Select audio file" if kind == "audio_file" else "Choose file",
                 target.text(),
             )
 

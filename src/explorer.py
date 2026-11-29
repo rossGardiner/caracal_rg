@@ -419,6 +419,7 @@ def main():
                 view=quick_review_view,
                 active_learning_controller=active_learning_controller,
                 explorer_controller=explorer_controller,
+                pipeline_controller=pipeline_controller,
                 parent=quick_review_view,
             )
             active_learning_view.quick_review_requested.connect(quick_review_controller.show)

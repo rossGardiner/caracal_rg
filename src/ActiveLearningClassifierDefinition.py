@@ -6,6 +6,7 @@ from uuid import uuid4
 from src.ActiveLearner import ActiveLearningParameters, BinaryLabel
 from src.BinaryEmbeddingClassifier import BinaryClassifierParameters
 from src.EmbeddingCorpus import EmbeddingRef, EmbeddingSpaceKey
+from src.ImportedPositiveExamples import ImportedPositiveExamples, MAX_CLASSIFIER_BYTES
 
 
 @dataclass(frozen=True, order=True)
@@ -62,6 +63,7 @@ class ActiveLearningClassifierDefinition:
     classifier_parameters: BinaryClassifierParameters = BinaryClassifierParameters()
     active_learning_parameters: ActiveLearningParameters = ActiveLearningParameters()
     labels: tuple[LabelledEmbedding, ...] = ()
+    imported_examples: tuple[ImportedPositiveExamples, ...] = ()
 
     def __post_init__(self):
         classifier_id = str(self.classifier_id).strip()
@@ -95,6 +97,15 @@ class ActiveLearningClassifierDefinition:
         if not all(isinstance(item, LabelledEmbedding) for item in labels):
             raise TypeError("labels must contain LabelledEmbedding objects")
 
+        imports = tuple(self.imported_examples)
+        if any(not isinstance(item, ImportedPositiveExamples) or item.space != self.embedding_space for item in imports):
+            raise ValueError("Imported examples must match the classifier embedding space")
+        if len({item.digest for item in imports}) != len(imports) or len({item.dimension for item in imports}) > 1:
+            raise ValueError("Duplicate or incompatible imported examples")
+        if sum(len(item.data) for item in imports) > MAX_CLASSIFIER_BYTES:
+            raise ValueError("Imported training data is too large")
+        object.__setattr__(self, "imported_examples", imports)
+
         refs = tuple(item.ref for item in labels)
         if len(set(refs)) != len(refs):
             raise ValueError("A classifier cannot contain duplicate labelled refs")
@@ -113,7 +124,7 @@ class ActiveLearningClassifierDefinition:
 
     @property
     def positive_count(self):
-        return sum(item.label is BinaryLabel.POSITIVE for item in self.labels)
+        return sum(item.label is BinaryLabel.POSITIVE for item in self.labels) + sum(item.count for item in self.imported_examples)
 
     @property
     def negative_count(self):
@@ -236,6 +247,7 @@ class ActiveLearningClassifierDefinition:
                 self.active_learning_parameters
             ),
             "labels": [item.to_dict() for item in self.labels],
+            "imported_examples": [item.to_dict() for item in self.imported_examples],
         }
 
     @classmethod
@@ -276,6 +288,7 @@ class ActiveLearningClassifierDefinition:
                 classifier_parameters=classifier_parameters,
                 active_learning_parameters=active_learning_parameters,
                 labels=labels,
+                imported_examples=tuple(ImportedPositiveExamples.from_dict(item) for item in payload.get("imported_examples", [])),
             )
         except (KeyError, TypeError, ValueError) as exc:
             raise ValueError("Invalid classifier definition") from exc

@@ -1,6 +1,6 @@
 """Controller for the Active Learning tab."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 
 from PySide6.QtCore import QObject, Signal, Slot
@@ -23,6 +23,7 @@ from src.EmbeddingCorpus import EmbeddingRef, EmbeddingSpaceKey
 from src.EmbeddingCorpusLoader import EmbeddingCorpusLoader
 from src.EmbeddingsCreator import EmbeddingsCreator
 from src.LatestJobRunner import LatestJobRunner
+from src.ImportedPositiveExamples import import_audio, MAX_CLASSIFIER_BYTES, MAX_PROJECT_BYTES
 from src.PipelineDefinition import PipelineDefinition
 from src.PipelineFactory import PipelineFactory
 
@@ -219,7 +220,7 @@ class ActiveLearningController(QObject):
         return True
 
     @Slot()
-    def configure_selected_classifier(self):
+    def configure_selected_classifier(self, show_imports=False):
         """Edit the selected classifier's durable training/review configuration.
 
         Model changes invalidate fitted weights. Review-only changes retain the
@@ -234,13 +235,25 @@ class ActiveLearningController(QObject):
         ):
             return
 
-        selected = self.view.prompt_classifier_parameters(definition)
+        pipeline_name = self.model.selected_pipeline_name
+        pipeline = self._definitions.get(pipeline_name)
+        importer = None if pipeline is None else partial(
+            import_audio, self.pipeline_factory, pipeline.copy(), definition.embedding_space)
+        other_bytes = sum(len(example.data) for item in self.model.classifier_definitions
+                          if item.classifier_id != definition.classifier_id for example in item.imported_examples)
+        selected = self.view.prompt_classifier_parameters(
+            definition, importer=importer,
+            budget=min(MAX_CLASSIFIER_BYTES, MAX_PROJECT_BYTES - other_bytes),
+            show_imports=show_imports,
+        )
         if selected is None:
             return
         # A modal dialog still processes Qt events: don't apply changes to a
         # classifier that was switched or started a job in the meantime.
         if (
             self.model.selected_classifier != definition
+            or self.model.selected_pipeline_name != pipeline_name
+            or self._definitions.get(pipeline_name) != pipeline
             or self.model.status is ActiveLearningStatus.PREPARING
             or self.model.round_running
         ):
@@ -251,6 +264,10 @@ class ActiveLearningController(QObject):
                 classifier_parameters=selected[0],
                 active_learning_parameters=selected[1],
             )
+            imports = selected[2]
+            if imports and updated.embedding_space is None:
+                updated = updated.with_binding(pipeline_name=pipeline_name, embedding_space=imports[0].space)
+            updated = replace(updated, imported_examples=imports)
         except (TypeError, ValueError) as exc:
             self.model.error = f"Invalid classifier settings: {exc}"
             self.refresh_view()
@@ -261,6 +278,7 @@ class ActiveLearningController(QObject):
 
         training_changed = (
             updated.classifier_parameters != definition.classifier_parameters
+            or updated.imported_examples != definition.imported_examples
         )
         previous_definitions = self.model.classifier_definitions
         replacements = tuple(
@@ -863,6 +881,7 @@ class ActiveLearningController(QObject):
             corpus=corpus,
             classifier=classifier,
             parameters=classifier_definition.active_learning_parameters,
+            imported_examples=classifier_definition.imported_examples,
         )
         for item in classifier_definition.labels:
             learner.label(item.ref, item.label)

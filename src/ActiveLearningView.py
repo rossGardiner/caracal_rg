@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
 
 from src.ActiveLearner import ActiveLearningStage, BinaryLabel
 from src.ActiveLearningModel import ActiveLearningModel, ActiveLearningStatus
+from src import ImportedPositiveText as ImportText
 
 
 class ActiveLearningView(QWidget):
@@ -288,7 +289,7 @@ class ActiveLearningView(QWidget):
         training_layout = QVBoxLayout(training_group)
         training_hint = QLabel(
             "Select a recording chunk in Explorer, label a positive example, "
-            "then train the classifier."
+            "then train the classifier. " + ImportText.INTRO
         )
         training_hint.setWordWrap(True)
         training_layout.addWidget(training_hint)
@@ -426,11 +427,11 @@ class ActiveLearningView(QWidget):
                 continue
             return name
 
-    def prompt_classifier_parameters(self, definition):
+    def prompt_classifier_parameters(self, definition, **options):
         """Return configured parameter objects, or None when dismissed."""
         from src.ActiveLearningSettingsDialog import ActiveLearningSettingsDialog
 
-        dialog = ActiveLearningSettingsDialog(definition, self)
+        dialog = ActiveLearningSettingsDialog(definition, self, **options)
         if dialog.exec() == dialog.DialogCode.Accepted:
             return dialog.parameters
         return None

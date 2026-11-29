@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
 from src.PipelineController import PipelineController
 from src.PipelineDefinitions import DEFAULT_MODEL_PATH
 from src import GuidedModeText as Text
+from src import ImportedPositiveText as ImportText
 from src.GuidedModeStyle import GUIDED_STYLE
 from src.GuidedWorkflowState import SetupCheck, check_setup
 from src.PipelineRunModel import PipelineRunStatus
@@ -347,14 +348,14 @@ class GuidedMode(QWidget):
         layout.addWidget(self.training_status)
         preparation = QHBoxLayout()
         self.prepare_button = _button("Prepare training data", self._prepare_training)
-        self.explorer_button = _button("Choose initial examples in Explorer", self._open_labeling)
         preparation.addWidget(self.prepare_button)
-        preparation.addWidget(self.explorer_button)
+        self.import_audio_button = _button(ImportText.IMPORT, self._import_training_audio)
+        preparation.addWidget(self.import_audio_button)
         preparation.addStretch()
         layout.addLayout(preparation)
         layout.addWidget(_explainer(
-            "For the first positive example, select a recording and chunk in Explorer "
-            "and label it in Active Learning. After training, use Quick Review below "
+            ImportText.INTRO + " " + ImportText.EXPLANATION + " "
+            "After training, use Quick Review below "
             "to listen to suggested examples without changing your project.", page,
         ))
         self.training_labels = _value()
@@ -371,7 +372,7 @@ class GuidedMode(QWidget):
         self.candidate_description = _value("No suggested examples yet.")
         suggestions_layout.addWidget(self.candidate_description)
         listen_row = QHBoxLayout()
-        self.listen_button = _button("Listen / view spectrogram…", self._quick_review)
+        self.listen_button = _button("Listen / view spectrogram…", self._open_quick_review)
         self.candidate_back = _button("← Example", self.active_learning.previous_candidate)
         self.candidate_next = _button("Example →", self.active_learning.next_candidate)
         listen_row.addWidget(self.listen_button)
@@ -809,18 +810,26 @@ class GuidedMode(QWidget):
                                     self.active_learning.model.error or "Unknown error")
             self.refresh()
 
-    def _open_labeling(self):
-        # Explorer must use the same embedding space as the classifier for
-        # Positive/Negative labels to be accepted. Activate asynchronously.
+    def _ensure_training_explorer(self):
         model = self.active_learning.model
         name = model.bound_pipeline_name or PipelineController.GUIDED_PIPELINE_NAME
-        if (name in self.pipeline.pipeline_definitions
-                and self.pipeline.model.active_pipeline_name != name
-                and not self.pipeline.model.activation_pending
-                and self.pipeline.model.status not in _ACTIVE_RUN):
-            self.pipeline.select_pipeline(name)
-            self.pipeline.use_in_explorer()
-        self._open_explorer()
+        space = model.embedding_space or model.bound_embedding_space
+        return self.pipeline.ensure_in_explorer(
+            name, expected_hash=space.pipeline_hash if space is not None else None,
+        )
+
+    def _open_quick_review(self):
+        # Also cover restored projects and training prepared in Advanced Mode.
+        if self._ensure_training_explorer():
+            self._quick_review()
+
+    def _import_training_audio(self):
+        model = self.active_learning.model
+        pipeline_name = model.bound_pipeline_name or PipelineController.GUIDED_PIPELINE_NAME
+        if pipeline_name in self.pipeline.pipeline_definitions:
+            self.active_learning.select_pipeline(pipeline_name)
+        self.active_learning.configure_selected_classifier(show_imports=True)
+        self.refresh()
 
     def _prepare_training(self):
         model = self.active_learning.model
@@ -834,6 +843,7 @@ class GuidedMode(QWidget):
             return
         self.active_learning.select_pipeline(pipeline_name)
         self.active_learning.prepare_selected_pipeline()
+        self._ensure_training_explorer()
         self.refresh()
 
     def _start_scan(self):
@@ -947,6 +957,9 @@ class GuidedMode(QWidget):
             active.status is not ActiveLearningStatus.PREPARING and
             not active.round_running
         )
+        self.import_audio_button.setEnabled(not busy and active.selected_classifier is not None
+                                            and not active.round_running
+                                            and active.status is not ActiveLearningStatus.PREPARING)
         self.train_button.setEnabled(not busy and has_audio and active.is_ready and not active.round_running
                                      and active.positive_label_count > 0)
         self.training_labels.setText(
@@ -962,8 +975,10 @@ class GuidedMode(QWidget):
             round_message = active.round_error
         elif active.last_round_result is not None:
             round_message = "Round complete. Review suggested examples or train again."
+        elif active.positive_label_count == 0:
+            round_message = ImportText.INTRO
         else:
-            round_message = "Add a positive example in Explorer to begin training."
+            round_message = ""
         self.training_round.setText(round_message)
         candidate = active.current_candidate
         if candidate is None:
@@ -976,7 +991,8 @@ class GuidedMode(QWidget):
                 f"· score {candidate.probability:.3f}"
             )
         can_label = active.is_ready and candidate is not None and not active.round_running
-        for button in (self.listen_button, self.candidate_yes, self.candidate_no,
+        self.listen_button.setEnabled(can_label and not busy and not run.activation_pending)
+        for button in (self.candidate_yes, self.candidate_no,
                        self.candidate_skip, self.candidate_next):
             button.setEnabled(can_label)
         self.candidate_back.setEnabled(can_label and active.can_go_previous_candidate)

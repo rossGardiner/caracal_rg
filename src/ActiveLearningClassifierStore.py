@@ -16,7 +16,8 @@ class ActiveLearningClassifierStore:
 
     JSON contains durable, inspectable metadata/configuration/human labels.
     Small PyTorch state dictionaries live in per-classifier ``.pt`` files.
-    Embeddings are never copied into this store; they remain in EmbeddingCache.
+    Survey embeddings remain in EmbeddingCache; small imported positive sets
+    are stored inline in their classifier definition.
     """
 
     FORMAT_VERSION = 1

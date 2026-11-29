@@ -1,6 +1,9 @@
 """Small modal editor for a classifier's existing training/review parameters."""
 
+from threading import Event
+
 from PySide6.QtWidgets import (
+    QFileDialog, QHBoxLayout, QPushButton, QTableWidget, QTableWidgetItem, QAbstractItemView, QProgressBar,
     QCheckBox,
     QDialog,
     QDialogButtonBox,
@@ -18,6 +21,9 @@ from PySide6.QtWidgets import (
 from src.ActiveLearner import ActiveLearningParameters
 from src.ActiveLearningClassifierDefinition import ActiveLearningClassifierDefinition
 from src.BinaryEmbeddingClassifier import BinaryClassifierParameters
+from src.LatestJobRunner import LatestJobRunner
+from src.ImportedPositiveExamples import ImportProblem, MAX_CLASSIFIER_BYTES
+from src import ImportedPositiveText as Text
 
 
 class ActiveLearningSettingsDialog(QDialog):
@@ -27,12 +33,20 @@ class ActiveLearningSettingsDialog(QDialog):
     its fitted weights. Persistence and invalidation belong to the controller.
     """
 
-    def __init__(self, definition: ActiveLearningClassifierDefinition, parent=None):
+    def __init__(self, definition: ActiveLearningClassifierDefinition, parent=None, *,
+                 importer=None, budget=MAX_CLASSIFIER_BYTES, show_imports=False):
         super().__init__(parent)
         self.setWindowTitle(f"Configure classifier — {definition.name}")
         self.setMinimumWidth(440)
         self.setModal(True)
         self.parameters = None
+        self.imported_examples = list(definition.imported_examples)
+        self._importer = importer
+        self._budget = budget
+        self._cancel = Event()
+        self._job = None
+        self._job_id = 0
+        self._importing = False
 
         model = definition.classifier_parameters
         policy = definition.active_learning_parameters
@@ -86,6 +100,40 @@ class ActiveLearningSettingsDialog(QDialog):
         review.addRow("Sampling seed:", self.review_seed)
         tabs.addTab(review_tab, "Review selection")
 
+        examples_tab = QWidget()
+        examples = QVBoxLayout(examples_tab)
+        for text in (Text.HEADING, Text.INTRO, Text.EXPLANATION):
+            label = QLabel(text)
+            label.setWordWrap(True)
+            examples.addWidget(label)
+        self.examples_table = QTableWidget(0, 2)
+        self.examples_table.setHorizontalHeaderLabels([Text.FILE, Text.COUNT])
+        self.examples_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.examples_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.examples_table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.examples_table.horizontalHeader().setStretchLastSection(True)
+        examples.addWidget(self.examples_table)
+        actions = QHBoxLayout()
+        self.import_button = QPushButton(Text.IMPORT)
+        self.import_button.clicked.connect(self._choose_audio)
+        self.remove_button = QPushButton(Text.REMOVE)
+        self.remove_button.clicked.connect(self._remove_audio)
+        self.cancel_import = QPushButton(Text.CANCEL)
+        self.cancel_import.clicked.connect(self._cancel.set)
+        for button in (self.import_button, self.remove_button, self.cancel_import):
+            actions.addWidget(button)
+        examples.addLayout(actions)
+        self.import_count = QLabel()
+        examples.addWidget(self.import_count)
+        self.import_status = QLabel(Text.BUSY)
+        self.import_progress = QProgressBar()
+        self.import_progress.setRange(0, 0)
+        examples.addWidget(self.import_status)
+        examples.addWidget(self.import_progress)
+        tabs.addTab(examples_tab, Text.TAB)
+        if show_imports:
+            tabs.setCurrentWidget(examples_tab)
+
         note = QLabel(
             "Settings are saved for this classifier. Changing model training "
             "settings invalidates its fitted weights. Any change clears the "
@@ -95,12 +143,88 @@ class ActiveLearningSettingsDialog(QDialog):
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
         )
+        self.buttons = buttons
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout = QVBoxLayout(self)
         layout.addWidget(tabs)
         layout.addWidget(note)
         layout.addWidget(buttons)
+        self._refresh_imports()
+
+    def _refresh_imports(self):
+        self.examples_table.setRowCount(len(self.imported_examples))
+        for row, item in enumerate(self.imported_examples):
+            self.examples_table.setItem(row, 0, QTableWidgetItem(item.filename))
+            self.examples_table.setItem(row, 1, QTableWidgetItem(str(item.count)))
+        self.import_count.setText(Text.TOTAL.format(count=sum(item.count for item in self.imported_examples)))
+        self.import_button.setEnabled(not self._importing)
+        self.remove_button.setEnabled(not self._importing and bool(self.imported_examples))
+        self.cancel_import.setVisible(self._importing)
+        self.cancel_import.setEnabled(self._importing)
+        self.import_status.setVisible(self._importing)
+        self.import_progress.setVisible(self._importing)
+        self.buttons.setEnabled(not self._importing)
+
+    def _remove_audio(self):
+        rows = {index.row() for index in self.examples_table.selectedIndexes()}
+        self.imported_examples = [item for row, item in enumerate(self.imported_examples) if row not in rows]
+        self._refresh_imports()
+
+    def _choose_audio(self):
+        if self._importer is None:
+            QMessageBox.warning(self, Text.HEADING, Text.PIPELINE)
+            return
+        paths, _ = QFileDialog.getOpenFileNames(self, Text.PICKER, '',
+            Text.FILTER + ' (*.wav *.wave *.mp3 *.flac *.ogg *.oga *.opus *.aif *.aiff *.aifc *.au *.snd *.caf *.w64 *.rf64 *.wavex);;*')
+        if not paths:
+            return
+        existing = tuple(self.imported_examples)
+        budget = self._budget - sum(len(item.data) for item in existing)
+        self._cancel.clear()
+        self._importing = True
+        self._refresh_imports()
+        if self._job is None:
+            self._job = LatestJobRunner(name='reference-audio-import', parent=self)
+            self._job.ready.connect(self._import_ready)
+            self._job.failed.connect(self._import_failed)
+        self._job_id += 1
+        importer, cancelled = self._importer, self._cancel.is_set
+        def run():
+            try:
+                return importer(paths, existing, budget, cancelled), None
+            except ImportProblem as exc:
+                return (), exc.code
+        self._job.submit(self._job_id, run)
+
+    def _import_ready(self, request, result):
+        if request != self._job_id:
+            return
+        items, problem = result
+        self._importing = False
+        if not self._cancel.is_set():
+            if problem and problem != 'cancel':
+                QMessageBox.warning(self, Text.HEADING, Text.ERRORS.get(problem, Text.FAILED))
+            elif not problem:
+                self.imported_examples.extend(items)
+        self._refresh_imports()
+
+    def _import_failed(self, request, message):
+        if request != self._job_id:
+            return
+        self._importing = False
+        print(message)
+        if not self._cancel.is_set():
+            QMessageBox.warning(self, Text.HEADING, Text.FAILED)
+        self._refresh_imports()
+
+    def reject(self):
+        if self._importing:
+            self._cancel.set()
+            return
+        if self._job is not None:
+            self._job.shutdown()
+        super().reject()
 
     @staticmethod
     def _integer(value, minimum, maximum):
@@ -119,6 +243,8 @@ class ActiveLearningSettingsDialog(QDialog):
         return widget
 
     def accept(self):
+        if self._importing:
+            return
         try:
             model = BinaryClassifierParameters(
                 hidden_dimension=(
@@ -145,5 +271,7 @@ class ActiveLearningSettingsDialog(QDialog):
             QMessageBox.warning(self, "Invalid classifier settings", str(exc))
             return
 
-        self.parameters = (model, policy)
+        self.parameters = (model, policy, tuple(self.imported_examples))
+        if self._job is not None:
+            self._job.shutdown()
         super().accept()

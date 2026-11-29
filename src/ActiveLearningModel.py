@@ -96,7 +96,7 @@ class ActiveLearningModel:
     @property
     def positive_label_count(self):
         if self.learner is not None:
-            return len(self.learner.positive_refs)
+            return self.learner.positive_count
         if self.selected_classifier is not None:
             return self.selected_classifier.positive_count
         return 0

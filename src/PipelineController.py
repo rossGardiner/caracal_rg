@@ -18,6 +18,7 @@ class PipelineController(QObject):
     """Coordinate pipeline editing, execution, telemetry, and presentation."""
 
     pipeline_activation_ready = Signal(str, object)
+    explorer_activation_changed = Signal()
     pipeline_definitions_changed = Signal(object)
 
     def __init__(
@@ -40,6 +41,9 @@ class PipelineController(QObject):
         self.definition_store = definition_store
         self._activation_request_id = 0
         self._activation_pipeline_name = None
+        self._activation_definition = None
+        self._active_explorer_definition = None
+        self.explorer_activation_error = None
         self.activation_jobs = LatestJobRunner(
             name="pipeline-activation-jobs",
             parent=self,
@@ -285,25 +289,48 @@ class PipelineController(QObject):
 
     @Slot()
     def use_in_explorer(self):
-        """Build a detached copy of the selected pipeline for Explorer use."""
-
+        """Explicit Advanced Mode activation of the selected pipeline."""
         if self._run_is_active() or self.model.activation_pending:
             return
+        self._activate_in_explorer(self._selected_definition())
 
-        definition = self._selected_definition().copy()
+    def ensure_in_explorer(self, name, *, expected_hash=None):
+        """Use the same activation path, unless the required context is loaded.
+
+        Compare detached definitions as well as the runtime hash: editing a
+        named pipeline must not leave Explorer on its previous configuration.
+        This does not change the selection in the pipeline editor.
+        """
+        definition = self.pipeline_definitions.get(name)
+        if definition is None or self._run_is_active():
+            return False
+        if self.model.activation_pending:
+            # Let the in-flight activation finish; never enqueue duplicates.
+            return self._activation_definition == definition
+        if (self.model.active_pipeline_name == name
+                and self.model.active_pipeline_hash is not None
+                and self._active_explorer_definition == definition
+                and (expected_hash is None
+                     or self.model.active_pipeline_hash == expected_hash)):
+            return True
+        self._activate_in_explorer(definition)
+        return True
+
+    def _activate_in_explorer(self, definition):
+        definition = definition.copy()
+        self._activation_definition = definition
         self._activation_pipeline_name = definition.name
         self._activation_request_id += 1
         request_id = self._activation_request_id
         self.model.activation_pending = True
         self.model.error = None
+        self.explorer_activation_error = None
         self.refresh_view()
+        self.explorer_activation_changed.emit()
 
         self.activation_jobs.submit(
             request_id,
-            partial(
-                self.pipeline_factory.build,
-                definition,
-            ),
+            partial(self.pipeline_factory.build, definition),
         )
 
     @Slot(int, object)
@@ -332,20 +359,30 @@ class PipelineController(QObject):
     def set_active_pipeline(self, name: str, pipeline_hash: str):
         """Record a successful Explorer activation."""
 
+        self._active_explorer_definition = (
+            self._activation_definition
+            if self._activation_pipeline_name == name else None
+        )
+        self._activation_definition = None
         self.model.activation_pending = False
         self._activation_pipeline_name = None
+        self.explorer_activation_error = None
         self.model.active_pipeline_name = str(name)
         self.model.active_pipeline_hash = str(pipeline_hash)
         if self.model.selected_pipeline == name:
             self.model.pipeline_hash = str(pipeline_hash)
         self.model.error = None
         self.refresh_view()
+        self.explorer_activation_changed.emit()
 
     def pipeline_activation_failed(self, message: str):
         self.model.activation_pending = False
         self._activation_pipeline_name = None
+        self._activation_definition = None
+        self.explorer_activation_error = str(message)
         self._show_model_error(str(message))
         self.refresh_view()
+        self.explorer_activation_changed.emit()
 
     @Slot(int)
     def add_stage(self, after_index: int):
@@ -572,6 +609,15 @@ class PipelineController(QObject):
 
     def _replace_selected_definition(self, *, stages):
         definition = self._selected_definition()
+        # Reflect the generic source's automatic decoder choice in the saved
+        # definition as well as the runtime graph.
+        if stages[0].stage_type == "generic_audio_source":
+            stages = [
+                StageDefinition(stage.stage_type, stage.label,
+                                {**stage.parameters, "is_caracal": False})
+                if stage.stage_type == "audio_buffer_loader" else stage
+                for stage in stages
+            ]
         replacement = PipelineDefinition(
             name=definition.name,
             description=definition.description,

@@ -17,11 +17,12 @@ class QuickReviewController(QObject):
     """
 
     def __init__(self, *, view, active_learning_controller, explorer_controller,
-                 parent=None):
+                 pipeline_controller, parent=None):
         super().__init__(parent)
         self.view = view
         self.active_learning = active_learning_controller
         self.explorer = explorer_controller
+        self.pipeline = pipeline_controller
         self._request_id = 0
         self._selection_key = None
         self._recording_snapshot_id = None
@@ -36,8 +37,8 @@ class QuickReviewController(QObject):
         self.view.back_requested.connect(self.back)
         self.view.closed.connect(self._window_closed)
         self.active_learning.workspace_state_changed.connect(self.refresh)
-        self.explorer.pipeline_activation_succeeded.connect(
-            lambda *_args: self.refresh(force=True)
+        self.pipeline.explorer_activation_changed.connect(
+            lambda: self.refresh(force=True)
         )
 
     @Slot()
@@ -81,6 +82,13 @@ class QuickReviewController(QObject):
             f"{candidate.ref.recording_id}  ·  chunk {candidate.ref.chunk_index}  ·  "
             f"score {candidate.probability:.3f}  ·  {disposition}"
         )
+        # Activation is asynchronous. Do not load or label a chunk from the
+        # previous Explorer context while the replacement is being prepared.
+        if self.pipeline.model.activation_pending:
+            self._reset_selection()
+            self.view.clear_chunk("Loading spectrogram and audio…", can_skip=True)
+            return
+
         space, _ = self.explorer.current_embedding_selection()
         explorer_model = self.explorer.model
         key = (
@@ -96,8 +104,10 @@ class QuickReviewController(QObject):
         self.view.clear_chunk("Loading spectrogram and audio…", can_skip=True)
         if space != model.embedding_space or explorer_model.audio_reader is None:
             self.view.clear_chunk(
-                "Activate the classifier's matching pipeline in Explorer "
-                "once to make the review audio available.",
+                self.pipeline.explorer_activation_error or (
+                    "Activate the classifier's matching pipeline in Explorer "
+                    "once to make the review audio available."
+                ),
                 can_skip=True,
             )
             return
