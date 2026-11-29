@@ -429,11 +429,9 @@ def main():
                 pipeline=pipeline_controller,
                 active_learning=active_learning_controller,
                 detections=detections_controller,
-                open_explorer=lambda: window.focus_view(explorer_view),
                 quick_review=quick_review_controller.show,
                 parent=window,
             )
-            guided_view.advanced_requested.connect(lambda: window.set_guided_mode(False))
             window.install_guided_view(guided_view)
 
             def open_active_learning_example(ref):
@@ -444,7 +442,7 @@ def main():
                 open_active_learning_example
             )
 
-            def open_detection(space, ref):
+            def open_detection(space, ref, reveal):
                 current_space, _ref = explorer_controller.current_embedding_selection()
                 if current_space != space:
                     detections_view.show_status(
@@ -453,8 +451,15 @@ def main():
                     )
                     return
                 if explorer_controller.navigate_to_embedding(ref):
-                    # Deliberately leave keyboard focus in Detections for Next/Previous.
-                    window.explorer_dock.show()
+                    if window._guided_mode:
+                        # Keep the selection for Explorer without changing modes.
+                        if reveal:
+                            detections_view.show_status(
+                                "Detection selected in Explorer. Choose View → Advanced Mode to open it."
+                            )
+                    else:
+                        # Keep keyboard focus in Detections for Next/Previous.
+                        window.explorer_dock.show()
                 else:
                     detections_view.show_status(
                         "Explorer could not open this recording/chunk. Check the active dataset."

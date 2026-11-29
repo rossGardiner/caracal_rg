@@ -241,6 +241,8 @@ class BinaryEmbeddingClassifier:
     ):
         """Train from positive and negative embedding matrices.
 
+        If fitted already, start from the last head with a fresh optimiser.
+
         Both inputs must be shaped ``(N, D)`` and use the same embedding
         dimension.  The caller owns example selection; this method only trains
         on the examples it receives.
@@ -327,6 +329,11 @@ class BinaryEmbeddingClassifier:
             embedding_dimension=embedding_dimension,
             hidden_dimension=self.parameters.hidden_dimension,
         ).to(device)
+        if self.is_fitted:
+            if self.embedding_dimension != embedding_dimension:
+                raise ValueError("Training embeddings do not match fitted weights")
+            # Train a separate network; a failed fit leaves the previous head intact.
+            model.load_state_dict(self._model.state_dict(), strict=True)
 
         vector_tensor = torch.from_numpy(
             training_vectors

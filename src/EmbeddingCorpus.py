@@ -191,6 +191,11 @@ class EmbeddingCorpus:
 
         yield from self._source.iter_refs(self.space)
 
+    def estimate_count(self):
+        """Optional cheap count for UI progress; never scan vector contents."""
+        estimate = getattr(self._source, "estimate_count", None)
+        return estimate(self.space) if callable(estimate) else None
+
     def count(self):
         """Count available embeddings without loading their vectors.
 

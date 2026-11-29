@@ -1,8 +1,6 @@
 """Customer-approved copy for Guided Analysis (batches A and B)."""
 
 # Batch A — navigation.
-TITLE = "Guided Analysis"
-ADVANCED_MODE = "Advanced Mode"
 WORKFLOW = "Analysis workflow"
 STEP_NAMES = ("Select recordings", "Prepare recordings", "Train classifier", "Find detections")
 BACK = "Back"

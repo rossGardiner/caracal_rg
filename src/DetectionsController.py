@@ -25,7 +25,7 @@ class DetectionsController(QObject):
     """Own browsing and background scan orchestration, not audio playback."""
 
     # The composition root validates the embedding space before navigating.
-    open_detection_requested = Signal(object, object)
+    open_detection_requested = Signal(object, object, bool)  # space, ref, explicit open
     label_detection_requested = Signal(str, object, object, object)
     label_detections_requested = Signal(str, object, object, object)
 
@@ -175,7 +175,7 @@ class DetectionsController(QObject):
         )
         classifier_id = self.model.classifier_id
         try:
-            if classifier_id is None:
+            if classifier_id is None or getattr(definition, "weights_stale", False):
                 signature = None
             elif hasattr(self.classifier_store, "model_state_signature"):
                 signature = self.classifier_store.model_state_signature(classifier_id)
@@ -256,8 +256,8 @@ class DetectionsController(QObject):
             and active.is_ready
             and not active.round_running
             and active.learner.classifier.is_fitted
-            # Labelling invalidates the persisted weights, even while the
-            # prepared learner still has the old fitted head in memory.
+            # Old weights remain available for warm-starting, not new scans.
+            and not active.selected_classifier.weights_stale
             and self.classifier_store.has_model_state(self.model.classifier_id)
         )
         self.view.generate_button.setEnabled(bool(can_scan))
@@ -284,6 +284,7 @@ class DetectionsController(QObject):
         if classifier_id == self.model.classifier_id:
             return
         self.model.classifier_id = classifier_id or None
+        self.view.set_classifiers(self._available_classifiers, self.model.classifier_id)
         self._refresh_labels()
         self._refresh_model_provenance()
         self.refresh_runs()
@@ -586,7 +587,7 @@ class DetectionsController(QObject):
         self.view.show_status(status)
         if open_in_explorer:
             # The bridge in explorer.py enforces compatibility a second time.
-            self.open_selected()
+            self._navigate_selected(reveal=False)
 
     @Slot(int, object)
     def show_label_context_menu(self, local_row, global_position):
@@ -816,13 +817,16 @@ class DetectionsController(QObject):
 
     @Slot()
     def open_selected(self):
+        self._navigate_selected(reveal=True)
+
+    def _navigate_selected(self, *, reveal):
         run, detection = self.model.run, self.model.selected
         if run is None or detection is None:
             return
         if self.metadata.space != run.embedding_space:
             self.view.show_status(self._compatibility_status())
             return
-        self.open_detection_requested.emit(run.embedding_space, detection.ref)
+        self.open_detection_requested.emit(run.embedding_space, detection.ref, reveal)
 
     def _compatibility_status(self):
         run = self.model.run
@@ -877,7 +881,7 @@ class DetectionsController(QObject):
             self.view.show_status("Select and prepare this classifier in Active Learning first.")
             return
         classifier_id = self.model.classifier_id
-        if not self.classifier_store.has_model_state(classifier_id):
+        if active.selected_classifier.weights_stale or not self.classifier_store.has_model_state(classifier_id):
             self.view.show_status(
                 "No saved fitted weights. Run an Active Learning round after "
                 "your latest label changes before generating detections."

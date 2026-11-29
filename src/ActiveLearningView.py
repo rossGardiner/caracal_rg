@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
 from src.ActiveLearner import ActiveLearningStage, BinaryLabel
 from src.ActiveLearningModel import ActiveLearningModel, ActiveLearningStatus
 from src import ImportedPositiveText as ImportText
+from src import ModelLibraryText as LibraryText
 
 
 class ActiveLearningView(QWidget):
@@ -27,6 +28,8 @@ class ActiveLearningView(QWidget):
 
     classifier_selected = Signal(str)
     new_classifier_requested = Signal()
+    add_pretrained_requested = Signal()
+    export_classifier_requested = Signal()
     configure_classifier_requested = Signal()
     delete_classifier_requested = Signal()
     pipeline_selected = Signal(str)
@@ -72,6 +75,9 @@ class ActiveLearningView(QWidget):
         classifier_controls.addWidget(self.classifier_selector, 1)
         classifier_controls.addWidget(self.configure_classifier_button)
         classifier_controls.addWidget(self.new_classifier_button)
+        self.add_pretrained_button = QPushButton(LibraryText.ADD)
+        self.add_pretrained_button.clicked.connect(self.add_pretrained_requested.emit)
+        classifier_controls.addWidget(self.add_pretrained_button)
 
         self.bound_pipeline_value = QLabel("—")
         self.bound_space_value = QLabel("—")
@@ -274,6 +280,9 @@ class ActiveLearningView(QWidget):
         technical_layout.addLayout(classifier_form)
         delete_row = QHBoxLayout()
         delete_row.addWidget(self.delete_classifier_button)
+        self.export_classifier_button = QPushButton(LibraryText.EXPORT)
+        self.export_classifier_button.clicked.connect(self.export_classifier_requested.emit)
+        delete_row.addWidget(self.export_classifier_button)
         delete_row.addStretch(1)
         technical_layout.addLayout(delete_row)
         self.technical_details_toggle = self._make_disclosure(
@@ -400,13 +409,14 @@ class ActiveLearningView(QWidget):
         self.candidate_previous_shortcut.setEnabled(manual and can_previous)
         self.candidate_next_shortcut.setEnabled(manual and can_next)
 
-    def prompt_new_classifier_name(self, existing_names):
+    def prompt_new_classifier_name(self, existing_names, default_name=""):
         existing = set(existing_names)
         while True:
             name, accepted = QInputDialog.getText(
                 self,
                 "New classifier",
                 "Classifier name:",
+                text=default_name,
             )
             if not accepted:
                 return None
@@ -542,6 +552,9 @@ class ActiveLearningView(QWidget):
 
         self.classifier_selector.setEnabled(not busy)
         self.new_classifier_button.setEnabled(not busy)
+        self.add_pretrained_button.setEnabled(not busy)
+        self.export_classifier_button.setEnabled(not busy and model.is_ready and model.learner.classifier.is_fitted
+                                                  and not classifier.weights_stale)
         self.delete_classifier_button.setEnabled(has_classifier and not busy)
         self.configure_classifier_button.setEnabled(has_classifier and not busy)
         self.pipeline_selector.setEnabled(
@@ -576,14 +589,10 @@ class ActiveLearningView(QWidget):
             can_label and model.explorer_label is not None
         )
 
-        self.run_round_button.setEnabled(
-            model.is_ready
-            and model.positive_label_count > 0
-            and not model.round_running
-        )
+        self.run_round_button.setEnabled(model.can_run_round)
         self.run_round_button.setText(
             "Training…" if model.round_running
-            else "Train"
+            else "Train / find examples"
         )
 
         has_candidate = model.current_candidate is not None and not model.round_running
@@ -674,11 +683,13 @@ class ActiveLearningView(QWidget):
                     f"{progress.stage.value}… "
                     f"epoch {progress.completed} / {progress.total}"
                 )
-            else:
+            elif progress.stage in (ActiveLearningStage.SAMPLING_NEGATIVES, ActiveLearningStage.SCORING):
                 text = (
                     f"{progress.stage.value}… "
                     f"{progress.completed:,} embeddings scanned"
                 )
+            else:
+                text = progress.stage.value
         elif model.last_round_result is not None:
             result = model.last_round_result
             text = (
@@ -686,6 +697,9 @@ class ActiveLearningView(QWidget):
                 f"{len(result.bootstrap_negative_refs)} bootstrap negatives; "
                 f"{len(result.review_queue)} review candidates."
             )
+        elif (model.is_ready and model.learner.classifier.is_fitted and not model.positive_label_count
+              and not model.selected_classifier.weights_stale):
+            text = LibraryText.FITTED
         elif model.is_ready:
             text = "Add a positive seed, then run a learning round."
         else:
@@ -705,9 +719,9 @@ class ActiveLearningView(QWidget):
             self.round_progress_bar.setFormat("Working…")
             return
 
-        self.round_progress_bar.setRange(0, progress.total)
-        self.round_progress_bar.setValue(progress.completed)
-        self.round_progress_bar.setFormat("%v / %m")
+        self.round_progress_bar.setRange(0, 1000)
+        self.round_progress_bar.setValue(round(1000 * progress.completed / progress.total))
+        self.round_progress_bar.setFormat(f"{progress.completed:,} / {progress.total:,} (%p%)")
 
     def _render_candidate(self, model: ActiveLearningModel):
         candidate = model.current_candidate

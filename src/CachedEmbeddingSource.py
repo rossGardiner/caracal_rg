@@ -33,6 +33,11 @@ class CachedEmbeddingSource:
 
         self.cache = cache
 
+    def estimate_count(self, space):
+        return self.cache.estimate_embedding_count(
+            space.pipeline_hash, space.embedding_name,
+        )
+
     def iter_refs(
         self,
         space: EmbeddingSpaceKey,

@@ -94,6 +94,11 @@ class ActiveLearningModel:
         )
 
     @property
+    def can_run_round(self):
+        return (self.is_ready and not self.round_running and
+                (self.positive_label_count > 0 or self.learner.classifier.is_fitted))
+
+    @property
     def positive_label_count(self):
         if self.learner is not None:
             return self.learner.positive_count

@@ -8,10 +8,9 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, QTimer, Signal, Slot
 from PySide6.QtWidgets import (
-    QAbstractItemView, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout,
+    QComboBox, QFileDialog, QFormLayout,
     QGroupBox, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMessageBox,
-    QProgressBar, QPushButton, QScrollArea, QStackedWidget, QTableWidget,
-    QTableWidgetItem, QVBoxLayout, QWidget,
+    QProgressBar, QPushButton, QScrollArea, QStackedWidget, QVBoxLayout, QWidget,
 )
 
 from src.PipelineController import PipelineController
@@ -22,8 +21,10 @@ from src.GuidedModeStyle import GUIDED_STYLE
 from src.GuidedWorkflowState import SetupCheck, check_setup
 from src.PipelineRunModel import PipelineRunStatus
 from src.ActiveLearningModel import ActiveLearningStatus
+from src import ModelLibraryText as LibraryText
 from src.EmbeddingWorkPlanner import Coverage, inventory
 from src.PreparationProgressPlot import PreparationProgressPlot
+from src.TrainingProgress import StageClock, format_duration
 
 
 _ACTIVE_RUN = {
@@ -96,21 +97,17 @@ def _button(text, handler):
 class GuidedMode(QWidget):
     """Four navigable steps, never a second application or project."""
 
-    advanced_requested = Signal()
-
     def __init__(self, *, pipeline, active_learning, detections,
-                 open_explorer, quick_review, parent=None):
+                 quick_review, parent=None):
         super().__init__(parent)
         self.setObjectName("guided_mode")
         self.pipeline = pipeline
         self.active_learning = active_learning
         self.detections = detections
-        self._open_explorer = open_explorer
         self._quick_review = quick_review
         self._last_definition = None
         self._loaded_inputs = None
         self._restore_step = None
-        self._last_detection_page = None
         self._setup_generation = 0
         self._setup_result = None
         self._setup_worker = None
@@ -124,19 +121,13 @@ class GuidedMode(QWidget):
         self._previous_run_status = None
         self._stop_and_train = False
         self._graph_definition = None
+        self._training_prepare_clock = StageClock()
+        self._training_round_clock = StageClock()
         self.setStyleSheet(GUIDED_STYLE)
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(24, 22, 24, 22)
         outer.setSpacing(16)
-
-        title_row = QHBoxLayout()
-        title = QLabel(Text.TITLE, self)
-        title.setStyleSheet("font-size: 23px; font-weight: 700;")
-        title_row.addWidget(title)
-        title_row.addStretch()
-        title_row.addWidget(_button(Text.ADVANCED_MODE, self.advanced_requested.emit))
-        outer.addLayout(title_row)
 
         workspace = QHBoxLayout()
         workspace.setSpacing(20)
@@ -343,9 +334,18 @@ class GuidedMode(QWidget):
         self.training_classifier.currentIndexChanged.connect(self._select_training_classifier)
         classifier_row.addWidget(self.training_classifier, 1)
         classifier_row.addWidget(_button("New classifier…", self._new_classifier))
+        self.add_pretrained_button = _button(LibraryText.ADD, self._add_pretrained_classifier)
+        classifier_row.addWidget(self.add_pretrained_button)
         layout.addLayout(classifier_row)
         self.training_status = _value()
         layout.addWidget(self.training_status)
+        self.training_prepare_progress = QProgressBar()
+        self.training_prepare_progress.setObjectName("guided_training_prepare_progress")
+        self.training_prepare_progress.hide()
+        layout.addWidget(self.training_prepare_progress)
+        self.training_prepare_timing = _value()
+        self.training_prepare_timing.hide()
+        layout.addWidget(self.training_prepare_timing)
         preparation = QHBoxLayout()
         self.prepare_button = _button("Prepare training data", self._prepare_training)
         preparation.addWidget(self.prepare_button)
@@ -367,6 +367,13 @@ class GuidedMode(QWidget):
         layout.addLayout(round_row)
         self.training_round = _value()
         layout.addWidget(self.training_round)
+        self.training_round_progress = QProgressBar()
+        self.training_round_progress.setObjectName("guided_training_round_progress")
+        self.training_round_progress.hide()
+        layout.addWidget(self.training_round_progress)
+        self.training_round_timing = _value()
+        self.training_round_timing.hide()
+        layout.addWidget(self.training_round_timing)
         suggestions = QGroupBox("Review suggestions")
         suggestions_layout = QVBoxLayout(suggestions)
         self.candidate_description = _value("No suggested examples yet.")
@@ -393,64 +400,23 @@ class GuidedMode(QWidget):
         return page
 
     def _detections_page(self):
-        page, layout = self._page(
-            "Find and review detections",
-            "Use your trained classifier to search saved embeddings.",
-        )
-        controls = QHBoxLayout()
-        controls.addWidget(QLabel("Classifier"))
-        self.detection_classifier = QComboBox()
-        self.detection_classifier.setObjectName("guided_detection_classifier")
-        self.detection_classifier.currentIndexChanged.connect(self._select_detection_classifier)
-        controls.addWidget(self.detection_classifier, 1)
-        controls.addWidget(QLabel("Score ≥"))
-        self.score = QDoubleSpinBox()
-        self.score.setRange(0.0, 1.0)
-        self.score.setSingleStep(0.05)
-        self.score.setDecimals(2)
-        self.score.setValue(0.5)
-        controls.addWidget(self.score)
-        layout.addLayout(controls)
-        scan_row = QHBoxLayout()
-        self.scan_button = _button("Find detections", self._start_scan)
-        self.cancel_scan_button = _button("Cancel scan", self.detections.cancel_scan)
-        self.export_button = _button("Export CSV…", self.detections.export_csv)
-        scan_row.addWidget(self.scan_button)
-        scan_row.addWidget(self.cancel_scan_button)
-        scan_row.addWidget(self.export_button)
-        scan_row.addStretch()
-        layout.addLayout(scan_row)
-        self.detection_status = _value()
-        layout.addWidget(self.detection_status)
+        # MainWindow transfers the existing DetectionsView into this scroll
+        # area in Guided Mode. Its controller and table model never change.
+        page = QWidget(self)
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(12, 8, 12, 12)
+        heading = QLabel("Find and review detections", page)
+        heading.setStyleSheet("font-size: 19px; font-weight: 600;")
+        layout.addWidget(heading)
+        layout.addWidget(_explainer(
+            "Use your trained classifier to search saved embeddings.", page,
+        ))
         self.detection_coverage_warning = _explainer(Text.COVERAGE_WARNING, page)
         layout.addWidget(self.detection_coverage_warning)
-        self.detection_progress = QProgressBar()
-        self.detection_progress.setRange(0, 0)
-        self.detection_progress.setTextVisible(False)
-        self.detection_progress.hide()
-        layout.addWidget(self.detection_progress)
-        self.detections_table = QTableWidget(0, 3)
-        self.detections_table.setObjectName("guided_detections_table")
-        self.detections_table.setHorizontalHeaderLabels(("Score", "Recording ID", "Chunk"))
-        self.detections_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.detections_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.detections_table.setMinimumHeight(240)
-        self.detections_table.cellDoubleClicked.connect(self._open_detection)
-        layout.addWidget(self.detections_table)
-        browse = QHBoxLayout()
-        self.previous_results = _button("← Results", lambda: self.detections.change_page(-1))
-        self.next_results = _button("Results →", lambda: self.detections.change_page(1))
-        self.open_result = _button("Open selection in Explorer", self._open_detection)
-        browse.addWidget(self.previous_results)
-        browse.addWidget(self.next_results)
-        browse.addStretch()
-        browse.addWidget(self.open_result)
-        layout.addLayout(browse)
-        layout.addWidget(_explainer(
-            "Double-click a detection to inspect it in Explorer. For grouping "
-            "and bulk labelling, switch to Advanced Mode.", page,
-        ))
-        layout.addStretch()
+        self.detections_host = QScrollArea(page)
+        self.detections_host.setFrameShape(QScrollArea.Shape.NoFrame)
+        self.detections_host.setWidgetResizable(True)
+        layout.addWidget(self.detections_host, 1)
         return page
 
     def _setup_inputs(self):
@@ -622,6 +588,10 @@ class GuidedMode(QWidget):
             return
         if index == 1 and self.pages.currentIndex() > 1 and not self._coverage_pending:
             self._invalidate_coverage()
+        if index == 3 and self.pages.currentIndex() == 2 and not self._analysis_busy():
+            classifier_id = self.active_learning.model.selected_classifier_id
+            if classifier_id:
+                self.detections.select_classifier(classifier_id)
         self.pages.setCurrentIndex(index)
         self.refresh()
 
@@ -768,38 +738,26 @@ class GuidedMode(QWidget):
         signature = tuple((d.classifier_id, d.name) for d in definitions)
         if getattr(self, "_classifier_signature", None) != signature:
             self._classifier_signature = signature
-            for combo in (self.training_classifier, self.detection_classifier):
-                current = combo.currentData()
-                combo.blockSignals(True)
-                combo.clear()
-                for definition in definitions:
-                    combo.addItem(definition.name, definition.classifier_id)
-                index = combo.findData(current) if current else -1
-                combo.setCurrentIndex(index)
-                combo.blockSignals(False)
+            combo = self.training_classifier
+            current = combo.currentData()
+            combo.blockSignals(True)
+            combo.clear()
+            for definition in definitions:
+                combo.addItem(definition.name, definition.classifier_id)
+            index = combo.findData(current) if current else -1
+            combo.setCurrentIndex(index)
+            combo.blockSignals(False)
         active_id = self.active_learning.model.selected_classifier_id
         training_index = self.training_classifier.findData(active_id)
         if self.training_classifier.currentIndex() != training_index:
             self.training_classifier.blockSignals(True)
             self.training_classifier.setCurrentIndex(training_index)
             self.training_classifier.blockSignals(False)
-        detection_id = self.detections.model.classifier_id
-        detection_index = self.detection_classifier.findData(detection_id)
-        if self.detection_classifier.currentIndex() != detection_index:
-            self.detection_classifier.blockSignals(True)
-            self.detection_classifier.setCurrentIndex(detection_index)
-            self.detection_classifier.blockSignals(False)
 
     def _select_training_classifier(self, index):
         classifier_id = self.training_classifier.itemData(index) if index >= 0 else None
         if classifier_id:
             self.active_learning.select_classifier(classifier_id)
-            self.refresh()
-
-    def _select_detection_classifier(self, index):
-        classifier_id = self.detection_classifier.itemData(index) if index >= 0 else None
-        if classifier_id:
-            self.detections.select_classifier(classifier_id)
             self.refresh()
 
     def _new_classifier(self):
@@ -809,6 +767,15 @@ class GuidedMode(QWidget):
                 QMessageBox.warning(self, "Could not create classifier",
                                     self.active_learning.model.error or "Unknown error")
             self.refresh()
+
+    def _add_pretrained_classifier(self):
+        if self._analysis_busy() or not self._setup_committed():
+            return
+        item = self.active_learning.add_pretrained_classifier(PipelineController.GUIDED_PIPELINE_NAME)
+        if item is not None:
+            self.detections.select_classifier(item.classifier_id)
+            self._ensure_training_explorer()
+        self.refresh()
 
     def _ensure_training_explorer(self):
         model = self.active_learning.model
@@ -846,23 +813,29 @@ class GuidedMode(QWidget):
         self._ensure_training_explorer()
         self.refresh()
 
-    def _start_scan(self):
-        classifier_id = self.detection_classifier.currentData()
-        if not classifier_id:
-            QMessageBox.information(self, "Select a classifier", "Create and train a classifier first.")
+    @staticmethod
+    def _render_training_progress(bar, label, clock, stage, completed=0, total=None):
+        if stage is None:
+            clock.reset()
+            bar.hide()
+            label.hide()
             return
-        self.detections.select_classifier(classifier_id)
-        self.detections.generate(self.score.value())
-        self.refresh()
-
-    def _open_detection(self, row=None, _column=None):
-        if row is None or isinstance(row, bool):
-            row = self.detections_table.currentRow()
-        if row is None or row < 0 or row >= len(self.detections.model.rows):
-            return
-        self.detections.select_row(row)
-        self.detections.open_selected()
-        self._open_explorer()
+        timing = clock.update(stage, completed, total)
+        if total is None:
+            bar.setRange(0, 0)
+            bar.setTextVisible(False)
+        else:
+            # Fixed range avoids Qt's integer limit for very large corpora.
+            bar.setRange(0, 1000)
+            bar.setValue(min(1000, round(1000 * completed / total)))
+            bar.setFormat("%p%")
+            bar.setTextVisible(True)
+        eta = (format_duration(timing.remaining) if timing.remaining is not None
+               else Text.CALCULATING if total is not None else "—")
+        label.setText(f"{Text.ELAPSED}: {format_duration(timing.elapsed)}"
+                      f"  ·  {Text.ETA}: {eta}")
+        bar.show()
+        label.show()
 
     def refresh(self):
         """Render lightweight snapshots; never starts jobs or scans the filesystem."""
@@ -949,8 +922,22 @@ class GuidedMode(QWidget):
         self.embedding_elapsed.setText(f"{run.elapsed_seconds:.1f} s" if guided_run else "—")
 
         active = self.active_learning.model
+        fitted = (active.is_ready and active.learner.classifier.is_fitted
+                  and not active.selected_classifier.weights_stale
+                  and self.active_learning.classifier_store.has_model_state(active.selected_classifier_id))
+        self.add_pretrained_button.setEnabled(not busy and has_audio and not self._analysis_busy())
+        preparing = active.status is ActiveLearningStatus.PREPARING
+        activating = run.activation_pending and active.selected_classifier is not None
+        status_text = active.status.value
+        if activating:
+            status_text += " · Activating…"
         self.training_status.setText(
-            f"Status: {active.status.value}" + (f"\n{active.error}" if active.error else "")
+            f"Status: {status_text}" + (f"\n{active.error}" if active.error else "")
+        )
+        self._render_training_progress(
+            self.training_prepare_progress, self.training_prepare_timing,
+            self._training_prepare_clock,
+            (active.selected_classifier_id, preparing, activating) if preparing or activating else None,
         )
         self.prepare_button.setEnabled(
             not busy and has_audio and active.selected_classifier is not None and
@@ -960,14 +947,14 @@ class GuidedMode(QWidget):
         self.import_audio_button.setEnabled(not busy and active.selected_classifier is not None
                                             and not active.round_running
                                             and active.status is not ActiveLearningStatus.PREPARING)
-        self.train_button.setEnabled(not busy and has_audio and active.is_ready and not active.round_running
-                                     and active.positive_label_count > 0)
+        self.train_button.setEnabled(not busy and has_audio and active.can_run_round)
         self.training_labels.setText(
             f"Labels: {active.positive_label_count} positive · {active.negative_label_count} negative"
         )
         if active.round_progress is not None and active.round_running:
             progress = active.round_progress
-            part = (f" ({progress.completed}/{progress.total})" if progress.total else "")
+            part = (f" ({progress.completed:,}/{progress.total:,})" if progress.total
+                    else f" ({progress.completed:,})" if progress.completed else "")
             round_message = f"{progress.stage.value}{part}"
         elif active.round_running:
             round_message = "Training / scoring…"
@@ -975,11 +962,22 @@ class GuidedMode(QWidget):
             round_message = active.round_error
         elif active.last_round_result is not None:
             round_message = "Round complete. Review suggested examples or train again."
+        elif fitted:
+            round_message = LibraryText.FITTED
         elif active.positive_label_count == 0:
             round_message = ImportText.INTRO
         else:
             round_message = ""
         self.training_round.setText(round_message)
+        progress = active.round_progress if active.round_running else None
+        self._render_training_progress(
+            self.training_round_progress, self.training_round_timing,
+            self._training_round_clock,
+            (active.selected_classifier_id, progress.stage if progress is not None else None)
+            if active.round_running else None,
+            progress.completed if progress is not None else 0,
+            progress.total if progress is not None else None,
+        )
         candidate = active.current_candidate
         if candidate is None:
             self.candidate_description.setText("No suggested examples yet. Train to generate a review queue.")
@@ -996,35 +994,6 @@ class GuidedMode(QWidget):
                        self.candidate_skip, self.candidate_next):
             button.setEnabled(can_label)
         self.candidate_back.setEnabled(can_label and active.can_go_previous_candidate)
-
-        model = self.detections.model
-        self.scan_button.setEnabled(
-            not busy and has_audio and not model.scanning and self.detection_classifier.currentData() is not None
-            and active.is_ready and not active.round_running
-            and model.classifier_id == active.selected_classifier_id
-        )
-        self.cancel_scan_button.setEnabled(model.scanning)
-        self.export_button.setEnabled(model.run is not None and not model.scanning)
-        self.detection_progress.setVisible(model.scanning)
-        self.detection_status.setText(
-            self.detections.view.status_label.text() +
-            (f"\n{model.total:,} matching detections" if model.run is not None else "")
-        )
-        self.previous_results.setEnabled(model.page > 0)
-        self.next_results.setEnabled((model.page + 1) * 200 < model.total)
-        self.open_result.setEnabled(bool(model.rows))
-        # Only redraw the table when its page content actually changes.
-        snapshot = (model.run.run_id if model.run else None, model.page,
-                    tuple((item.ref, item.score) for item in model.rows))
-        if snapshot != self._last_detection_page:
-            self._last_detection_page = snapshot
-            self.detections_table.setRowCount(len(model.rows))
-            for row, detection in enumerate(model.rows):
-                for col, value in enumerate((f"{detection.score:.3f}",
-                                             detection.ref.recording_id,
-                                             str(detection.ref.chunk_index))):
-                    self.detections_table.setItem(row, col, QTableWidgetItem(value))
-            self.detections_table.resizeColumnsToContents()
 
         # Later stages retain their existing controls; do not claim completion
         # for a different selected pipeline or an uncommitted setup.
