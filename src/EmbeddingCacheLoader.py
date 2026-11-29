@@ -40,6 +40,7 @@ class EmbeddingCacheLoader(PipelineLink):
                 "EmbeddingsCreator"
             )
 
+        self.compute_only = False  # Runtime-only; the work planner handles cache hits.
         self.cache = cache
         self.embeddings_creator = embeddings_creator
 
@@ -64,6 +65,11 @@ class EmbeddingCacheLoader(PipelineLink):
             raise TypeError(
                 "EmbeddingCacheLoader expects an AudioBuffer"
             )
+
+        if self.compute_only:
+            if self.callback is not None:
+                self.callback.next_audio(audio)
+            return
 
         pipeline_hash = (
             self.embeddings_creator.get_config_hash()

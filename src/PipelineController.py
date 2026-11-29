@@ -95,6 +95,7 @@ class PipelineController(QObject):
         self.runner.prepared.connect(self._on_prepared)
         self.runner.started.connect(self._on_started)
         self.runner.workload_ready.connect(self._on_workload_ready)
+        self.runner.coverage_ready.connect(self._on_coverage_ready)
         self.runner.progress.connect(self._on_progress)
         self.runner.finished.connect(self._on_finished)
         self.runner.stopped.connect(self._on_stopped)
@@ -430,13 +431,14 @@ class PipelineController(QObject):
         self._move_stage(index, index + 1)
 
     @Slot()
-    def start(self):
+    def start(self, *, incremental=False):
         """Start a fresh instance of the selected pipeline."""
 
         if self._run_is_active():
             return
 
         self._reset_run_state()
+        self.model.incremental = incremental
         self.model.status = PipelineRunStatus.STARTING
         self.refresh_view()
 
@@ -446,7 +448,8 @@ class PipelineController(QObject):
             partial(
                 self.pipeline_factory.build,
                 definition,
-            )
+            ),
+            incremental=incremental,
         ):
             self.model.status = PipelineRunStatus.FAILED
             self._show_model_error("A pipeline is already running")
@@ -511,6 +514,11 @@ class PipelineController(QObject):
     def _on_workload_ready(self, total_audio_seconds: float, total_recordings: int):
         self.model.total_audio_seconds = total_audio_seconds
         self.model.total_recordings = total_recordings
+        self.refresh_view()
+
+    @Slot(object)
+    def _on_coverage_ready(self, coverage):
+        self.model.initial_coverage = coverage
         self.refresh_view()
 
     @Slot(int, float, float, float, float)
@@ -657,6 +665,8 @@ class PipelineController(QObject):
 
     def _reset_run_state(self):
         self.model.pipeline_hash = None
+        self.model.incremental = False
+        self.model.initial_coverage = None
         self.model.chunks_processed = 0
         self.model.audio_seconds_processed = 0.0
         self.model.total_audio_seconds = None

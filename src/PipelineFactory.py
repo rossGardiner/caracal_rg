@@ -134,6 +134,7 @@ class PipelineFactory:
     def build(
         self,
         definition: PipelineDefinition,
+        *, metadata_only: bool = False,
     ) -> Pipeline:
         """Construct a fresh callback graph from definition data."""
 
@@ -142,6 +143,7 @@ class PipelineFactory:
         context = _BuildContext(
             factory=self,
             definition=definition,
+            metadata_only=metadata_only,
         )
 
         links = [
@@ -159,7 +161,9 @@ class _BuildContext:
         self,
         factory: PipelineFactory,
         definition: PipelineDefinition,
+        metadata_only: bool = False,
     ):
+        self.metadata_only = metadata_only
         self.factory = factory
         self.definition = definition
         self._instances: dict[int, PipelineLink] = {}
@@ -316,6 +320,7 @@ def _build_embeddings_creator(parameters, context):
         model_path=parameters["model_path"],
         use_cuda=parameters["use_cuda"],
         embedding_name=parameters["embedding_name"],
+        _metadata_only=context.metadata_only,
     )
 
 

@@ -62,6 +62,7 @@ class AudioBufferLoader(PipelineLink):
         self.chunk_grid = chunk_grid
         self.is_caracal = is_caracal
 
+        self.incremental_work = None  # Optional runtime-only computation policy.
         self.reader = AudioReader(
             is_caracal=is_caracal
         )
@@ -241,14 +242,22 @@ class AudioBufferLoader(PipelineLink):
         # ======================================================
 
         emitted_samples = 0
+        work = self.incremental_work
+        work_end = requested_samples
+        if work is not None:
+            emitted_samples, chunk_index, work_end = work.begin(
+                packet, buffer_samples, requested_samples, chunk_index
+            )
 
         while (
             emitted_samples
-            < requested_samples
+            < work_end
         ):
 
+            if work is not None:
+                work.check()
             samples_remaining = (
-                requested_samples
+                work_end
                 - emitted_samples
             )
 
@@ -256,6 +265,12 @@ class AudioBufferLoader(PipelineLink):
                 buffer_samples,
                 samples_remaining,
             )
+
+            # Cached chunks must be skipped before any waveform read.
+            if work is not None and work.is_cached(chunk_index):
+                emitted_samples += samples_to_read
+                chunk_index += 1
+                continue
 
             try:
                 waveform, read_sample_rate = (
@@ -317,9 +332,10 @@ class AudioBufferLoader(PipelineLink):
                 chunk_index=chunk_index,
             )
 
-            self.callback.next_audio(
-                audio_buffer
-            )
+            if work is None:
+                self.callback.next_audio(audio_buffer)
+            else:
+                work.process(audio_buffer)
 
             emitted_samples += (
                 valid_samples

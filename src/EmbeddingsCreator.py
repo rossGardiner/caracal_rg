@@ -54,6 +54,7 @@ class EmbeddingsCreator(PipelineLink):
         embedding_name="perch_v2",
         _shared_runtime=None,
         pipeline_hash_override=None,
+        _metadata_only=False,
     ):
         """Initialize the embeddings runtime.
 
@@ -80,6 +81,10 @@ class EmbeddingsCreator(PipelineLink):
             if pipeline_hash_override is None
             else str(pipeline_hash_override)
         )
+
+        if _metadata_only:
+            self._runtime = None
+            return
 
         if _shared_runtime is None:
             self._runtime = self._create_runtime(
@@ -209,6 +214,9 @@ class EmbeddingsCreator(PipelineLink):
         upstream EmbeddingCacheLoader found it), inference is skipped and the
         buffer is simply forwarded.
         """
+
+        if self._runtime is None:
+            raise RuntimeError("Metadata-only embedding link cannot process audio")
 
         if not isinstance(audio, AudioBuffer):
             raise TypeError(

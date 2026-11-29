@@ -180,11 +180,12 @@ class CaracalStreamer(PipelineLink, AudioPacketSource):
         """
         self._workload_callback = callback
 
-    def stream(self) -> None:
+    def stream(self, packets=None) -> None:
         """Emit packets, reporting syslog-derived workload before audio loading."""
         import math
 
-        packets = self.get_audio_packets()
+        if packets is None:
+            packets = self.get_audio_packets()
         if self._workload_callback is not None and packets:
             durations = [packet.duration for packet in packets]
             if all(
