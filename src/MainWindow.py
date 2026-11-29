@@ -295,6 +295,7 @@ class MainWindow(QMainWindow):
             return
         enabled = bool(enabled)
         if enabled == self._guided_mode:
+            self.workspace_toolbar.setVisible(not enabled)
             return
         if enabled:
             self._advanced_layout_state = self.saveState()
@@ -313,6 +314,8 @@ class MainWindow(QMainWindow):
             self._guided_mode = True
             self.guided_view.set_active(True)
         else:
+            if not self.guided_view.prepare_for_advanced_mode():
+                return
             self.guided_view.set_active(False)
             self.takeCentralWidget()
             self.guided_view.setParent(self)  # Retain the same project-owned view.
@@ -350,6 +353,13 @@ class MainWindow(QMainWindow):
                     detached.hide()
                 else:
                     dock.hide()
+        # Qt restores toolbar visibility alongside dock layout. The saved
+        # layout describes Advanced Mode; the current mode owns visibility.
+        # Apply this after capturing the Advanced layout, even if restoration
+        # failed (Qt may have already changed widget visibility).
+        self.workspace_toolbar.setVisible(
+            bool(self._workspace_docks) and not self._guided_mode
+        )
         return restored
 
     def clear_project_views(self):
@@ -797,6 +807,8 @@ class MainWindow(QMainWindow):
 
         if self._guided_mode:
             self.set_guided_mode(False)
+            if self._guided_mode:
+                return
         dock = self._view_docks.get(
             id(view)
         )

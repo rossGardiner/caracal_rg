@@ -143,8 +143,11 @@ class PipelineController(QObject):
         ):
             raise ValueError("A different pipeline already uses the guided pipeline name")
 
+        # Guided Mode edits the same definition as Advanced Mode. Keep all
+        # other parameters and labels, including unsaved Advanced edits.
+        source = existing if existing is not None else template
         stages = []
-        for stage in template.stages:
+        for stage in source.stages:
             parameters = dict(stage.parameters)
             if stage.stage_type == "caracal_streamer":
                 parameters["rootpath"] = data_root
@@ -153,19 +156,17 @@ class PipelineController(QObject):
             stages.append(StageDefinition(stage.stage_type, stage.label, parameters))
         definition = PipelineDefinition(
             name=self.GUIDED_PIPELINE_NAME,
-            description="Embedding pipeline configured through Guided Mode.",
+            description=(existing.description if existing is not None else
+                         "Embedding pipeline configured through Guided Mode."),
             stages=tuple(stages),
         )
         self.pipeline_factory.validate_definition(definition)
-        persisted = dict(self._persisted_user_definitions)
-        persisted[definition.name] = definition.copy()
-        self.definition_store.save(tuple(persisted.values()))
+        self._persist_definition(definition)
         # A completed run of a previous pipeline/configuration is not evidence
         # that embeddings for this new configuration have been generated.
         if self.model.selected_pipeline != definition.name or existing != definition:
             self._reset_run_state()
             self.model.status = PipelineRunStatus.IDLE
-        self._persisted_user_definitions = persisted
         self.pipeline_definitions[definition.name] = definition
         self.model.set_available_pipelines(
             tuple(self.pipeline_definitions), selected_pipeline=definition.name
@@ -235,19 +236,22 @@ class PipelineController(QObject):
             self._show_model_error(f"Could not save pipeline: {exc}")
             return
 
-        persisted = dict(self._persisted_user_definitions)
-        persisted[definition.name] = definition
-
         try:
-            self.definition_store.save(tuple(persisted.values()))
+            self._persist_definition(definition)
         except (OSError, TypeError, ValueError) as exc:
             self._show_model_error(f"Could not save pipeline: {exc}")
             return
 
-        self._persisted_user_definitions = persisted
         self.model.error = None
         self._apply_selected_definition()
         self.refresh_view()
+
+    def _persist_definition(self, definition):
+        """Use the same atomic project-local store from either workspace."""
+        persisted = dict(self._persisted_user_definitions)
+        persisted[definition.name] = definition.copy()
+        self.definition_store.save(tuple(persisted.values()))
+        self._persisted_user_definitions = persisted
 
     @Slot()
     def delete_pipeline(self):

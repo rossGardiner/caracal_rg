@@ -22,6 +22,7 @@ from src.GuidedWorkflowState import SetupCheck, check_setup
 from src.PipelineRunModel import PipelineRunStatus
 from src.ActiveLearningModel import ActiveLearningStatus
 from src.EmbeddingWorkPlanner import Coverage, inventory
+from src.PreparationProgressPlot import PreparationProgressPlot
 
 
 _ACTIVE_RUN = {
@@ -106,6 +107,8 @@ class GuidedMode(QWidget):
         self._open_explorer = open_explorer
         self._quick_review = quick_review
         self._last_definition = None
+        self._loaded_inputs = None
+        self._restore_step = None
         self._last_detection_page = None
         self._setup_generation = 0
         self._setup_result = None
@@ -119,6 +122,7 @@ class GuidedMode(QWidget):
         self._coverage_worker = None
         self._previous_run_status = None
         self._stop_and_train = False
+        self._graph_definition = None
         self.setStyleSheet(GUIDED_STYLE)
 
         outer = QVBoxLayout(self)
@@ -299,6 +303,8 @@ class GuidedMode(QWidget):
         controls.addWidget(self.embedding_stop)
         controls.addStretch()
         layout.addLayout(controls)
+        self.embedding_graph = PreparationProgressPlot(page)
+        layout.addWidget(self.embedding_graph)
         self.embedding_guidance = _explainer(Text.NO_EMBEDDINGS, page)
         layout.addWidget(self.embedding_guidance)
         self.embedding_details = QGroupBox(Text.TECHNICAL_DETAILS)
@@ -592,6 +598,7 @@ class GuidedMode(QWidget):
             button.setChecked(step == index)
 
     def _advance(self):
+        self._restore_step = None
         index = self.pages.currentIndex()
         if index == 0:
             if self._save_setup():
@@ -603,6 +610,7 @@ class GuidedMode(QWidget):
             self.go_to(index + 1)
 
     def go_to(self, index):
+        self._restore_step = None
         if index < 0 or index >= self.pages.count():
             return
         coverage = self._coverage_now()
@@ -616,6 +624,30 @@ class GuidedMode(QWidget):
         self.pages.setCurrentIndex(index)
         self.refresh()
 
+    def restore_step(self, index):
+        """Restore navigation only after asynchronous readiness checks finish."""
+        self._restore_step = index
+        self.refresh()
+
+    def _try_restore_step(self):
+        index = self._restore_step
+        if index is None:
+            return
+        if index == 0:
+            self._restore_step = None
+            self.pages.setCurrentIndex(0)
+        elif self._setup_committed():
+            coverage = self._coverage_now()
+            if index == 1 or (coverage is not None and coverage.chunks):
+                if self.pipeline.model.status not in _ACTIVE_RUN:
+                    self._restore_step = None
+                    self.pages.setCurrentIndex(index)
+            elif not self._coverage_pending:
+                self._restore_step = None
+                self.pages.setCurrentIndex(1)
+        elif self._setup_result is not None and not self._setup_ready():
+            self._restore_step = None
+
     def _browse_data(self):
         chosen = QFileDialog.getExistingDirectory(
             self, "Select CARACAL recordings", self.data_path.text() or str(Path.home())
@@ -625,6 +657,7 @@ class GuidedMode(QWidget):
                 self._queue_setup_check()
             else:
                 self.data_path.setText(chosen)
+            self.commit_setup()
 
     def _browse_model(self):
         chosen, _ = QFileDialog.getOpenFileName(
@@ -635,25 +668,48 @@ class GuidedMode(QWidget):
                 self._queue_setup_check()
             else:
                 self.model_path.setText(chosen)
+            # A model can be chosen before a recording directory.
+            if self.data_path.text().strip():
+                self.commit_setup()
 
     def _load_configuration(self):
         definition = self.pipeline.pipeline_definitions.get(PipelineController.GUIDED_PIPELINE_NAME)
-        self._last_definition = definition
+        self._last_definition = definition.copy() if definition is not None else None
+        self._invalidate_coverage()
         configured = self._configured_inputs()
         root, model = configured if configured is not None else ("", DEFAULT_MODEL_PATH)
         self.data_path.setText(root or "")
-        self.model_path.setText(model or DEFAULT_MODEL_PATH)
+        self.model_path.setText(model if model is not None else DEFAULT_MODEL_PATH)
+        self._loaded_inputs = self._setup_inputs()
         self._queue_setup_check()
 
     def _save_setup(self):
-        if not self._setup_ready():
-            return False
-        if self._setup_committed():
-            return True  # Do not rewrite a saved pipeline or reset completed work.
-        if not self._can_configure():
-            return False
-        root, model = self._setup_inputs()
+        return self._setup_ready() and self.commit_setup()
+
+    def has_pending_setup(self):
+        """Check for uncommitted text edits without writing or prompting."""
+        definition = self.pipeline.pipeline_definitions.get(PipelineController.GUIDED_PIPELINE_NAME)
+        if definition != self._last_definition:
+            return False  # Advanced Mode changed the authoritative definition.
+        inputs = self._setup_inputs()
+        return inputs != self._loaded_inputs and inputs != self._configured_inputs()
+
+    def commit_setup(self):
+        """Flush a guided edit into the shared definition before save/switch.
+
+        Filesystem readiness gates analysis, not project persistence. An
+        offline drive or a pending preflight must not lose a selected path.
+        """
         old = self.pipeline.pipeline_definitions.get(PipelineController.GUIDED_PIPELINE_NAME)
+        if old != self._last_definition:
+            # Advanced Mode is authoritative when it has edited this definition.
+            self._load_configuration()
+        root, model = self._setup_inputs()
+        configured = self._configured_inputs()
+        if configured == (root, model) or self._loaded_inputs == (root, model):
+            return True  # No guided edit to commit; preserve Advanced settings.
+        if not self._can_configure() or self._analysis_busy():
+            return False
         if old is not None:
             old_root = next((stage.parameters.get("rootpath") for stage in old.stages
                              if stage.stage_type == "caracal_streamer"), None)
@@ -678,8 +734,19 @@ class GuidedMode(QWidget):
             QMessageBox.warning(self, "Could not save setup", str(exc))
             self.setup_status.setText(str(exc))
             return False
-        self._last_definition = self.pipeline.pipeline_definitions[name]
+        self._last_definition = self.pipeline.pipeline_definitions[name].copy()
+        self._loaded_inputs = self._setup_inputs()
+        self._invalidate_coverage()
         self.refresh()
+        return True
+
+    def prepare_for_advanced_mode(self):
+        if not self.commit_setup():
+            return False
+        name = PipelineController.GUIDED_PIPELINE_NAME
+        if (self.pages.currentIndex() == 0 and name in self.pipeline.pipeline_definitions
+                and self._can_configure() and self.pipeline.model.selected_pipeline != name):
+            self.pipeline.select_pipeline(name)
         return True
 
     def _start_embeddings(self):
@@ -691,6 +758,7 @@ class GuidedMode(QWidget):
             return
         self._stop_and_train = False
         self.pipeline.select_pipeline(name)
+        self.embedding_graph.begin()
         self.pipeline.start(incremental=True)
         self.refresh()
 
@@ -802,7 +870,16 @@ class GuidedMode(QWidget):
         self._previous_run_status = run.status
         if not busy and self._setup_committed() and guided != self._coverage_definition:
             self._request_coverage(guided)
-        coverage = self._coverage_now()
+        self._try_restore_step()
+        coverage = self._coverage_now() if self._setup_committed() else None
+        if guided != self._graph_definition:
+            self.embedding_graph.clear_history()
+            self._graph_definition = guided.copy() if guided is not None else None
+        graph_active = busy and guided_run and run.incremental
+        # Wait for the current run's inventory rather than plotting stale
+        # pre-run coverage. Keep the trace while the final inventory refreshes.
+        graph_coverage = None if graph_active and run.initial_coverage is None else coverage
+        self.embedding_graph.update_coverage(graph_coverage, graph_active)
         has_audio = coverage is not None and coverage.chunks > 0
         complete = coverage is not None and coverage.complete
         self._refresh_navigation()

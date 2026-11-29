@@ -204,6 +204,17 @@ class DetectionStore:
                     (writer.scored_count, writer.detection_count, run.run_id),
                 )
 
+    def project_run_signature(self):
+        """Cheap snapshot of immutable completed runs, including empty results.
+
+        Groupings are derived browsing data and do not require a project save.
+        No detection rows or embedding vectors are read here.
+        """
+        with self._connect() as connection:
+            return tuple(tuple(row) for row in connection.execute(
+                "SELECT * FROM detection_runs ORDER BY run_id"
+            ))
+
     def get_run(self, run_id):
         run_id = _identity(run_id, "run_id")
         with self._connect() as connection:

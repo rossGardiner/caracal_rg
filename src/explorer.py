@@ -21,6 +21,7 @@ from src.ErrorDialogs import show_error
 from src.ApplicationTheme import apply_application_theme
 from src.MainWindow import MainWindow
 from src.ProjectFile import ProjectFile
+from src.ProjectSaveState import ProjectSaveState
 from src.ApplicationIdentity import APP_NAME, ORGANIZATION_NAME, CI_SMOKE_TEST_ENV
 from src.QtSignalHandler import QtSignalHandler
 
@@ -101,6 +102,9 @@ def main():
         if current.busy():
             QMessageBox.warning(window, "Project busy", "Finish the current operation first.")
             return
+        if not current.needs_save():
+            QTimer.singleShot(0, lambda: activate_project(destination))
+            return
         dialog = QMessageBox(window)
         dialog.setWindowTitle(title)
         dialog.setText("Save the current project before continuing?")
@@ -115,7 +119,7 @@ def main():
             QTimer.singleShot(0, lambda: activate_project(destination))
         elif choice == QMessageBox.StandardButton.Save:
             if current.save():
-                current.after_save(lambda: activate_project(destination))
+                current.after_save(lambda: request_transition(destination, title))
 
     def open_project():
         filename, _ = QFileDialog.getOpenFileName(
@@ -148,6 +152,9 @@ def main():
         if current.busy():
             QMessageBox.warning(window, "Project busy", "Finish the current operation first.")
             return False
+        if not current.needs_save():
+            dispose_current()
+            return True
         dialog = QMessageBox(window)
         dialog.setWindowTitle(f"Close {APP_NAME}")
         dialog.setText("Save the current project before closing?")
@@ -161,7 +168,7 @@ def main():
         if choice == QMessageBox.StandardButton.Discard:
             QTimer.singleShot(0, after_close)
         elif choice == QMessageBox.StandardButton.Save and current.save():
-            current.after_save(after_close)
+            current.after_save(window.close)
         return False
 
     window.project_before_close = before_close
@@ -538,8 +545,39 @@ def main():
                     or detections_controller._exporting
                 )
 
+            def user_pipelines():
+                return tuple(
+                    definition.copy()
+                    for name, definition in pipeline_controller.pipeline_definitions.items()
+                    if name not in pipeline_controller._builtin_pipeline_names
+                )
+
+            def capture_save_state(pipelines=None, classifiers=None):
+                return ProjectSaveState.capture(
+                    pipelines=user_pipelines() if pipelines is None else pipelines,
+                    classifiers=(active_learning_model.classifier_definitions
+                                 if classifiers is None else classifiers),
+                    classifier_store=classifier_store,
+                    detection_store=detections_store,
+                    review_edits=active_learning_model.review_edit_revision,
+                )
+
+            # New projects and freshly opened projects are both initially clean.
+            # Do not include transient UI state or derived caches in this baseline.
+            saved_state = capture_save_state()
+            pending_save_state = None
+
+            def needs_save():
+                try:
+                    return (guided_view.has_pending_setup()
+                            or capture_save_state() != saved_state)
+                except Exception as exc:
+                    # Never silently discard work if the checker itself fails.
+                    print(f"Could not check project changes: {exc}", file=sys.stderr)
+                    return True
+
             def save_project(*, save_as=False):
-                nonlocal project_path, project_save_number, save_progress
+                nonlocal project_path, project_save_number, save_progress, pending_save_state
                 if not session_alive or save_progress is not None:
                     return False
                 if is_project_busy():
@@ -568,13 +606,12 @@ def main():
                 try:
                     # Snapshot all mutable UI state on the Qt thread. The worker must
                     # never read a live Qt widget or controller.
+                    if not guided_view.commit_setup():
+                        return False
                     snapshot = collect_project_session()
-                    pipelines = tuple(
-                        definition.copy()
-                        for name, definition in pipeline_controller.pipeline_definitions.items()
-                        if name not in pipeline_controller._builtin_pipeline_names
-                    )
+                    pipelines = user_pipelines()
                     classifiers = tuple(active_learning_model.classifier_definitions)
+                    pending_save_state = capture_save_state(pipelines, classifiers)
                 except Exception as exc:
                     show_error(window, "Save failed", str(exc))
                     return False
@@ -610,9 +647,13 @@ def main():
                 window.close_project_action.setEnabled(True)
 
             def project_saved(number, path):
-                nonlocal project_path, pending_after_save
+                nonlocal project_path, pending_after_save, saved_state, pending_save_state
                 if number != project_save_number:
                     return
+                # Advance only on successful archive creation; use the snapshot
+                # submitted for saving, not possibly newer live state.
+                saved_state = pending_save_state
+                pending_save_state = None
                 finish_project_save()
                 project_path = Path(path)
                 window.setWindowTitle(f"{project_path.stem} — {APP_NAME}")
@@ -623,9 +664,10 @@ def main():
                     QTimer.singleShot(0, callback)
 
             def project_failed(number, message):
-                nonlocal pending_after_save
+                nonlocal pending_after_save, pending_save_state
                 if number != project_save_number:
                     return
+                pending_save_state = None
                 pending_after_save = None
                 finish_project_save()
                 show_error(window, "Save failed", message)
@@ -641,7 +683,7 @@ def main():
                 def restore_project_session():
                     saved_step = session.get("guided_step", 0)
                     if type(saved_step) is int and 0 <= saved_step < guided_view.pages.count():
-                        guided_view.go_to(saved_step)
+                        guided_view.restore_step(saved_step)
                     if not session_alive:
                         return
                     # GUI settings and selected objects are restored by IDs, never by
@@ -784,7 +826,7 @@ def main():
                 return threads
 
             return SimpleNamespace(
-                save=save_project, busy=lambda: save_progress is not None or is_project_busy(),
+                save=save_project, needs_save=needs_save, busy=lambda: save_progress is not None or is_project_busy(),
                 path=lambda: project_path, after_save=set_after_save,
                 shutdown=shutdown_session, project_directory=project_directory,
                 quick_review_view=quick_review_view, threads=running_threads,
