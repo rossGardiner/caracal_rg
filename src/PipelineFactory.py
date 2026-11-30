@@ -14,6 +14,7 @@ from src.HighPassFilter import HighPassFilter
 from src.Pipeline import Pipeline
 from src.PipelineDefinition import PipelineDefinition, StageDefinition
 from src.PipelineLink import PipelineLink
+from src.RecordingInventoryCache import RecordingInventoryCache
 from src.Resampler import Resampler
 from src.ResourcePaths import resource_path
 from src.SpeedometerLink import SpeedometerLink
@@ -93,6 +94,8 @@ class PipelineFactory:
         if stage_types is None:
             stage_types = DEFAULT_STAGE_TYPES
 
+        # Project-session metadata only; executable links remain fresh per build.
+        self.recording_inventory_cache = RecordingInventoryCache()
         self._stage_types = {
             stage_type.stage_type: stage_type
             for stage_type in stage_types
@@ -266,7 +269,11 @@ def _build_caracal_streamer(parameters, context):
     if rootpath.replace("\\", "/") == "assets/dummy_data":
         rootpath = str(resource_path("assets/dummy_data"))
 
-    return CaracalStreamer(rootpath=rootpath)
+    return CaracalStreamer(
+        rootpath=rootpath,
+        inventory_cache=context.factory.recording_inventory_cache,
+        defer_discovery=context.metadata_only,
+    )
 
 
 def _build_generic_audio_source(parameters, context):

@@ -50,7 +50,7 @@ class ActiveLearningSettingsDialog(QDialog):
 
         model = definition.classifier_parameters
         policy = definition.active_learning_parameters
-        tabs = QTabWidget()
+        tabs = self.tabs = QTabWidget()
 
         training_tab = QWidget()
         training = QFormLayout(training_tab)
@@ -134,7 +134,7 @@ class ActiveLearningSettingsDialog(QDialog):
         if show_imports:
             tabs.setCurrentWidget(examples_tab)
 
-        note = QLabel(
+        note = self.settings_note = QLabel(
             "Settings are saved for this classifier. Changing model training "
             "settings invalidates its fitted weights. Any change clears the "
             "current review queue; prepare the pipeline again to apply it."

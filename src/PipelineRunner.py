@@ -1,5 +1,6 @@
 """Background execution control and telemetry for long-running pipelines."""
 
+import logging
 import threading
 import traceback
 import time
@@ -9,6 +10,9 @@ from PySide6.QtCore import QObject, Signal
 
 from src.Pipeline import Pipeline
 from src.PipelineLink import PipelineLink
+
+
+_LOG = logging.getLogger(__name__)
 
 
 class _PipelineStopped(Exception):
@@ -301,6 +305,17 @@ class PipelineRunner(QObject):
             terminal = self.failed
             terminal_args = (traceback.format_exc().rstrip(),)
         finally:
+            # A stopped/failed run can still have successfully saved chunks.
+            # Keep the runner active until the worker has synchronised them.
+            # The NPZ files remain authoritative if indexing fails.
+            if run_started:
+                for link in pipeline.links:
+                    synchronise = getattr(link, "synchronise_embedding_index", None)
+                    if callable(synchronise):
+                        try:
+                            synchronise()
+                        except Exception:
+                            _LOG.exception("Could not update embedding index; NPZ cache retained")
             with self._lock:
                 self._gate = None
                 self._thread = None

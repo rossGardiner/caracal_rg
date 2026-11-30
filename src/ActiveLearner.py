@@ -2,6 +2,7 @@ from dataclasses import dataclass
 from enum import Enum
 import heapq
 import random
+from time import perf_counter
 from typing import Optional
 
 import numpy as np
@@ -236,10 +237,11 @@ class ActiveLearner:
         self._labels.pop(ref, None)
         self._last_result = None
 
-    def run_round(self, progress_callback=None):
+    def run_round(self, progress_callback=None, *, find_examples=True):
         """Train from current labels and produce a fresh review queue.
 
         A fitted head can also produce a review queue without positive labels.
+        Set find_examples=False to fit the final labels without rescoring the corpus.
 
         ``progress_callback`` is optional and receives
         :class:`ActiveLearningProgress` values.  It is intentionally a plain
@@ -251,12 +253,18 @@ class ActiveLearner:
         total = None
         if progress_callback is not None and (self.positive_count or self.classifier.is_fitted):
             self._emit_progress(progress_callback, ActiveLearningStage.COUNTING, completed=0)
+            started = perf_counter()
+            print("Checking existing embeddings: counting cached references", flush=True)
             try:
                 total = self.corpus.estimate_count() or None
             except OSError:
                 # Progress estimates must not make an otherwise valid round fail.
                 pass
-        if not self.positive_count and self.classifier.is_fitted:
+            finally:
+                count = total if total is not None else "unknown or empty"
+                print(f"Checking existing embeddings: {perf_counter() - started:.3f}s "
+                      f"(count: {count})", flush=True)
+        if not self.positive_count and self.classifier.is_fitted and find_examples:
             # A pretrained head can propose examples before any positive labels
             # exist. No pseudo-labels, optimisation or weight writes are needed.
             review_queue, scored_count = self._score_corpus(progress_callback, total=total)
@@ -310,9 +318,9 @@ class ActiveLearner:
                 total=total,
             ),
         )
-        review_queue, scored_count = self._score_corpus(
+        review_queue, scored_count = (self._score_corpus(
             progress_callback=progress_callback, total=total,
-        )
+        ) if find_examples else ((), 0))
 
         self._last_result = ActiveLearningRoundResult(
             training=training,

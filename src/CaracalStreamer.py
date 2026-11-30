@@ -22,7 +22,7 @@ class CaracalStreamer(PipelineLink, AudioPacketSource):
     session into an AudioPacket which is emitted downstream via next_audio.
     """
 
-    def __init__(self, rootpath: str):
+    def __init__(self, rootpath: str, *, inventory_cache=None, defer_discovery=False):
         """Create a CaracalStreamer for a CARACAL data root.
 
         Args:
@@ -35,7 +35,10 @@ class CaracalStreamer(PipelineLink, AudioPacketSource):
         self._workload_callback = None
         self.syslog_files: list[str] = []
 
-        self.register_syslog_files()
+        self._inventory_cache = inventory_cache
+        self._discovered = False
+        if not defer_discovery:
+            self.register_syslog_files()
 
     def configuration_parameters(self) -> dict[str, any]:
         """Return the streamer's configuration parameters.
@@ -99,6 +102,7 @@ class CaracalStreamer(PipelineLink, AudioPacketSource):
                 f"No syslog.txt found in {self.rootpath} or its immediate "
                 "session subdirectories."
             )
+        self._discovered = True
 
     def get_audio_packets(self, progress_callback=None) -> list[AudioPacket]:
         """
@@ -110,6 +114,17 @@ class CaracalStreamer(PipelineLink, AudioPacketSource):
         without coupling this source object to Qt.
         """
 
+        if not self._discovered:
+            self.register_syslog_files()
+        if self._inventory_cache is not None:
+            return self._inventory_cache.get(
+                self.rootpath, self.syslog_files,
+                lambda: self._parse_audio_packets(progress_callback),
+                progress_callback,
+            )
+        return self._parse_audio_packets(progress_callback)
+
+    def _parse_audio_packets(self, progress_callback=None) -> list[AudioPacket]:
         packets: list[AudioPacket] = []
         total_syslogs = len(self.syslog_files)
 

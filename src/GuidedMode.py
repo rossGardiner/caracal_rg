@@ -5,26 +5,28 @@ its own.  All work is delegated to the same controllers used by Advanced Mode.
 """
 
 from pathlib import Path
+from functools import partial
+from time import perf_counter
 
 from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, QTimer, Signal, Slot
 from PySide6.QtWidgets import (
     QComboBox, QFileDialog, QFormLayout,
-    QGroupBox, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMessageBox,
+    QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMessageBox,
     QProgressBar, QPushButton, QScrollArea, QStackedWidget, QVBoxLayout, QWidget,
 )
 
 from src.PipelineController import PipelineController
 from src.PipelineDefinitions import DEFAULT_MODEL_PATH
 from src import GuidedModeText as Text
-from src import ImportedPositiveText as ImportText
 from src.GuidedModeStyle import GUIDED_STYLE
 from src.GuidedWorkflowState import SetupCheck, check_setup
 from src.PipelineRunModel import PipelineRunStatus
 from src.ActiveLearningModel import ActiveLearningStatus
 from src import ModelLibraryText as LibraryText
-from src.EmbeddingWorkPlanner import Coverage, inventory
+from src.EmbeddingWorkPlanner import Coverage, canonical_links, inventory
 from src.PreparationProgressPlot import PreparationProgressPlot
 from src.TrainingProgress import StageClock, format_duration
+from src.GuidedLearningSession import GuidedLearningSession
 
 
 _ACTIVE_RUN = {
@@ -67,7 +69,17 @@ class _CoverageWorker(QRunnable):
 
     def run(self):
         try:
-            result = inventory(self.factory.build(self.definition, metadata_only=True))
+            started = perf_counter()
+            pipeline = self.factory.build(self.definition, metadata_only=True)
+            links = canonical_links(pipeline)
+            print(f"Preparation metadata graph: {perf_counter() - started:.3f}s", flush=True)
+            started = perf_counter()
+            packets = links[0].get_audio_packets()
+            print(f"Preparation recording inventory: {perf_counter() - started:.3f}s "
+                  f"({len(packets)} recordings)", flush=True)
+            started = perf_counter()
+            result = inventory(pipeline, links=links, packets=packets)
+            print(f"Preparation embedding coverage: {perf_counter() - started:.3f}s", flush=True)
         except Exception:
             import traceback
             result = traceback.format_exc()
@@ -98,13 +110,22 @@ class GuidedMode(QWidget):
     """Four navigable steps, never a second application or project."""
 
     def __init__(self, *, pipeline, active_learning, detections,
-                 quick_review, parent=None):
+                 quick_review, review_view=None, parent=None):
         super().__init__(parent)
         self.setObjectName("guided_mode")
         self.pipeline = pipeline
         self.active_learning = active_learning
         self.detections = detections
         self._quick_review = quick_review
+        self._review_view = review_view
+        self._learning = None
+        self._learning_message = ''
+        self._learning_timer = QTimer(self)
+        self._learning_timer.setInterval(150)
+        self._learning_timer.timeout.connect(self._advance_learning)
+        if review_view is not None:
+            review_view.finish_requested.connect(self._finish_learning)
+            review_view.closed.connect(self._finish_learning)
         self._last_definition = None
         self._loaded_inputs = None
         self._restore_step = None
@@ -202,6 +223,7 @@ class GuidedMode(QWidget):
             self.refresh()
             self.timer.start()
         else:
+            self._finish_learning()
             self.timer.stop()
 
     def _page(self, heading, explanation):
@@ -323,22 +345,29 @@ class GuidedMode(QWidget):
         return page
 
     def _training_page(self):
-        page, layout = self._page(
-            "Teach Caracal what to find",
-            "Create a classifier, label positive and negative examples, then train. "
-            "Repeat training and reviewing until its suggestions are useful.",
-        )
+        page = QWidget(self)
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(12, 8, 12, 12)
+        layout.setSpacing(12)
         classifier_row = QHBoxLayout()
+        classifier_row.addWidget(QLabel("Classifier"))
         self.training_classifier = QComboBox()
         self.training_classifier.setObjectName("guided_training_classifier")
         self.training_classifier.currentIndexChanged.connect(self._select_training_classifier)
         classifier_row.addWidget(self.training_classifier, 1)
-        classifier_row.addWidget(_button("New classifier…", self._new_classifier))
-        self.add_pretrained_button = _button(LibraryText.ADD, self._add_pretrained_classifier)
-        classifier_row.addWidget(self.add_pretrained_button)
+        self.new_classifier_button = _button("New classifier", self._new_classifier)
+        classifier_row.addWidget(self.new_classifier_button)
+        self.train_button = _button("Train this classifier", self._start_learning)
+        classifier_row.addWidget(self.train_button)
+        self.finish_learning_button = _button("Finish learning", self._finish_learning)
+        self.finish_learning_button.hide()
+        classifier_row.addWidget(self.finish_learning_button)
         layout.addLayout(classifier_row)
         self.training_status = _value()
+        self.training_status.setStyleSheet("font-size: 19px; font-weight: 600;")
         layout.addWidget(self.training_status)
+        self.training_labels = _value()
+        layout.addWidget(self.training_labels)
         self.training_prepare_progress = QProgressBar()
         self.training_prepare_progress.setObjectName("guided_training_prepare_progress")
         self.training_prepare_progress.hide()
@@ -346,25 +375,6 @@ class GuidedMode(QWidget):
         self.training_prepare_timing = _value()
         self.training_prepare_timing.hide()
         layout.addWidget(self.training_prepare_timing)
-        preparation = QHBoxLayout()
-        self.prepare_button = _button("Prepare training data", self._prepare_training)
-        preparation.addWidget(self.prepare_button)
-        self.import_audio_button = _button(ImportText.IMPORT, self._import_training_audio)
-        preparation.addWidget(self.import_audio_button)
-        preparation.addStretch()
-        layout.addLayout(preparation)
-        layout.addWidget(_explainer(
-            ImportText.INTRO + " " + ImportText.EXPLANATION + " "
-            "After training, use Quick Review below "
-            "to listen to suggested examples without changing your project.", page,
-        ))
-        self.training_labels = _value()
-        layout.addWidget(self.training_labels)
-        round_row = QHBoxLayout()
-        self.train_button = _button("Train / find examples", self.active_learning.run_round)
-        round_row.addWidget(self.train_button)
-        round_row.addStretch()
-        layout.addLayout(round_row)
         self.training_round = _value()
         layout.addWidget(self.training_round)
         self.training_round_progress = QProgressBar()
@@ -374,29 +384,7 @@ class GuidedMode(QWidget):
         self.training_round_timing = _value()
         self.training_round_timing.hide()
         layout.addWidget(self.training_round_timing)
-        suggestions = QGroupBox("Review suggestions")
-        suggestions_layout = QVBoxLayout(suggestions)
-        self.candidate_description = _value("No suggested examples yet.")
-        suggestions_layout.addWidget(self.candidate_description)
-        listen_row = QHBoxLayout()
-        self.listen_button = _button("Listen / view spectrogram…", self._open_quick_review)
-        self.candidate_back = _button("← Example", self.active_learning.previous_candidate)
-        self.candidate_next = _button("Example →", self.active_learning.next_candidate)
-        listen_row.addWidget(self.listen_button)
-        listen_row.addWidget(self.candidate_back)
-        listen_row.addWidget(self.candidate_next)
-        suggestions_layout.addLayout(listen_row)
-        label_row = QHBoxLayout()
-        self.candidate_yes = _button("✓ This sound", self.active_learning.label_current_candidate_positive)
-        self.candidate_no = _button("✕ Not this sound", self.active_learning.label_current_candidate_negative)
-        self.candidate_skip = _button("Skip", self.active_learning.skip_current_candidate_as_unlabelled)
-        label_row.addWidget(self.candidate_yes)
-        label_row.addWidget(self.candidate_no)
-        label_row.addWidget(self.candidate_skip)
-        label_row.addStretch()
-        suggestions_layout.addLayout(label_row)
-        layout.addWidget(suggestions)
-        layout.addStretch()
+        layout.addStretch(1)
         return page
 
     def _detections_page(self):
@@ -405,12 +393,6 @@ class GuidedMode(QWidget):
         page = QWidget(self)
         layout = QVBoxLayout(page)
         layout.setContentsMargins(12, 8, 12, 12)
-        heading = QLabel("Find and review detections", page)
-        heading.setStyleSheet("font-size: 19px; font-weight: 600;")
-        layout.addWidget(heading)
-        layout.addWidget(_explainer(
-            "Use your trained classifier to search saved embeddings.", page,
-        ))
         self.detection_coverage_warning = _explainer(Text.COVERAGE_WARNING, page)
         layout.addWidget(self.detection_coverage_warning)
         self.detections_host = QScrollArea(page)
@@ -546,7 +528,8 @@ class GuidedMode(QWidget):
         coverage = self._coverage_now()
         has_audio = coverage is not None and coverage.chunks > 0
         self.step_progress.setText(Text.STEP_PROGRESS.format(current=index + 1, total=self.pages.count()))
-        self.back_button.setEnabled(index > 0 and not busy)
+        learning = self._learning is not None
+        self.back_button.setEnabled(index > 0 and not busy and not learning)
         self.next_button.setText(Text.CONTINUE_PREPARATION if index == 0 else
                                  (Text.STOP_AND_TRAIN if busy else Text.CONTINUE_TRAINING)
                                  if index == 1 else "Next →")
@@ -558,9 +541,9 @@ class GuidedMode(QWidget):
                 PipelineRunStatus.RUNNING, PipelineRunStatus.PAUSED}))
         else:
             enabled = committed and has_audio and not busy
-        self.next_button.setEnabled(enabled)
+        self.next_button.setEnabled(enabled and not learning)
         for step, button in enumerate(self.step_buttons):
-            button.setEnabled(step == index or (not busy and (step == 0 or
+            button.setEnabled(step == index or (not busy and not learning and (step == 0 or
                               (committed and (step == 1 or has_audio)))))
             button.setChecked(step == index)
 
@@ -581,13 +564,14 @@ class GuidedMode(QWidget):
         if index < 0 or index >= self.pages.count():
             return
         coverage = self._coverage_now()
-        if (self.pipeline.model.status in _ACTIVE_RUN and index != self.pages.currentIndex()
+        if (self._learning is not None and index != self.pages.currentIndex()
+                or self.pipeline.model.status in _ACTIVE_RUN and index != self.pages.currentIndex()
                 or index > 0 and not self._setup_committed()
                 or index > 1 and (coverage is None or not coverage.chunks)):
             self._refresh_navigation()
             return
-        if index == 1 and self.pages.currentIndex() > 1 and not self._coverage_pending:
-            self._invalidate_coverage()
+        # Page navigation does not change the recording inventory or cache.
+        # Definition edits and completed/stopped computation invalidate coverage.
         if index == 3 and self.pages.currentIndex() == 2 and not self._analysis_busy():
             classifier_id = self.active_learning.model.selected_classifier_id
             if classifier_id:
@@ -756,25 +740,53 @@ class GuidedMode(QWidget):
 
     def _select_training_classifier(self, index):
         classifier_id = self.training_classifier.itemData(index) if index >= 0 else None
-        if classifier_id:
+        if classifier_id and self._learning is None:
+            self._learning_message = ''
             self.active_learning.select_classifier(classifier_id)
             self.refresh()
 
     def _new_classifier(self):
-        name, accepted = QInputDialog.getText(self, "New classifier", "Sound to find:")
-        if accepted:
-            if not self.active_learning.create_classifier_named(name):
-                QMessageBox.warning(self, "Could not create classifier",
-                                    self.active_learning.model.error or "Unknown error")
-            self.refresh()
-
-    def _add_pretrained_classifier(self):
-        if self._analysis_busy() or not self._setup_committed():
+        if (self._learning is not None or self._analysis_busy() or not self._setup_committed()
+                or self.pipeline.model.status in _ACTIVE_RUN):
             return
-        item = self.active_learning.add_pretrained_classifier(PipelineController.GUIDED_PIPELINE_NAME)
-        if item is not None:
+        from src.ImportedPositiveExamples import import_audio, MAX_CLASSIFIER_BYTES, MAX_PROJECT_BYTES
+        from src.ModelLibrary import ModelLibrary, pipeline_signature
+        from src.NewClassifierDialog import NewClassifierDialog
+        name = PipelineController.GUIDED_PIPELINE_NAME
+        definition = self.pipeline.pipeline_definitions.get(name)
+        if definition is None:
+            return
+        controller = self.active_learning
+        try:
+            library, signature, library_error = None, None, None
+            try:
+                library = ModelLibrary()
+                library.seed_bundled_models()
+                signature = pipeline_signature(definition, controller.pipeline_factory)
+            except Exception as exc:
+                library = None
+                library_error = str(exc)
+            existing = controller.model.classifier_definitions
+            budget = min(MAX_CLASSIFIER_BYTES, MAX_PROJECT_BYTES - sum(
+                len(example.data) for item in existing for example in item.imported_examples))
+            dialog = NewClassifierDialog(
+                library=library, signature=signature, library_error=library_error,
+                importer=partial(import_audio, controller.pipeline_factory, definition.copy(), None),
+                budget=budget, existing_names=tuple(item.name for item in existing), parent=self,
+            )
+            if not dialog.exec():
+                return
+            if (self._analysis_busy() or definition != self.pipeline.pipeline_definitions.get(name)
+                    or existing != controller.model.classifier_definitions):
+                raise ValueError('The project changed while creating the classifier. Please try again.')
+            if dialog.model_directory is not None:
+                item = controller.add_shared_model(dialog.model_directory, name, name=dialog.result_name)
+            else:
+                item = controller.create_classifier_from_audio(dialog.result_name, name, dialog.imported_examples)
             self.detections.select_classifier(item.classifier_id)
-            self._ensure_training_explorer()
+            self._learning_message = ''
+        except Exception as exc:
+            QMessageBox.warning(self, 'Could not create classifier', str(exc))
         self.refresh()
 
     def _ensure_training_explorer(self):
@@ -785,33 +797,79 @@ class GuidedMode(QWidget):
             name, expected_hash=space.pipeline_hash if space is not None else None,
         )
 
-    def _open_quick_review(self):
-        # Also cover restored projects and training prepared in Advanced Mode.
-        if self._ensure_training_explorer():
-            self._quick_review()
-
-    def _import_training_audio(self):
+    def _start_learning(self):
         model = self.active_learning.model
-        pipeline_name = model.bound_pipeline_name or PipelineController.GUIDED_PIPELINE_NAME
-        if pipeline_name in self.pipeline.pipeline_definitions:
-            self.active_learning.select_pipeline(pipeline_name)
-        self.active_learning.configure_selected_classifier(show_imports=True)
+        if (self._learning is not None or self._analysis_busy() or model.selected_classifier is None
+                or self.pipeline.model.status in _ACTIVE_RUN):
+            return
+        name = model.bound_pipeline_name or PipelineController.GUIDED_PIPELINE_NAME
+        if name not in self.pipeline.pipeline_definitions:
+            QMessageBox.warning(self, 'Configure embeddings', 'The classifier’s embedding pipeline is unavailable.')
+            return
+        self._learning_message = ''
+        self._learning = GuidedLearningSession(model.selected_classifier_id)
+        if not model.is_ready:
+            self.active_learning.select_pipeline(name)
+            self.active_learning.prepare_selected_pipeline()
+        else:
+            # A previous round may have failed; an explicit retry starts fresh.
+            model.round_error = None
+            model.error = None
+        self._learning_timer.start()
+        self._advance_learning()
         self.refresh()
 
-    def _prepare_training(self):
+    def _finish_learning(self):
+        if self._learning is not None:
+            self._learning.finish()
+            # Closing the pop-out emits closed before Qt hides it. Defer the
+            # state transition to the session timer to avoid reopening it.
+            if self._review_view is not None:
+                self._review_view.finish_button.hide()
+                self._review_view.hide()
+                self._review_view.stop_audio()
+
+    def _advance_learning(self):
+        session = self._learning
+        if session is None:
+            return
         model = self.active_learning.model
-        if model.selected_classifier is None:
-            QMessageBox.information(self, "Create a classifier", "Create or select a classifier first.")
-            return
-        pipeline_name = model.bound_pipeline_name or PipelineController.GUIDED_PIPELINE_NAME
-        if pipeline_name not in self.pipeline.pipeline_definitions:
-            QMessageBox.warning(self, "Configure embeddings",
-                                "Save a guided embedding pipeline in Setup first.")
-            return
-        self.active_learning.select_pipeline(pipeline_name)
-        self.active_learning.prepare_selected_pipeline()
-        self._ensure_training_explorer()
-        self.refresh()
+        run = self.pipeline.model
+        if (session.phase == 'reviewing' and not session.finish_requested
+                and not run.activation_pending and self.pipeline.explorer_activation_error
+                and (model.embedding_space is None or
+                     run.active_pipeline_hash != model.embedding_space.pipeline_hash)):
+            action = session.abort(self.pipeline.explorer_activation_error)
+        else:
+            action = session.advance(model)
+        if action == 'train':
+            if self._review_view is not None:
+                self._review_view.hide()
+                self._review_view.stop_audio()
+            self.active_learning.run_round(find_examples=session.phase != 'final')
+        elif action == 'review':
+            if not self._ensure_training_explorer():
+                action = session.abort('Could not activate review audio. Check the classifier pipeline.')
+            else:
+                if self._review_view is not None:
+                    self._review_view.finish_button.show()
+                self._quick_review()
+        if action == 'finish':
+            self._learning_message = session.message
+            self._learning = None
+            self._learning_timer.stop()
+            if self._review_view is not None:
+                self._review_view.finish_button.hide()
+                self._review_view.hide()
+                self._review_view.stop_audio()
+        if action is not None:
+            self.refresh()
+
+    def shutdown_learning(self):
+        self._learning_timer.stop()
+        self._learning = None
+        if self._review_view is not None:
+            self._review_view.finish_button.hide()
 
     @staticmethod
     def _render_training_progress(bar, label, clock, stage, completed=0, total=None):
@@ -922,32 +980,39 @@ class GuidedMode(QWidget):
         self.embedding_elapsed.setText(f"{run.elapsed_seconds:.1f} s" if guided_run else "—")
 
         active = self.active_learning.model
-        fitted = (active.is_ready and active.learner.classifier.is_fitted
-                  and not active.selected_classifier.weights_stale
-                  and self.active_learning.classifier_store.has_model_state(active.selected_classifier_id))
-        self.add_pretrained_button.setEnabled(not busy and has_audio and not self._analysis_busy())
+        selected = active.selected_classifier
+        saved = selected is not None and self.active_learning.classifier_store.has_model_state(selected.classifier_id)
+        fitted = saved and not selected.weights_stale
+        learning = self._learning is not None
+        available = not busy and has_audio and not self._analysis_busy() and not learning
+        self.new_classifier_button.setEnabled(available)
+        self.training_classifier.setEnabled(available)
+        has_seed = selected is not None and (selected.positive_count > 0 or saved)
+        self.train_button.setEnabled(available and has_seed)
+        self.finish_learning_button.setVisible(learning)
+        self.finish_learning_button.setEnabled(learning and not self._learning.finish_requested)
         preparing = active.status is ActiveLearningStatus.PREPARING
         activating = run.activation_pending and active.selected_classifier is not None
         status_text = active.status.value
         if activating:
             status_text += " · Activating…"
-        self.training_status.setText(
-            f"Status: {status_text}" + (f"\n{active.error}" if active.error else "")
-        )
+        if learning:
+            status_text = ('Finishing learning…' if self._learning.finish_requested else
+                           'Loading review audio…' if activating else
+                           'Review suggested examples' if self._learning.phase == 'reviewing' else
+                           'Preparing classifier…' if preparing else 'Training classifier…')
+        elif self._learning_message:
+            status_text = self._learning_message
+        elif selected is None:
+            status_text = 'Create a classifier to begin.'
+        elif fitted:
+            status_text = 'Classifier ready'
+        self.training_status.setText(status_text + (f"\n{active.error}" if active.error else ""))
         self._render_training_progress(
             self.training_prepare_progress, self.training_prepare_timing,
             self._training_prepare_clock,
             (active.selected_classifier_id, preparing, activating) if preparing or activating else None,
         )
-        self.prepare_button.setEnabled(
-            not busy and has_audio and active.selected_classifier is not None and
-            active.status is not ActiveLearningStatus.PREPARING and
-            not active.round_running
-        )
-        self.import_audio_button.setEnabled(not busy and active.selected_classifier is not None
-                                            and not active.round_running
-                                            and active.status is not ActiveLearningStatus.PREPARING)
-        self.train_button.setEnabled(not busy and has_audio and active.can_run_round)
         self.training_labels.setText(
             f"Labels: {active.positive_label_count} positive · {active.negative_label_count} negative"
         )
@@ -961,11 +1026,11 @@ class GuidedMode(QWidget):
         elif active.round_error:
             round_message = active.round_error
         elif active.last_round_result is not None:
-            round_message = "Round complete. Review suggested examples or train again."
+            round_message = "Review the suggested examples to continue learning." if learning else ""
         elif fitted:
             round_message = LibraryText.FITTED
-        elif active.positive_label_count == 0:
-            round_message = ImportText.INTRO
+        elif selected is not None and not has_seed:
+            round_message = "This classifier needs positive examples. Add audio in Advanced Mode or create a new classifier."
         else:
             round_message = ""
         self.training_round.setText(round_message)
@@ -978,23 +1043,6 @@ class GuidedMode(QWidget):
             progress.completed if progress is not None else 0,
             progress.total if progress is not None else None,
         )
-        candidate = active.current_candidate
-        if candidate is None:
-            self.candidate_description.setText("No suggested examples yet. Train to generate a review queue.")
-        else:
-            position = active.review_position
-            self.candidate_description.setText(
-                f"Example {position[0]} of {position[1]} · "
-                f"Recording {candidate.ref.recording_id}, chunk {candidate.ref.chunk_index} "
-                f"· score {candidate.probability:.3f}"
-            )
-        can_label = active.is_ready and candidate is not None and not active.round_running
-        self.listen_button.setEnabled(can_label and not busy and not run.activation_pending)
-        for button in (self.candidate_yes, self.candidate_no,
-                       self.candidate_skip, self.candidate_next):
-            button.setEnabled(can_label)
-        self.candidate_back.setEnabled(can_label and active.can_go_previous_candidate)
-
         # Later stages retain their existing controls; do not claim completion
         # for a different selected pipeline or an uncommitted setup.
         statuses = (

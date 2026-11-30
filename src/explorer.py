@@ -388,6 +388,7 @@ def main():
                 parent=detections_view,
                 grouping_preference=session.get("grouping_enabled", True),
                 grouping_gap=session.get("grouping_gap_s"),
+                scan_corpus_job=active_learning_controller.scan_corpus_job,
             )
             active_learning_controller.workspace_state_changed.connect(
                 detections_controller.refresh_from_active_learning
@@ -430,6 +431,7 @@ def main():
                 active_learning=active_learning_controller,
                 detections=detections_controller,
                 quick_review=quick_review_controller.show,
+                review_view=quick_review_view,
                 parent=window,
             )
             window.install_guided_view(guided_view)
@@ -452,11 +454,9 @@ def main():
                     return
                 if explorer_controller.navigate_to_embedding(ref):
                     if window._guided_mode:
-                        # Keep the selection for Explorer without changing modes.
+                        # Keep Guided Mode active; explicit Open uses the audio pop-out.
                         if reveal:
-                            detections_view.show_status(
-                                "Detection selected in Explorer. Choose View → Advanced Mode to open it."
-                            )
+                            quick_review_controller.show_detection(space, ref)
                     else:
                         # Keep keyboard focus in Detections for Next/Previous.
                         window.explorer_dock.show()
@@ -807,6 +807,7 @@ def main():
                     return
                 session_alive = False
                 project_jobs.shutdown()
+                guided_view.shutdown_learning()
                 quick_review_controller.shutdown()
                 explorer_controller.shutdown()
                 explorer_view.shutdown()  # Stop playback when closing a project, not only on app exit.

@@ -112,7 +112,8 @@ def test_metadata_enumeration_never_loads_vectors(cached_corpus, observe_archive
         iterator = corpus.iter_refs()
         assert opened == []
         assert next(iterator) == next(iter(expected))
-        assert opened == closed == [paths[next(iter(expected))]]
+        # First access reconciles the persistent catalogue before yielding.
+        assert opened == closed == [paths[ref] for ref in expected]
         assert list(iterator) == list(expected)[1:]
     else:
         assert corpus.count() == 4

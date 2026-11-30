@@ -1,18 +1,19 @@
 """Shared model selection, used by both application modes."""
-from PySide6.QtCore import QUrl
+from PySide6.QtCore import QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (QDialog, QDialogButtonBox, QFileDialog, QHBoxLayout,
-                               QLabel, QListWidget, QMessageBox, QPushButton, QVBoxLayout)
+                               QLabel, QListWidget, QMessageBox, QPushButton, QVBoxLayout, QWidget)
 from src import ModelLibraryText as Text
 from src.ErrorDialogs import show_error
 
 
-class ModelLibraryDialog(QDialog):
+class ModelLibraryPicker(QWidget):
+    """Reusable library browser for the standalone and creation dialogs."""
+    selection_changed = Signal()
+
     def __init__(self, library, signature, parent=None):
         super().__init__(parent)
         self.library, self.signature = library, signature
-        self.selected_directory = None
-        self.setWindowTitle(Text.LIBRARY)
         layout = QVBoxLayout(self)
         self.empty = QLabel(Text.EMPTY)
         layout.addWidget(self.empty)
@@ -24,11 +25,6 @@ class ModelLibraryDialog(QDialog):
             button.clicked.connect(callback)
             tools.addWidget(button)
         layout.addLayout(tools)
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
-        self.add_button = buttons.addButton(Text.ADD_PROJECT, QDialogButtonBox.ButtonRole.AcceptRole)
-        buttons.accepted.connect(self.choose)
-        buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
         self.items.currentRowChanged.connect(self.update_selection)
         self.reload()
 
@@ -42,14 +38,15 @@ class ModelLibraryDialog(QDialog):
         self.items.setCurrentRow(0 if self.entries else -1)
         self.update_selection()
 
-    def update_selection(self, *_):
+    @property
+    def selected_entry(self):
         row = self.items.currentRow()
-        self.add_button.setEnabled(0 <= row < len(self.entries) and self.entries[row][1]['pipeline'] == self.signature)
+        if 0 <= row < len(self.entries) and self.entries[row][1]['pipeline'] == self.signature:
+            return self.entries[row]
+        return None
 
-    def choose(self):
-        if self.add_button.isEnabled():
-            self.selected_directory = self.entries[self.items.currentRow()][0]
-            self.accept()
+    def update_selection(self, *_):
+        self.selection_changed.emit()
 
     def import_model(self):
         directory = QFileDialog.getExistingDirectory(self, Text.SELECT, str(self.library.root))
@@ -65,3 +62,29 @@ class ModelLibraryDialog(QDialog):
 
     def open_folder(self):
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.library.root)))
+
+
+class ModelLibraryDialog(QDialog):
+    def __init__(self, library, signature, parent=None):
+        super().__init__(parent)
+        self.selected_directory = None
+        self.setWindowTitle(Text.LIBRARY)
+        layout = QVBoxLayout(self)
+        self.picker = ModelLibraryPicker(library, signature, self)
+        layout.addWidget(self.picker)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
+        self.add_button = buttons.addButton(Text.ADD_PROJECT, QDialogButtonBox.ButtonRole.AcceptRole)
+        buttons.accepted.connect(self.choose)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self.picker.selection_changed.connect(self.update_selection)
+        self.update_selection()
+
+    def update_selection(self):
+        self.add_button.setEnabled(self.picker.selected_entry is not None)
+
+    def choose(self):
+        entry = self.picker.selected_entry
+        if entry is not None:
+            self.selected_directory = entry[0]
+            self.accept()
