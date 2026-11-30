@@ -28,6 +28,7 @@ class QuickReviewView(QWidget):
         self.resize(920, 530)
         self.setMinimumSize(580, 340)
 
+        self._detection_mode = False
         self._audio_chunk = None
         self._audio_sink = None
         self._audio_buffer = None
@@ -104,6 +105,18 @@ class QuickReviewView(QWidget):
         self.clear_chunk("No review candidate", can_skip=False)
         self.set_back_enabled(False)
 
+    def set_detection_mode(self, enabled: bool):
+        """Reuse the same player, but never expose training actions for detections."""
+        self._detection_mode = bool(enabled)
+        self.setWindowTitle(
+            "Detection audio" if enabled else "Active Learning — Quick Review"
+        )
+        for button in (self.positive_button, self.negative_button,
+                       self.skip_button, self.back_button):
+            button.setVisible(not enabled)
+        self.clear_chunk("Loading spectrogram and audio…", can_skip=False)
+        self.set_back_enabled(False)
+
     def set_candidate_summary(self, text: str):
         self.position_label.setText(text)
 
@@ -116,7 +129,7 @@ class QuickReviewView(QWidget):
         self.play_button.setEnabled(False)
         self.positive_button.setEnabled(False)
         self.negative_button.setEnabled(False)
-        self.skip_button.setEnabled(can_skip)
+        self.skip_button.setEnabled(can_skip and not self._detection_mode)
         self._set_shortcut_enabled(can_play=False, can_label=False, can_skip=can_skip)
 
     def set_chunk(self, chunk):
@@ -129,19 +142,22 @@ class QuickReviewView(QWidget):
             f"{chunk.audio_buffer.sample_rate:,} Hz · Space to play"
         )
         self.play_button.setEnabled(True)
-        self.positive_button.setEnabled(True)
-        self.negative_button.setEnabled(True)
-        self.skip_button.setEnabled(True)
+        self.positive_button.setEnabled(not self._detection_mode)
+        self.negative_button.setEnabled(not self._detection_mode)
+        self.skip_button.setEnabled(not self._detection_mode)
         self._set_shortcut_enabled(can_play=True, can_label=True, can_skip=True)
 
     def set_back_enabled(self, enabled: bool):
         """Allow Back from the end-of-queue state, even with no audio loaded."""
+        enabled = enabled and not self._detection_mode
         self.back_button.setEnabled(enabled)
         # The final two shortcuts are B and Left; both navigate backwards.
         for shortcut in self._shortcuts[-2:]:
             shortcut.setEnabled(enabled)
 
     def _set_shortcut_enabled(self, *, can_play, can_label, can_skip):
+        can_label = can_label and not self._detection_mode
+        can_skip = can_skip and not self._detection_mode
         # Only audio and disposition actions depend on whether audio is loaded.
         # Back is controlled separately so it works at the end of the queue.
         for shortcut, enabled in zip(

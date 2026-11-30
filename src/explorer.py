@@ -452,11 +452,9 @@ def main():
                     return
                 if explorer_controller.navigate_to_embedding(ref):
                     if window._guided_mode:
-                        # Keep the selection for Explorer without changing modes.
+                        # Keep Guided Mode active; explicit Open uses the audio pop-out.
                         if reveal:
-                            detections_view.show_status(
-                                "Detection selected in Explorer. Choose View → Advanced Mode to open it."
-                            )
+                            quick_review_controller.show_detection(space, ref)
                     else:
                         # Keep keyboard focus in Detections for Next/Previous.
                         window.explorer_dock.show()
