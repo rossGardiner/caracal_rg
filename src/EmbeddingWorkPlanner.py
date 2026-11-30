@@ -1,6 +1,7 @@
 """Runtime-only incremental work planning for the canonical embedding pipeline.
 
-Cache filenames are the inventory. No existing embedding archives are opened
+The SQLite catalogue (when current) or cache filenames are the inventory.
+No existing embedding archives are opened
 here, and cached waveform ranges are not replayed.
 """
 from dataclasses import dataclass
@@ -18,7 +19,11 @@ class Coverage:
         return self.total > 0 and self.prepared >= self.total - 1e-6
 
 
-def cached_indices(cache, recording_id, pipeline_hash, embedding_name):
+def cached_indices(cache, recording_id, pipeline_hash, embedding_name, index_reader=None):
+    if index_reader is not None:
+        indices = index_reader(recording_id, pipeline_hash, embedding_name)
+        if indices is not None:
+            return indices
     directory = cache._get_path(recording_id, 0, pipeline_hash, embedding_name).parent
     if not directory.is_dir():
         return set()
@@ -62,23 +67,28 @@ def inventory(pipeline, check=lambda: None, *, links=None, packets=None, indices
     # Keep the original syslog-derived denominator, including unavailable audio.
     # Coverage is an estimate, not a claim that cached files are readable.
     grid = loader.chunk_grid
-    for packet in packets:
-        check()
-        if packet.recording_id in seen:
-            continue
-        seen.add(packet.recording_id)
-        duration = float(packet.duration)
-        total += duration
-        indices = cached_indices(lookup.cache, packet.recording_id,
-                                 creator.get_config_hash(), creator.embedding_name)
-        if indices_by_recording is not None:
-            indices_by_recording[packet.recording_id] = indices
-        count = grid.chunk_count(duration)
-        for index in indices:
-            if index < count:
-                start, end = grid.chunk_bounds(index, duration)
-                prepared += end - start
-                chunks += 1
+    # The graph is fixed for this inventory. Resolve the hash once, not once
+    # for every recording; keep the canonical hash algorithm unchanged.
+    pipeline_hash = creator.get_config_hash()
+    embedding_name = creator.embedding_name
+    with lookup.cache.coverage_index() as index_reader:
+        for packet in packets:
+            check()
+            if packet.recording_id in seen:
+                continue
+            seen.add(packet.recording_id)
+            duration = float(packet.duration)
+            total += duration
+            indices = cached_indices(lookup.cache, packet.recording_id,
+                                     pipeline_hash, embedding_name, index_reader)
+            if indices_by_recording is not None:
+                indices_by_recording[packet.recording_id] = indices
+            count = grid.chunk_count(duration)
+            for index in indices:
+                if index < count:
+                    start, end = grid.chunk_bounds(index, duration)
+                    prepared += end - start
+                    chunks += 1
     return Coverage(total, min(total, prepared), chunks, len(seen))
 
 

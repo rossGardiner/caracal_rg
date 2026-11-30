@@ -16,6 +16,8 @@ from src.EmbeddingCorpus import EmbeddingCorpus
 class DetectionScanProgress:
     scored_count: int
     detection_count: int
+    total_count: int | None = None
+    loaded_count: int | None = None
 
 
 class DetectionScanCancelled(RuntimeError):
@@ -97,8 +99,34 @@ class DetectionScanner:
         if progress_callback is not None:
             progress_callback(DetectionScanProgress(0, 0))
 
+        # Counting is optional and stays on the scan worker. The cache source
+        # uses its existing index; other sources may not know their size.
+        total = None
+        if progress_callback is not None:
+            try:
+                total = self.corpus.estimate_count()
+            except OSError:
+                pass  # A progress estimate must not prevent a valid scan.
+            check_cancelled()
+            progress_callback(DetectionScanProgress(0, 0, total, 0))
+
         with self.store.write_run(run) as writer:
-            for batch in self.corpus.iter_batches(batch_size=self.batch_size):
+            loaded = 0
+
+            def report_loaded(count):
+                nonlocal loaded
+                check_cancelled()
+                loaded = max(loaded, count)
+                if progress_callback is not None:
+                    progress_callback(DetectionScanProgress(
+                        writer.scored_count, writer.detection_count, total, loaded,
+                    ))
+
+            for batch in self.corpus.iter_batches(
+                batch_size=self.batch_size,
+                progress_callback=report_loaded if (progress_callback is not None
+                                                    or cancel_event is not None) else None,
+            ):
                 check_cancelled()
                 probabilities = self.classifier.predict_proba(batch.vectors)
                 check_cancelled()
@@ -119,7 +147,8 @@ class DetectionScanner:
                 if progress_callback is not None:
                     progress_callback(
                         DetectionScanProgress(
-                            writer.scored_count, writer.detection_count
+                            writer.scored_count, writer.detection_count, total,
+                            max(loaded, writer.scored_count),
                         )
                     )
             # Also check after the last batch, before the SQLite commit.

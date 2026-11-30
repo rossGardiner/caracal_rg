@@ -5,12 +5,12 @@ from threading import Event
 
 from PySide6.QtCore import QObject, QSettings, Signal, Slot
 
+from src.ActiveLearningModel import ActiveLearningStatus
 from src.BinaryEmbeddingClassifier import BinaryEmbeddingClassifier
 from src.DetectionMetadata import DetectionMetadata
 from src.DetectionExporter import (
     DetectionExporter, DetectionExportProgress,
 )
-from src.DetectionProvenance import describe_run_model
 from src.DetectionScanner import (
     DetectionScanProgress, DetectionScanner, fingerprint_classifier_state,
 )
@@ -33,6 +33,7 @@ class DetectionsController(QObject):
         self, *, model: DetectionsModel, view: DetectionsView,
         store: DetectionStore, active_learning_model, classifier_store,
         parent=None, grouping_preference=None, grouping_gap=None,
+        scan_corpus_job=None,
     ):
         super().__init__(parent)
         self.model = model
@@ -40,6 +41,7 @@ class DetectionsController(QObject):
         self.store = store
         self.active_learning_model = active_learning_model
         self.classifier_store = classifier_store
+        self.scan_corpus_job = scan_corpus_job
         self.metadata = DetectionMetadata()
         self._available_classifiers = ()
         self._labels_version = None
@@ -246,21 +248,34 @@ class DetectionsController(QObject):
         self._model_state = "error"
         self._show_provenance()
 
-    def _update_scan_enabled(self):
+    def _scan_definition(self):
+        return next((item for item in self._available_classifiers
+                     if item.classifier_id == self.model.classifier_id), None)
+
+    def _scan_blocker(self):
         active = self.active_learning_model
-        can_scan = (
-            not self._exporting
-            and not self.model.scanning
-            and self.model.classifier_id is not None
-            and self.model.classifier_id == active.selected_classifier_id
-            and active.is_ready
-            and not active.round_running
-            and active.learner.classifier.is_fitted
-            # Old weights remain available for warm-starting, not new scans.
-            and not active.selected_classifier.weights_stale
-            and self.classifier_store.has_model_state(self.model.classifier_id)
-        )
-        self.view.generate_button.setEnabled(bool(can_scan))
+        definition = self._scan_definition()
+        if self.model.scanning or self._exporting:
+            return "Wait for the current operation to finish."
+        if active.round_running or active.status is ActiveLearningStatus.PREPARING:
+            return "Wait for classifier preparation or training to finish."
+        if definition is None:
+            return "Select a classifier."
+        if (definition.weights_stale or
+                not self.classifier_store.has_model_state(definition.classifier_id)):
+            return "Train this classifier before scanning."
+        if (active.is_ready and active.selected_classifier_id == definition.classifier_id
+                and active.learner.classifier.is_fitted):
+            return None
+        if (self.scan_corpus_job is not None and definition.embedding_space is not None
+                and definition.pipeline_name in active.available_pipelines):
+            return None
+        return "The classifier's bound pipeline is unavailable. Prepare it before scanning."
+
+    def _update_scan_enabled(self):
+        blocker = self._scan_blocker()
+        self.view.generate_button.setEnabled(blocker is None)
+        self.view.generate_button.setToolTip(blocker or "Scan saved embeddings with this classifier")
         self.view.scan_threshold.setEnabled(not self.model.scanning)
         self.view.cancel_button.setVisible(bool(self.model.scanning))
         self.view.cancel_button.setEnabled(
@@ -363,7 +378,7 @@ class DetectionsController(QObject):
             else:
                 self._load_page(0)
         else:
-            self._show_empty("No saved scans. Prepare and train a classifier in Active Learning, then generate detections.")
+            self._show_empty("No saved detections. Select a trained classifier and click Scan.")
 
     def _cancel_grouping_request(self):
         self._group_request_id += 1
@@ -583,7 +598,7 @@ class DetectionsController(QObject):
         status = self._compatibility_status()
         if (self.metadata.space == self.model.run.embedding_space
                 and source_status != "Chunk reference resolves in Explorer"):
-            status += " Selected source: " + str(source_status) + "."
+            status = (status + " " if status else "") + "Selected source: " + str(source_status) + "."
         self.view.show_status(status)
         if open_in_explorer:
             # The bridge in explorer.py enforces compatibility a second time.
@@ -832,21 +847,20 @@ class DetectionsController(QObject):
         run = self.model.run
         if run is None:
             return "No detection run selected."
-        provenance = " " + describe_run_model(
-            run, current_model_id=self._current_model_id,
-            model_state=self._model_state,
-        )
+        # Keep model version detail in Advanced, but never disguise a
+        # historical scan as current predictions.
+        messages = []
+        if self._model_state == "ready" and run.model_id != self._current_model_id:
+            messages.append("Saved scan uses earlier classifier weights.")
+        elif self._model_state == "missing":
+            messages.append("Saved scan; no current fitted weights.")
+        elif self._model_state == "error":
+            messages.append("Could not verify saved model version.")
         if self.metadata.space != run.embedding_space:
-            return (
-                "Saved results can be browsed. To inspect audio and full metadata, "
-                "activate the matching pipeline in Explorer "
-                f"({run.embedding_space.embedding_name}, "
-                f"{run.embedding_space.pipeline_hash[:12]}…)." + provenance
-            )
-        return (
-            f"Ready: {self.model.total:,} matching detections. "
-            "Click a row to open it in Explorer." + provenance
-        )
+            messages.append("Activate the matching pipeline to listen to detections.")
+        if self.model.recording_id or (self.model.min_score is not None and self.model.min_score > run.threshold):
+            messages.append("Results filtered (Advanced).")
+        return " ".join(messages)
 
     def set_explorer_context(self, space, packets, grid):
         """Called after Explorer activates a pipeline, not on each chunk change."""
@@ -872,29 +886,29 @@ class DetectionsController(QObject):
     def generate(self, threshold):
         """Scan saved trained weights only; never score a mutable training head."""
         active = self.active_learning_model
-        if self.model.scanning or self._exporting:
-            return
-        if (
-            not active.is_ready or active.round_running or
-            self.model.classifier_id != active.selected_classifier_id
-        ):
-            self.view.show_status("Select and prepare this classifier in Active Learning first.")
-            return
-        classifier_id = self.model.classifier_id
-        if active.selected_classifier.weights_stale or not self.classifier_store.has_model_state(classifier_id):
-            self.view.show_status(
-                "No saved fitted weights. Run an Active Learning round after "
-                "your latest label changes before generating detections."
-            )
+        blocker = self._scan_blocker()
+        if blocker is not None:
+            if not self.model.scanning and not self._exporting:
+                self.view.show_status(blocker)
             self._update_scan_enabled()
             return
-        parameters = active.selected_classifier.classifier_parameters
-        corpus = active.corpus
+        definition = self._scan_definition()
+        classifier_id = definition.classifier_id
+        parameters = definition.classifier_parameters
+        expected_space = definition.embedding_space
+        try:
+            if active.is_ready and active.selected_classifier_id == classifier_id:
+                corpus = active.corpus
+                if corpus.space != active.embedding_space:
+                    raise ValueError("Prepared corpus does not match the classifier embedding space.")
+                corpus_job = lambda: corpus
+            else:
+                corpus_job = self.scan_corpus_job(definition)
+        except Exception as exc:
+            self.view.show_status(f"Could not prepare scan: {exc}")
+            return
         store = self.store
         classifier_store = self.classifier_store
-        if corpus.space != active.embedding_space:
-            self.view.show_status("Prepared corpus does not match the classifier embedding space.")
-            return
 
         self._scan_request_id += 1
         request_id = self._scan_request_id
@@ -903,9 +917,13 @@ class DetectionsController(QObject):
         self.model.scanning = True
         self._update_scan_enabled()
         self._update_export_enabled()
-        self.view.show_status("Scanning embeddings… existing completed scans remain available.")
+        self.view.start_scan_progress()
+        self.view.show_status("Preparing scan…")
 
         def job():
+            corpus = corpus_job()
+            if expected_space is not None and corpus.space != expected_space:
+                raise ValueError("Scan corpus does not match the classifier embedding space.")
             saved_state = classifier_store.load_model_state(classifier_id)
             if saved_state is None:
                 raise RuntimeError("No saved fitted model. Run an Active Learning round after your latest label changes.")
@@ -935,12 +953,19 @@ class DetectionsController(QObject):
 
     @Slot(int, object)
     def _scan_progress(self, request_id, progress):
-        if request_id != self._scan_request_id or not isinstance(progress, DetectionScanProgress):
+        if (request_id != self._scan_request_id or not self.model.scanning
+                or not isinstance(progress, DetectionScanProgress)):
             return
         if self._scan_cancel_event is not None and self._scan_cancel_event.is_set():
             return
+        self.view.update_scan_progress(progress)
+        loaded = max(progress.scored_count, progress.loaded_count or 0)
+        total = progress.total_count
+        read_status = (f"{loaded:,} / {total:,} embeddings read, "
+                       if total is not None and loaded <= total
+                       else f"{loaded:,} embeddings read, ")
         self.view.show_status(
-            f"Scanning… {progress.scored_count:,} embeddings scored, "
+            f"Scanning… {read_status}{progress.scored_count:,} scored, "
             f"{progress.detection_count:,} detections found."
         )
 
@@ -949,12 +974,12 @@ class DetectionsController(QObject):
         if request_id != self._scan_request_id:
             return
         self.model.scanning = False
+        self.view.finish_scan_progress()
         self._scan_cancel_event = None
         self._update_scan_enabled()
         self._update_export_enabled()
         if run.classifier_id == self.model.classifier_id:
             self.refresh_runs(preferred_id=run.run_id)
-            self.view.show_status(self._compatibility_status())
         else:
             self.view.show_status(
                 "Scan completed for another classifier; select it to view its saved results."
@@ -965,6 +990,7 @@ class DetectionsController(QObject):
         if request_id != self._scan_request_id:
             return
         self.model.scanning = False
+        self.view.finish_scan_progress()
         cancelled = message.startswith("DetectionScanCancelled:")
         self._scan_cancel_event = None
         self._update_scan_enabled()

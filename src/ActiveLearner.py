@@ -2,6 +2,7 @@ from dataclasses import dataclass
 from enum import Enum
 import heapq
 import random
+from time import perf_counter
 from typing import Optional
 
 import numpy as np
@@ -251,11 +252,17 @@ class ActiveLearner:
         total = None
         if progress_callback is not None and (self.positive_count or self.classifier.is_fitted):
             self._emit_progress(progress_callback, ActiveLearningStage.COUNTING, completed=0)
+            started = perf_counter()
+            print("Checking existing embeddings: counting cached references", flush=True)
             try:
                 total = self.corpus.estimate_count() or None
             except OSError:
                 # Progress estimates must not make an otherwise valid round fail.
                 pass
+            finally:
+                count = total if total is not None else "unknown or empty"
+                print(f"Checking existing embeddings: {perf_counter() - started:.3f}s "
+                      f"(count: {count})", flush=True)
         if not self.positive_count and self.classifier.is_fitted:
             # A pretrained head can propose examples before any positive labels
             # exist. No pseudo-labels, optimisation or weight writes are needed.

@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass, replace
 from functools import partial
+from time import perf_counter
 
 from PySide6.QtCore import QObject, Signal, Slot
 
@@ -932,12 +933,28 @@ class ActiveLearningController(QObject):
             return False
         return True
 
-    def _prepare_definition(
-        self,
-        pipeline_definition: PipelineDefinition,
-        classifier_definition: ActiveLearningClassifierDefinition,
-    ):
-        pipeline = self.pipeline_factory.build(pipeline_definition)
+    def scan_corpus_job(self, classifier_definition):
+        """Capture a bound pipeline on the UI thread; resolve its cache on a worker."""
+        if classifier_definition.embedding_space is None:
+            raise ValueError("Train this classifier before scanning.")
+        name = classifier_definition.pipeline_name
+        if name not in self._definitions:
+            raise ValueError("The classifier's bound pipeline is unavailable.")
+        definition = self._definitions[name].copy()
+
+        def job():
+            return self._resolve_classifier_corpus(definition, classifier_definition)[2]
+
+        return job
+
+    def _resolve_classifier_corpus(self, pipeline_definition, classifier_definition):
+        # Preparing a classifier uses cached vectors only. Do not construct an
+        # ONNX session just to identify their embedding space; Explorer and
+        # actual embedding computation own their executable pipelines.
+        started = perf_counter()
+        print(f"Preparing classifier cache metadata: {pipeline_definition.name}", flush=True)
+        pipeline = self.pipeline_factory.build(pipeline_definition, metadata_only=True)
+        print(f"Classifier metadata graph: {perf_counter() - started:.3f}s (no ONNX session)", flush=True)
 
         try:
             cache_loader = pipeline.get_link(EmbeddingCacheLoader)
@@ -954,8 +971,10 @@ class ActiveLearningController(QObject):
                 "EmbeddingsCreator"
             )
 
+        started = perf_counter()
         embedding_hash = embeddings_creator.get_config_hash()
         pipeline_hash = pipeline.get_config_hash()
+        print(f"Classifier cache hash: {perf_counter() - started:.3f}s ({embedding_hash})", flush=True)
         if embedding_hash != pipeline_hash:
             raise ValueError(
                 "Active Learning requires the EmbeddingsCreator to be the "
@@ -979,7 +998,21 @@ class ActiveLearningController(QObject):
                 f"{space.pipeline_hash} / {space.embedding_name}"
             )
 
+        started = perf_counter()
         corpus = EmbeddingCorpusLoader(cache_loader.cache).load(space)
+        print(f"Classifier corpus setup: {perf_counter() - started:.3f}s "
+              f"(cache: {cache_loader.cache.root_directory})", flush=True)
+        return space, cache_loader, corpus
+
+    def _prepare_definition(
+        self,
+        pipeline_definition: PipelineDefinition,
+        classifier_definition: ActiveLearningClassifierDefinition,
+    ):
+        space, cache_loader, corpus = self._resolve_classifier_corpus(
+            pipeline_definition, classifier_definition,
+        )
+        started = perf_counter()
         classifier = BinaryEmbeddingClassifier(
             classifier_definition.classifier_parameters
         )
@@ -987,11 +1020,20 @@ class ActiveLearningController(QObject):
         stored_state = self.classifier_store.load_model_state(
             classifier_definition.classifier_id
         )
+        print(f"Classifier saved-state read: {perf_counter() - started:.3f}s "
+              f"(cache: {cache_loader.cache.root_directory})", flush=True)
         if stored_state is not None:
+            started = perf_counter()
             classifier.restore_state(stored_state)
-            first_ref = next(iter(corpus.iter_refs()), None)
-            if first_ref is not None and corpus.load_refs((first_ref,)).embedding_dimension != classifier.embedding_dimension:
-                raise ValueError("Saved classifier embedding dimension does not match the corpus")
+            print(f"Classifier weights restored: {perf_counter() - started:.3f}s", flush=True)
+            started = perf_counter()
+            print("Checking saved classifier against cached embeddings", flush=True)
+            try:
+                first_ref = next(iter(corpus.iter_refs()), None)
+                if first_ref is not None and corpus.load_refs((first_ref,)).embedding_dimension != classifier.embedding_dimension:
+                    raise ValueError("Saved classifier embedding dimension does not match the corpus")
+            finally:
+                print(f"Classifier cache dimension check: {perf_counter() - started:.3f}s", flush=True)
 
         learner = ActiveLearner(
             corpus=corpus,

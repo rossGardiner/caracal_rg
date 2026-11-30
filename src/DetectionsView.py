@@ -8,6 +8,7 @@ from PySide6.QtCore import (
 )
 from PySide6.QtGui import QBrush, QColor
 from src.ActiveLearner import BinaryLabel
+from src.TrainingProgress import StageClock, format_duration
 
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -25,6 +26,7 @@ from PySide6.QtWidgets import (
     QMenu,
     QPlainTextEdit,
     QPushButton,
+    QProgressBar,
     QRadioButton,
     QTableView,
     QToolButton,
@@ -214,47 +216,57 @@ class DetectionsView(QWidget):
         layout.setContentsMargins(10, 10, 10, 10)
         layout.setSpacing(8)
 
-        # Keep the everyday workflow compact: select scan, filter, inspect rows.
-        header = QGridLayout()
-        header.addWidget(QLabel("Classifier"), 0, 0)
+        # The primary workflow is a named classifier and a one-click scan.
+        header = QHBoxLayout()
+        header.addWidget(QLabel("Classifier"))
         self.classifier_combo = QComboBox()
         self.classifier_combo.setObjectName("detections_classifier")
-        header.addWidget(self.classifier_combo, 0, 1)
-        header.addWidget(QLabel("Scan"), 1, 0)
-        self.run_combo = QComboBox()
-        self.run_combo.setObjectName("detections_run")
-        header.addWidget(self.run_combo, 1, 1)
-        self.generate_button = QPushButton("Scan…")
+        header.addWidget(self.classifier_combo, 1)
+        self.generate_button = QPushButton("Scan")
         self.generate_button.setObjectName("detections_scan")
-        header.addWidget(self.generate_button, 1, 2)
+        header.addWidget(self.generate_button)
         self.cancel_button = QPushButton("Cancel")
         self.cancel_button.setEnabled(False)
         self.cancel_button.hide()
-        header.addWidget(self.cancel_button, 1, 3)
-        header.setColumnStretch(1, 1)
+        header.addWidget(self.cancel_button)
+        self.details_toggle = QToolButton()
+        self.details_toggle.setObjectName("detections_details_toggle")
+        self.details_toggle.setText("Advanced")
+        self.details_toggle.setCheckable(True)
+        self.details_toggle.setArrowType(Qt.ArrowType.RightArrow)
+        self.details_toggle.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        header.addWidget(self.details_toggle)
         layout.addLayout(header)
+        self._scan_clock = StageClock()
+        self.scan_progress_bar = QProgressBar()
+        self.scan_progress_bar.setObjectName("detections_scan_progress")
+        self.scan_progress_bar.setTextVisible(True)
+        self.scan_progress_bar.hide()
+        layout.addWidget(self.scan_progress_bar)
 
-        # Keep the scan cutoff in its own dialogue; the filter does not rescan.
-        self.scan_dialog = QDialog(self)
-        self.scan_dialog.setWindowTitle("New scan")
-        scan_layout = QVBoxLayout(self.scan_dialog)
-        scan_cutoff = QHBoxLayout()
-        scan_cutoff.addWidget(QLabel("Minimum score"))
+        # All options are inline, collapsed by default. Scan never opens a
+        # modal confirmation: it uses the cutoff currently set here.
+        self.details_panel = QWidget()
+        details_layout = QVBoxLayout(self.details_panel)
+        details_layout.setContentsMargins(0, 0, 0, 0)
+        scan_options = QGridLayout()
+        scan_options.addWidget(QLabel("Saved scan / model version"), 0, 0)
+        self.run_combo = QComboBox()
+        self.run_combo.setObjectName("detections_run")
+        self.run_combo.setMinimumContentsLength(12)
+        self.run_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        scan_options.addWidget(self.run_combo, 0, 1, 1, 3)
+        scan_options.addWidget(QLabel("Scan threshold"), 1, 0)
         self.scan_threshold = QDoubleSpinBox()
+        self.scan_threshold.setObjectName("detections_scan_threshold")
         self.scan_threshold.setRange(0.0, 1.0)
         self.scan_threshold.setDecimals(2)
         self.scan_threshold.setSingleStep(0.05)
         self.scan_threshold.setValue(0.5)
-        self.scan_threshold.setToolTip("Only detections at or above this score are stored")
-        scan_cutoff.addWidget(self.scan_threshold)
-        scan_layout.addLayout(scan_cutoff)
-        scan_actions = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
-        )
-        scan_actions.button(QDialogButtonBox.StandardButton.Ok).setText("Start")
-        scan_actions.accepted.connect(self.scan_dialog.accept)
-        scan_actions.rejected.connect(self.scan_dialog.reject)
-        scan_layout.addWidget(scan_actions)
+        self.scan_threshold.setToolTip("Only detections at or above this score are stored by the next scan")
+        scan_options.addWidget(self.scan_threshold, 1, 1)
+        scan_options.setColumnStretch(3, 1)
+        details_layout.addLayout(scan_options)
 
         filters = QHBoxLayout()
         filters.addWidget(QLabel("Score ≥"))
@@ -277,25 +289,11 @@ class DetectionsView(QWidget):
             "Every detection remains a separate row."
         )
         filters.addWidget(self.grouping_checkbox)
-        layout.addLayout(filters)
-
-        # Details… occupies its own row (not the filter toolbar).
-        details_row = QHBoxLayout()
-        self.details_toggle = QToolButton()
-        self.details_toggle.setObjectName("detections_details_toggle")
-        self.details_toggle.setText("Details…")
-        self.details_toggle.setCheckable(True)
-        self.details_toggle.setArrowType(Qt.ArrowType.RightArrow)
-        self.details_toggle.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
-        details_row.addWidget(self.details_toggle)
+        details_layout.addLayout(filters)
         self.group_status = QLabel("")
         self.group_status.setWordWrap(True)
-        details_row.addWidget(self.group_status, 1)
-        layout.addLayout(details_row)
+        details_layout.addWidget(self.group_status)
 
-        self.details_panel = QWidget()
-        details_layout = QVBoxLayout(self.details_panel)
-        details_layout.setContentsMargins(0, 0, 0, 0)
         options_row = QHBoxLayout()
         options_row.addWidget(QLabel("Max group gap"))
         self.group_gap = QDoubleSpinBox()
@@ -318,8 +316,6 @@ class DetectionsView(QWidget):
         options_row.addWidget(self.select_all_matching_button)
         self.prev_page_button = QPushButton("◀ Page")
         self.next_page_button = QPushButton("Page ▶")
-        options_row.addWidget(self.prev_page_button)
-        options_row.addWidget(self.next_page_button)
         self.columns_button = QToolButton()
         self.columns_button.setText("Columns…")
         self.columns_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
@@ -335,13 +331,14 @@ class DetectionsView(QWidget):
         self.details.setMinimumHeight(90)
         self.details.setMaximumHeight(190)
         details_layout.addWidget(self.details)
-        self.details_panel.hide()
-        layout.addWidget(self.details_panel)
 
         self.status_label = QLabel("Select a classifier to browse saved detections.")
         self.status_label.setWordWrap(True)
+        self.status_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         layout.addWidget(self.status_label)
         self.count_label = QLabel("0 detections")
+        self.count_label.setObjectName("detections_count")
+        self.count_label.setStyleSheet("font-size: 17px; font-weight: 600;")
         layout.addWidget(self.count_label)
 
         self.table = DetectionTableView()
@@ -365,13 +362,13 @@ class DetectionsView(QWidget):
         self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         self.table.setToolTip(
             "Click a row to inspect it; use Up/Down to browse across pages, "
-            "Enter to open in Explorer, or click any column heading to sort "
+            "Enter or double-click to listen, or click any column heading to sort "
             "the entire filtered detection list (click again to reverse). "
             "Ctrl-click / Shift-click to select multiple rows, even across pages. "
             "Right-click a selected row to label every selected detection; "
             "right-click an unselected row to label only that row."
         )
-        # The results table gets the whole width; metadata lives under Details….
+        # The results table gets the whole width; metadata lives under Advanced.
         for column in (1, 3, 4, 8, 9, 10):
             self.table.hideColumn(column)
         for column, label in enumerate(self.table_model.HEADERS):
@@ -394,7 +391,7 @@ class DetectionsView(QWidget):
         self.clear_selection_button.setObjectName("detections_clear_selection")
         self.clear_selection_button.setEnabled(False)
         self.open_button = QPushButton("Open")
-        self.open_button.setToolTip("Open the current detection in Explorer")
+        self.open_button.setToolTip("Open the current detection for listening")
         self.export_button = QPushButton("Export…")
         self.export_button.setObjectName("detections_export_csv")
         self.export_button.setToolTip("Export all, filtered, or selected detections to CSV")
@@ -408,23 +405,29 @@ class DetectionsView(QWidget):
         selection_controls.addStretch(1)
         selection_controls.addWidget(self.open_button)
         selection_controls.addWidget(self.export_button)
-        selection_controls.addWidget(self.cancel_export_button)
-        layout.addLayout(selection_controls)
+        details_layout.insertLayout(3, selection_controls)
+        self.details_panel.hide()
+        layout.insertWidget(2, self.details_panel)
         self.export_status_label = QLabel("")
         self.export_status_label.setWordWrap(True)
         self.export_status_label.hide()
-        layout.addWidget(self.export_status_label)
+        export_progress = QHBoxLayout()
+        export_progress.addWidget(self.export_status_label, 1)
+        export_progress.addWidget(self.cancel_export_button)
+        layout.addLayout(export_progress)
 
         footer = QHBoxLayout()
         self.prev_button = QPushButton("◀")
         self.prev_button.setToolTip("Previous detection")
         self.next_button = QPushButton("▶")
         self.next_button.setToolTip("Next detection")
+        selection_controls.insertWidget(3, self.prev_button)
+        selection_controls.insertWidget(4, self.next_button)
         self.position_label = QLabel("0 / 0")
         footer.addStretch(1)
-        footer.addWidget(self.prev_button)
+        footer.addWidget(self.prev_page_button)
         footer.addWidget(self.position_label)
-        footer.addWidget(self.next_button)
+        footer.addWidget(self.next_page_button)
         footer.addStretch(1)
         layout.addLayout(footer)
 
@@ -434,7 +437,7 @@ class DetectionsView(QWidget):
         self.run_combo.currentIndexChanged.connect(
             lambda _: self.run_selected.emit(self.run_combo.currentData() or "")
         )
-        self.generate_button.clicked.connect(self._show_scan_dialog)
+        self.generate_button.clicked.connect(self._start_scan)
         self.refresh_button.clicked.connect(self.refresh_requested)
         self.cancel_button.clicked.connect(self.cancel_requested)
         self.export_button.clicked.connect(self.export_requested)
@@ -467,9 +470,8 @@ class DetectionsView(QWidget):
         self.set_grouping_available(False)
         self.set_selection_state(0, available=False)
 
-    def _show_scan_dialog(self):
-        if self.scan_dialog.exec() == QDialog.DialogCode.Accepted:
-            self.generate_requested.emit(self.scan_threshold.value())
+    def _start_scan(self):
+        self.generate_requested.emit(self.scan_threshold.value())
 
     def _toggle_details(self, expanded):
         self.details_panel.setVisible(expanded)
@@ -765,8 +767,9 @@ class DetectionsView(QWidget):
                 self.table.scrollTo(index)
 
     def set_navigation(self, position, total, page, page_count):
-        self.position_label.setText(f"{position:,} / {total:,}   ·   Page {page + 1} / {max(1, page_count)}")
-        self.count_label.setText(f"{total:,} matching detections")
+        self.position_label.setText(f"Page {page + 1} / {max(1, page_count)}")
+        self.position_label.setToolTip(f"Detection {position:,} of {total:,}")
+        self.count_label.setText(f"{total:,} detection" + ("" if total == 1 else "s"))
         self.prev_button.setEnabled(position > 1)
         self.next_button.setEnabled(0 < position < total)
         self.prev_page_button.setEnabled(page > 0)
@@ -811,8 +814,38 @@ class DetectionsView(QWidget):
         ))
         self.details.setPlainText("\n".join(lines))
 
+    def start_scan_progress(self):
+        self._scan_clock.reset()
+        self.scan_progress_bar.setRange(0, 0)
+        self.scan_progress_bar.show()
+
+    def update_scan_progress(self, progress):
+        # Reading cache files is often slower than inference. Display that work
+        # as well, without pretending that loaded vectors have been scored.
+        done = max(progress.scored_count, progress.loaded_count or 0)
+        total = progress.total_count
+        if not total or done > total:
+            self.scan_progress_bar.setRange(0, 0)
+            self._scan_clock.reset()
+            return
+        timing = self._scan_clock.update("scan", done, total)
+        self.scan_progress_bar.setRange(0, 100)
+        # Only the completed transaction can establish true completion.
+        self.scan_progress_bar.setValue(min(99, 100 * done // total))
+        text = "%p%"
+        if timing.remaining is not None and done < total:
+            text += " · Estimated time remaining: " + format_duration(timing.remaining)
+        elif done >= total:
+            text += " · Finishing scan…"
+        self.scan_progress_bar.setFormat(text)
+
+    def finish_scan_progress(self):
+        self.scan_progress_bar.hide()
+        self._scan_clock.reset()
+
     def show_status(self, message):
         self.status_label.setText(message)
+        self.status_label.setVisible(bool(message))
 
     def choose_csv_export(self, run, matching_count, selected_count=0, *, filters_active=False):
         """Ask for export scope and destination on the Qt main thread."""

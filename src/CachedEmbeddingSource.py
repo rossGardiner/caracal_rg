@@ -38,6 +38,9 @@ class CachedEmbeddingSource:
             space.pipeline_hash, space.embedding_name,
         )
 
+    def count(self, space):
+        return self.cache.count_embeddings(space.pipeline_hash, space.embedding_name)
+
     def iter_refs(
         self,
         space: EmbeddingSpaceKey,
@@ -45,7 +48,7 @@ class CachedEmbeddingSource:
         if not isinstance(space, EmbeddingSpaceKey):
             raise TypeError("space must be an EmbeddingSpaceKey")
 
-        for identity in self.cache.iter_embedding_refs(
+        for identity in self.cache.indexed_embedding_refs(
             pipeline_hash=space.pipeline_hash,
             embedding_name=space.embedding_name,
         ):

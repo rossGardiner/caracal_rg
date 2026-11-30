@@ -51,6 +51,16 @@ class EmbeddingCacheSaver(PipelineLink):
         """
         return {}
 
+    def synchronise_embedding_index(self):
+        """Populate the reference index on the pipeline worker at run end."""
+        path = self.cache.index.path
+        print(f"Updating embedding index: {path}", flush=True)
+        count = self.cache.index.count(
+            self.embeddings_creator.get_config_hash(),
+            self.embeddings_creator.embedding_name,
+        )
+        print(f"Embedding index ready: {count:,} references ({path})", flush=True)
+
     def next_audio(self, audio):
         """Receive an AudioBuffer and save its embedding to cache if needed.
 

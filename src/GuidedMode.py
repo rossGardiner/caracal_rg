@@ -5,6 +5,7 @@ its own.  All work is delegated to the same controllers used by Advanced Mode.
 """
 
 from pathlib import Path
+from time import perf_counter
 
 from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, QTimer, Signal, Slot
 from PySide6.QtWidgets import (
@@ -22,7 +23,7 @@ from src.GuidedWorkflowState import SetupCheck, check_setup
 from src.PipelineRunModel import PipelineRunStatus
 from src.ActiveLearningModel import ActiveLearningStatus
 from src import ModelLibraryText as LibraryText
-from src.EmbeddingWorkPlanner import Coverage, inventory
+from src.EmbeddingWorkPlanner import Coverage, canonical_links, inventory
 from src.PreparationProgressPlot import PreparationProgressPlot
 from src.TrainingProgress import StageClock, format_duration
 
@@ -67,7 +68,17 @@ class _CoverageWorker(QRunnable):
 
     def run(self):
         try:
-            result = inventory(self.factory.build(self.definition, metadata_only=True))
+            started = perf_counter()
+            pipeline = self.factory.build(self.definition, metadata_only=True)
+            links = canonical_links(pipeline)
+            print(f"Preparation metadata graph: {perf_counter() - started:.3f}s", flush=True)
+            started = perf_counter()
+            packets = links[0].get_audio_packets()
+            print(f"Preparation recording inventory: {perf_counter() - started:.3f}s "
+                  f"({len(packets)} recordings)", flush=True)
+            started = perf_counter()
+            result = inventory(pipeline, links=links, packets=packets)
+            print(f"Preparation embedding coverage: {perf_counter() - started:.3f}s", flush=True)
         except Exception:
             import traceback
             result = traceback.format_exc()
@@ -405,12 +416,6 @@ class GuidedMode(QWidget):
         page = QWidget(self)
         layout = QVBoxLayout(page)
         layout.setContentsMargins(12, 8, 12, 12)
-        heading = QLabel("Find and review detections", page)
-        heading.setStyleSheet("font-size: 19px; font-weight: 600;")
-        layout.addWidget(heading)
-        layout.addWidget(_explainer(
-            "Use your trained classifier to search saved embeddings.", page,
-        ))
         self.detection_coverage_warning = _explainer(Text.COVERAGE_WARNING, page)
         layout.addWidget(self.detection_coverage_warning)
         self.detections_host = QScrollArea(page)
@@ -586,8 +591,8 @@ class GuidedMode(QWidget):
                 or index > 1 and (coverage is None or not coverage.chunks)):
             self._refresh_navigation()
             return
-        if index == 1 and self.pages.currentIndex() > 1 and not self._coverage_pending:
-            self._invalidate_coverage()
+        # Page navigation does not change the recording inventory or cache.
+        # Definition edits and completed/stopped computation invalidate coverage.
         if index == 3 and self.pages.currentIndex() == 2 and not self._analysis_busy():
             classifier_id = self.active_learning.model.selected_classifier_id
             if classifier_id:

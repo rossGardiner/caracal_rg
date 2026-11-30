@@ -204,10 +204,10 @@ class EmbeddingCorpus:
         metadata scan.
         """
 
-        return sum(
-            1
-            for _ in self.iter_refs()
-        )
+        count = getattr(self._source, "count", None)
+        if callable(count):
+            return count(self.space)
+        return sum(1 for _ in self.iter_refs())
 
     def load_refs(self, refs):
         """Load exactly the requested refs into one bounded batch."""

@@ -1,6 +1,9 @@
 # src/EmbeddingCache.py
 
 import json
+import logging
+import sqlite3
+from contextlib import contextmanager
 import os
 from pathlib import Path
 from uuid import uuid4
@@ -8,6 +11,10 @@ from uuid import uuid4
 import numpy as np
 
 from src.ApplicationIdentity import STORAGE_DIRECTORY
+from src.EmbeddingIndex import EmbeddingIndex
+
+
+_LOG = logging.getLogger(__name__)
 
 
 class EmbeddingCache:
@@ -50,6 +57,8 @@ class EmbeddingCache:
             parents=True,
             exist_ok=True,
         )
+
+        self.index = EmbeddingIndex(self)
 
     def load(self, recording_id, chunk_index, pipeline_hash, embedding_name):
         """Load the cached embedding for one canonical recording chunk."""
@@ -331,6 +340,53 @@ class EmbeddingCache:
         return results
     
     def estimate_embedding_count(self, pipeline_hash, embedding_name):
+        """Use the persistent catalogue, falling back to filename counting."""
+        try:
+            return self.index.count(pipeline_hash, embedding_name)
+        except (sqlite3.Error, OSError) as error:
+            _LOG.warning("Embedding index unavailable; counting files: %s", error)
+            return self._count_embedding_files(pipeline_hash, embedding_name)
+
+    def count_embeddings(self, pipeline_hash, embedding_name):
+        try:
+            return self.index.count(pipeline_hash, embedding_name)
+        except (sqlite3.Error, OSError):
+            return sum(1 for _ in self.iter_embedding_refs(pipeline_hash, embedding_name))
+
+    def indexed_embedding_refs(self, pipeline_hash, embedding_name):
+        """Enumerate indexed identities, retaining the raw scan as a fallback.
+
+        Never restart after yielding rows: doing so could duplicate examples.
+        """
+        yielded = False
+        try:
+            for ref in self.index.iter_refs(pipeline_hash, embedding_name):
+                yielded = True
+                yield ref
+            return
+        except (sqlite3.Error, OSError) as error:
+            if yielded:
+                raise
+            _LOG.warning("Embedding index unavailable; scanning archives: %s", error)
+        yield from self.iter_embedding_refs(pipeline_hash, embedding_name)
+
+    @contextmanager
+    def coverage_index(self):
+        """Optional indexed inventory reader; SQL failure must not block prepare."""
+        from contextlib import ExitStack
+        with ExitStack() as stack:
+            try:
+                reader = stack.enter_context(self.index.coverage_reader())
+            except (sqlite3.Error, OSError):
+                reader = None
+            def indices(*args):
+                try:
+                    return reader(*args) if reader is not None else None
+                except (sqlite3.Error, OSError):
+                    return None
+            yield indices
+
+    def _count_embedding_files(self, pipeline_hash, embedding_name):
         """Count cache filenames for progress estimates, without opening NPZs.
 
         The regular corpus scan still validates identities and contents.
@@ -381,49 +437,23 @@ class EmbeddingCache:
         for path in self._iter_space_embedding_paths(
             space_directory
         ):
-            with np.load(
-                path,
-                allow_pickle=False,
-            ) as saved:
-                recording_id = str(
-                    saved["recording_id"].item()
-                )
-                chunk_index = int(
-                    saved["chunk_index"].item()
-                )
-                stored_pipeline_hash = str(
-                    saved["pipeline_hash"].item()
-                )
-                stored_embedding_name = str(
-                    saved["embedding_name"].item()
-                )
+            yield self._read_embedding_ref(path, pipeline_hash, embedding_name)
 
-            if stored_pipeline_hash != pipeline_hash:
-                raise ValueError(
-                    f"Cached pipeline_hash mismatch at {path}"
-                )
-
-            if stored_embedding_name != embedding_name:
-                raise ValueError(
-                    f"Cached embedding_name mismatch at {path}"
-                )
-
-            expected_path = self._get_path(
-                recording_id=recording_id,
-                chunk_index=chunk_index,
-                pipeline_hash=pipeline_hash,
-                embedding_name=embedding_name,
-            )
-
-            if path.resolve() != expected_path.resolve():
-                raise ValueError(
-                    f"Cached embedding is stored at the wrong path: {path}"
-                )
-
-            yield {
-                "recording_id": recording_id,
-                "chunk_index": chunk_index,
-            }
+    def _read_embedding_ref(self, path, pipeline_hash, embedding_name):
+        """Read and validate identity only, shared by raw scans and migration."""
+        with np.load(path, allow_pickle=False) as saved:
+            recording_id = str(saved["recording_id"].item())
+            chunk_index = int(saved["chunk_index"].item())
+            stored_pipeline_hash = str(saved["pipeline_hash"].item())
+            stored_embedding_name = str(saved["embedding_name"].item())
+        if stored_pipeline_hash != pipeline_hash:
+            raise ValueError(f"Cached pipeline_hash mismatch at {path}")
+        if stored_embedding_name != embedding_name:
+            raise ValueError(f"Cached embedding_name mismatch at {path}")
+        expected_path = self._get_path(recording_id, chunk_index, pipeline_hash, embedding_name)
+        if path.resolve() != expected_path.resolve():
+            raise ValueError(f"Cached embedding is stored at the wrong path: {path}")
+        return {"recording_id": recording_id, "chunk_index": chunk_index}
 
     def iter_embeddings(
         self,

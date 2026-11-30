@@ -388,6 +388,7 @@ def main():
                 parent=detections_view,
                 grouping_preference=session.get("grouping_enabled", True),
                 grouping_gap=session.get("grouping_gap_s"),
+                scan_corpus_job=active_learning_controller.scan_corpus_job,
             )
             active_learning_controller.workspace_state_changed.connect(
                 detections_controller.refresh_from_active_learning
