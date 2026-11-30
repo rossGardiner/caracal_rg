@@ -21,6 +21,7 @@ class QuickReviewView(QWidget):
     skip_requested = Signal()
     back_requested = Signal()
     closed = Signal()
+    finish_requested = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent, Qt.WindowType.Window)
@@ -102,6 +103,10 @@ class QuickReviewView(QWidget):
         volume_row.addWidget(self.volume_slider, 1)
         layout.addLayout(volume_row)
         layout.addLayout(action_row)
+        self.finish_button = QPushButton("Finish learning")
+        self.finish_button.clicked.connect(self.finish_requested.emit)
+        layout.addWidget(self.finish_button)
+        self.finish_button.hide()
         self.clear_chunk("No review candidate", can_skip=False)
         self.set_back_enabled(False)
 

@@ -222,6 +222,26 @@ class ActiveLearningController(QObject):
         self.refresh_view()
         return True
 
+    def create_classifier_from_audio(self, name, pipeline_name, examples):
+        """Publish a new bound classifier only after its imported data is saved."""
+        if self.model.round_running or self.model.status is ActiveLearningStatus.PREPARING:
+            raise RuntimeError('Learning is already running')
+        if any(item.name == name.strip() for item in self.model.classifier_definitions):
+            raise ValueError('Classifier name already exists')
+        examples = tuple(examples)
+        if not examples:
+            raise ValueError('Import positive audio first')
+        space = self._shared_pipeline_space(self._definitions[pipeline_name])
+        item = ActiveLearningClassifierDefinition.create(name).with_binding(
+            pipeline_name=pipeline_name, embedding_space=space)
+        item = replace(item, imported_examples=examples)
+        self.classifier_store.save(self.model.classifier_definitions + (item,))
+        self._invalidate_pending_prepare()
+        self._invalidate_pending_round()
+        self.model.add_classifier(item)
+        self.refresh_view()
+        return item
+
     def _shared_pipeline_space(self, definition):
         pipeline = self.pipeline_factory.build(definition, metadata_only=True)
         creator = pipeline.get_link(EmbeddingsCreator)
@@ -531,7 +551,7 @@ class ActiveLearningController(QObject):
         self.refresh_view()
 
     @Slot()
-    def run_round(self):
+    def run_round(self, *, find_examples=True):
         if self.model.round_running:
             return
         if not self.model.is_ready:
@@ -559,6 +579,7 @@ class ActiveLearningController(QObject):
             request_id,
             partial(
                 learner.run_round,
+                find_examples=find_examples,
                 progress_callback=partial(
                     self.round_jobs.report_progress,
                     request_id,

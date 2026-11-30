@@ -77,7 +77,8 @@ class QuickReviewController(QObject):
             if model.round_running:
                 status = "Learning round running…"
             elif model.review_queue and candidate is None:
-                status = "End of review queue. Return to Active Learning for another round."
+                status = ("Review queue complete." if self.view.finish_button.isVisible()
+                          else "End of review queue. Return to Active Learning for another round.")
             else:
                 status = "Prepare a classifier and run a learning round to review candidates."
             self.view.set_candidate_summary("Quick Review")

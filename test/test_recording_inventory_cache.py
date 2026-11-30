@@ -93,7 +93,7 @@ def test_prepare_page_navigation_does_not_invalidate_coverage():
             pages=SimpleNamespace(count=lambda: 4, currentIndex=lambda: previous, setCurrentIndex=Mock()),
             pipeline=SimpleNamespace(model=SimpleNamespace(status='idle')),
             _coverage_now=lambda: SimpleNamespace(chunks=1), _setup_committed=lambda: True,
-            _coverage_pending=False, _invalidate_coverage=Mock(), refresh=Mock(),
+            _coverage_pending=False, _learning=None, _invalidate_coverage=Mock(), refresh=Mock(),
         )
         namespace['go_to'](owner, 1)
         owner._invalidate_coverage.assert_not_called()

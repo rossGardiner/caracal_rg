@@ -431,6 +431,7 @@ def main():
                 active_learning=active_learning_controller,
                 detections=detections_controller,
                 quick_review=quick_review_controller.show,
+                review_view=quick_review_view,
                 parent=window,
             )
             window.install_guided_view(guided_view)
@@ -806,6 +807,7 @@ def main():
                     return
                 session_alive = False
                 project_jobs.shutdown()
+                guided_view.shutdown_learning()
                 quick_review_controller.shutdown()
                 explorer_controller.shutdown()
                 explorer_view.shutdown()  # Stop playback when closing a project, not only on app exit.
