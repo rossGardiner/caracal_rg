@@ -94,7 +94,7 @@ class PipelineFactory:
         if stage_types is None:
             stage_types = DEFAULT_STAGE_TYPES
 
-        # Project-session metadata only; executable links remain fresh per build.
+        # Persistent recording metadata; executable links remain fresh per build.
         self.recording_inventory_cache = RecordingInventoryCache()
         self._stage_types = {
             stage_type.stage_type: stage_type

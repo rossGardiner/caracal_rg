@@ -394,17 +394,6 @@ def main():
                 detections_controller.refresh_from_active_learning
             )
 
-            def refresh_detection_recordings(*_args):
-                space, _ref = explorer_controller.current_embedding_selection()
-                detections_controller.set_explorer_context(
-                    space, explorer_model.audio_packets, explorer_model.chunk_grid
-                )
-
-            explorer_controller.pipeline_activation_succeeded.connect(
-                refresh_detection_recordings
-            )
-            refresh_detection_recordings()
-
             window.attach_project_views(
                 explorer_view=explorer_view,
                 pipeline_view=pipeline_view,
@@ -413,14 +402,11 @@ def main():
                 terminal_view=terminal_view,
             )
 
-            # Quick Review is a separate, non-modal pop-out. It reads the canonical
-            # audio from the compatible Explorer dataset without changing its selection.
+            # Review and detection audio share a recording inventory snapshot.
             quick_review_view = QuickReviewView(parent=window)
             quick_review_controller = QuickReviewController(
                 view=quick_review_view,
                 active_learning_controller=active_learning_controller,
-                explorer_controller=explorer_controller,
-                pipeline_controller=pipeline_controller,
                 parent=quick_review_view,
             )
             def learning_external_busy():
@@ -466,7 +452,38 @@ def main():
                 preview_audio=quick_review_controller.show_training_example,
                 parent=window,
             )
+            from src.RecordingContext import RecordingContext
+
+            def apply_recording_context(context):
+                quick_review_controller.set_recording_context(context)
+                detections_controller.set_recording_context(context)
+
+            def guided_recording_context_changed(context):
+                if window._guided_mode:
+                    apply_recording_context(context)
+
+            def refresh_legacy_recording_context(*_args):
+                # Temporary adapter for Advanced Mode, removed in Sprint 2.
+                if window._guided_mode:
+                    return
+                space, _ref = explorer_controller.current_embedding_selection()
+                reader = explorer_model.audio_reader
+                context = (RecordingContext(space, explorer_model.audio_packets,
+                                            explorer_model.chunk_grid, is_caracal=reader.is_caracal)
+                           if space is not None and reader is not None
+                           and not pipeline_run_model.activation_pending else None)
+                apply_recording_context(context)
+
+            def switch_recording_context(guided):
+                if guided:
+                    apply_recording_context(guided_view.recording_context)
+                else:
+                    refresh_legacy_recording_context()
+
+            guided_view.recording_context_changed.connect(guided_recording_context_changed)
+            pipeline_controller.explorer_activation_changed.connect(refresh_legacy_recording_context)
             window.guided_mode_changed.connect(explorer_controller.set_guided_mode)
+            window.guided_mode_changed.connect(switch_recording_context)
             window.install_guided_view(guided_view)
 
             def open_active_learning_example(ref):
@@ -478,6 +495,10 @@ def main():
             )
 
             def open_detection(space, ref, reveal):
+                if window._guided_mode:
+                    if reveal:
+                        quick_review_controller.show_detection(space, ref)
+                    return
                 current_space, _ref = explorer_controller.current_embedding_selection()
                 if current_space != space:
                     detections_view.show_status(
@@ -486,13 +507,8 @@ def main():
                     )
                     return
                 if explorer_controller.navigate_to_embedding(ref):
-                    if window._guided_mode:
-                        # Keep Guided Mode active; explicit Open uses the audio pop-out.
-                        if reveal:
-                            quick_review_controller.show_detection(space, ref)
-                    else:
-                        # Keep keyboard focus in Detections for Next/Previous.
-                        window.explorer_dock.show()
+                    # Keep keyboard focus in Detections for Next/Previous.
+                    window.explorer_dock.show()
                 else:
                     detections_view.show_status(
                         "Explorer could not open this recording/chunk. Check the active dataset."
@@ -810,7 +826,7 @@ def main():
                         active_learning_controller.prepare_selected_pipeline()
 
                     explorer_pipeline = session.get("explorer_pipeline")
-                    if explorer_pipeline in pipeline_controller.pipeline_definitions:
+                    if not window._guided_mode and explorer_pipeline in pipeline_controller.pipeline_definitions:
                         previous_selection = pipeline_run_model.selected_pipeline
                         def restore_explorer(name, _hash):
                             if name != explorer_pipeline:
@@ -841,8 +857,12 @@ def main():
                 session_alive = False
                 project_jobs.shutdown()
                 guided_view.shutdown_learning()
+                guided_view.recording_context_changed.disconnect(guided_recording_context_changed)
+                pipeline_controller.explorer_activation_changed.disconnect(refresh_legacy_recording_context)
+                guided_view.set_active(False)
                 quick_review_controller.shutdown()
                 window.guided_mode_changed.disconnect(explorer_controller.set_guided_mode)
+                window.guided_mode_changed.disconnect(switch_recording_context)
                 explorer_controller.shutdown()
                 explorer_view.shutdown()  # Stop playback when closing a project, not only on app exit.
                 detections_controller.shutdown()

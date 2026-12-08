@@ -419,7 +419,7 @@ class DetectionsController(QObject):
         if (self.metadata.space != run.embedding_space
                 or self.metadata.grid is None):
             self.view.set_grouping_state(
-                True, message="Activate the matching Explorer pipeline to colour detections."
+                True, message="The matching recording inventory is required to colour detections."
             )
             self._load_page(self.model.page)
             return
@@ -605,7 +605,7 @@ class DetectionsController(QObject):
         source_status = metadata.get("source_status")
         status = self._compatibility_status()
         if (self.metadata.space == self.model.run.embedding_space
-                and source_status != "Chunk reference resolves in Explorer"):
+                and source_status != "Chunk reference resolves in recording inventory"):
             status = (status + " " if status else "") + "Selected source: " + str(source_status) + "."
         self.view.show_status(status)
         if open_in_explorer:
@@ -865,15 +865,17 @@ class DetectionsController(QObject):
         elif self._model_state == "error":
             messages.append("Could not verify saved model version.")
         if self.metadata.space != run.embedding_space:
-            messages.append("Activate the matching pipeline to listen to detections.")
+            messages.append("The matching recording inventory is required to listen to detections.")
         if self.model.recording_id or (self.model.min_score is not None and self.model.min_score > run.threshold):
             messages.append("Results filtered (Advanced).")
         return " ".join(messages)
 
-    def set_explorer_context(self, space, packets, grid):
-        """Called after Explorer activates a pipeline, not on each chunk change."""
+    def set_recording_context(self, context):
+        """Apply one shared recording snapshot, not individual selection changes."""
+        space = context.space if context is not None else None
+        grid = context.grid if context is not None else None
         old_space, old_grid = self.metadata.space, self.metadata.grid
-        self.metadata.set_context(space, packets, grid)
+        self.metadata.set_context(context)
         if self.model.run is None:
             return
         if self._grouping_preferred and (
@@ -1037,11 +1039,7 @@ class DetectionsController(QObject):
                          if scope == "selected" else None)
         # Snapshot active context and labels before entering the worker thread;
         # switching classifier/pipeline while exporting must not affect CSV rows.
-        metadata = DetectionMetadata()
-        metadata.set_context(
-            self.metadata.space, tuple(self.metadata._packets.values()), self.metadata.grid
-        )
-        metadata.set_labels(dict(self.metadata._labels))
+        metadata = self.metadata.snapshot()
         filters = dict(
             min_score=self.model.min_score if filtered else None,
             recording_id=self.model.recording_id if filtered else None,

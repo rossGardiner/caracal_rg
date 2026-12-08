@@ -30,6 +30,7 @@ from src.GuidedLearningSession import GuidedLearningSession
 from src.LearningDashboard import LearningDashboard
 from src.LearningControls import LearningControls
 from src.LearningActions import learning_actions
+from src.RecordingContext import RecordingContext
 
 
 _ACTIVE_RUN = {
@@ -64,11 +65,12 @@ class _SetupWorker(QRunnable):
 
 
 class _CoverageWorker(QRunnable):
-    def __init__(self, generation, factory, definition):
+    def __init__(self, generation, factory, definition, *, refresh_inventory=False):
         super().__init__()
         self.generation = generation
         self.factory = factory
         self.definition = definition
+        self.refresh_inventory = refresh_inventory
         self.signals = _SetupSignals()
         self.cancelled = Event()
 
@@ -89,13 +91,16 @@ class _CoverageWorker(QRunnable):
             links = canonical_links(pipeline)
             print(f"Preparation metadata graph: {perf_counter() - started:.3f}s", flush=True)
             started = perf_counter()
-            packets = links[0].get_audio_packets(progress_callback=self._inventory_progress)
+            packets = links[0].get_audio_packets(progress_callback=self._inventory_progress,
+                                                  refresh=self.refresh_inventory)
             self._check()
             print(f"Preparation recording inventory: {perf_counter() - started:.3f}s "
                   f"({len(packets)} recordings)", flush=True)
             started = perf_counter()
             self.signals.progress.emit(self.generation, "cache")
             result = inventory(pipeline, check=self._check, links=links, packets=packets)
+            context = RecordingContext.from_pipeline(links[1], links[6], packets)
+            result = (result, context)
             print(f"Preparation embedding coverage: {perf_counter() - started:.3f}s", flush=True)
         except Exception:
             import traceback
@@ -126,6 +131,8 @@ def _button(text, handler):
 class GuidedMode(QWidget):
     """Four navigable steps, never a second application or project."""
 
+    recording_context_changed = Signal(object)
+
     def __init__(self, *, pipeline, active_learning, detections,
                  quick_review, review_view=None, preview_audio=None, parent=None):
         super().__init__(parent)
@@ -149,6 +156,8 @@ class GuidedMode(QWidget):
         self._setup_worker = None
         self._setup_pending = False
         self._coverage = None
+        self.recording_context = None
+        self._refresh_inventory_requested = False
         self._coverage_enabled = False
         self._coverage_definition = None
         self._coverage_generation = 0
@@ -336,6 +345,9 @@ class GuidedMode(QWidget):
         self.embedding_stop = _button(Text.STOP_PROCESSING, self.pipeline.stop)
         controls.addWidget(self.embedding_start)
         controls.addWidget(self.embedding_stop)
+        self.refresh_inventory_button = _button("Refresh recording inventory", self._refresh_inventory)
+        self.refresh_inventory_button.setToolTip("Re-read recording logs and rebuild cached metadata.")
+        controls.addWidget(self.refresh_inventory_button)
         controls.addStretch()
         layout.addLayout(controls)
         self.embedding_graph = PreparationProgressPlot(page)
@@ -519,9 +531,22 @@ class GuidedMode(QWidget):
         self._coverage_definition = None
         self._coverage_pending = False
         self._coverage_error = None
+        if self.recording_context is not None:
+            self.recording_context = None
+            self.recording_context_changed.emit(None)
 
-    def _request_coverage(self, definition):
+    def _refresh_inventory(self):
+        if (not self._setup_committed() or self._analysis_busy() or not self._can_configure()
+                or self._coverage_pending or self.detections._exporting):
+            return
+        self._request_coverage(
+            self.pipeline.pipeline_definitions[PipelineController.GUIDED_PIPELINE_NAME],
+            refresh_inventory=True)
+        self.refresh()
+
+    def _request_coverage(self, definition, *, refresh_inventory=False):
         self._invalidate_coverage()
+        self._refresh_inventory_requested = refresh_inventory
         self._coverage_definition = definition.copy()
         self._coverage_pending = True
         self._start_coverage_worker()
@@ -533,7 +558,9 @@ class GuidedMode(QWidget):
                 or not self._coverage_pending):
             return
         worker = _CoverageWorker(self._coverage_generation, self.pipeline.pipeline_factory,
-                                 self._coverage_definition.copy())
+                                 self._coverage_definition.copy(),
+                                 refresh_inventory=self._refresh_inventory_requested)
+        self._refresh_inventory_requested = False
         worker.signals.finished.connect(self._coverage_finished, Qt.ConnectionType.QueuedConnection)
         worker.signals.progress.connect(self._coverage_advanced, Qt.ConnectionType.QueuedConnection)
         self._coverage_worker = worker
@@ -556,8 +583,9 @@ class GuidedMode(QWidget):
         self._coverage_progress = None
         started = perf_counter()
         print("Preparation UI: applying inventory snapshot", flush=True)
-        if isinstance(result, Coverage):
-            self._coverage = result
+        if isinstance(result, tuple) and isinstance(result[0], Coverage):
+            self._coverage, self.recording_context = result
+            self.recording_context_changed.emit(self.recording_context)
         else:
             self._coverage_error = str(result)
         if self._stop_and_train:
@@ -843,14 +871,6 @@ class GuidedMode(QWidget):
             QMessageBox.warning(self, 'Could not create classifier', str(exc))
         self.refresh()
 
-    def _ensure_training_explorer(self):
-        model = self.active_learning.model
-        name = model.bound_pipeline_name or PipelineController.GUIDED_PIPELINE_NAME
-        space = model.embedding_space or model.bound_embedding_space
-        return self.pipeline.ensure_in_explorer(
-            name, expected_hash=space.pipeline_hash if space is not None else None,
-        )
-
     def _start_learning(self, *, train=True):
         model = self.active_learning.model
         if (self._learning is not None or self._analysis_busy() or model.selected_classifier is None
@@ -887,8 +907,8 @@ class GuidedMode(QWidget):
                 or not model.review_queue or self.pipeline.model.status in _ACTIVE_RUN
                 or self.pipeline.model.activation_pending or self.detections._exporting):
             return
-        if not self._ensure_training_explorer():
-            self._learning_message = 'Could not activate review audio. Check the classifier pipeline.'
+        if self.recording_context is None or self.recording_context.space != model.embedding_space:
+            QMessageBox.warning(self, "Audio unavailable", "The matching recording inventory is unavailable.")
             self.refresh()
             return
         self._learning_message = ''
@@ -941,10 +961,11 @@ class GuidedMode(QWidget):
         if (dialog.preview_ref is not None and self._preview_audio is not None
                 and definition is not None and definition.classifier_id == dialog.classifier_id
                 and self._can_manage_examples()):
-            if self._ensure_training_explorer():
+            if (self.recording_context is not None
+                    and self.recording_context.space == definition.embedding_space):
                 self._preview_audio(definition.embedding_space, dialog.preview_ref)
             else:
-                QMessageBox.warning(self, 'Audio unavailable', 'Could not activate the matching audio pipeline.')
+                QMessageBox.warning(self, 'Audio unavailable', 'The matching recording inventory is unavailable.')
         self._learning_message = ''
         self.refresh()
 
@@ -1028,6 +1049,9 @@ class GuidedMode(QWidget):
         self.embedding_start.setEnabled(self._setup_committed() and not busy
                                         and not run.activation_pending and not self._analysis_busy()
                                         and not self._coverage_pending and not complete)
+        self.refresh_inventory_button.setEnabled(
+            not busy and self._setup_committed() and not self._analysis_busy()
+            and not self._coverage_pending and not run.activation_pending and not self.detections._exporting)
         self.embedding_start.setText(Text.RESUME_PROCESSING if has_audio else Text.START_PROCESSING)
         self.embedding_start.setVisible(not busy and not complete)
         self.embedding_stop.setVisible(busy and guided_run)
@@ -1039,9 +1063,9 @@ class GuidedMode(QWidget):
             if counts == "cache":
                 status = Text.CHECKING_EMBEDDINGS
             elif counts is None:
-                status = "Reading recording logs…"
+                status = "Checking recording inventory…"
             else:
-                status = f"Reading recording logs… {counts[0]:,}/{counts[1]:,}"
+                status = f"Checking recording inventory… {counts[0]:,}/{counts[1]:,}"
         elif busy and guided_run:
             status = {PipelineRunStatus.STARTING: Text.STARTING_PROCESSING,
                       PipelineRunStatus.STOPPING: Text.STOPPING_PROCESSING}.get(run.status, Text.PROCESSING)
@@ -1097,6 +1121,8 @@ class GuidedMode(QWidget):
         has_seed = selected is not None and (selected.positive_count > 0 or saved)
         name = active.bound_pipeline_name or PipelineController.GUIDED_PIPELINE_NAME
         actions = learning_actions(active, busy=not available or run.activation_pending or self.detections._exporting,
+                                   review_available=(self.recording_context is not None
+                                                     and self.recording_context.space == active.embedding_space),
                                    can_prepare=name in self.pipeline.pipeline_definitions,
                                    saved=saved,
                                    scan_blocker=self.detections.scan_blocker_for(active.selected_classifier_id))

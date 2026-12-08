@@ -13,7 +13,7 @@ class LearningActions:
 
 
 def learning_actions(model, *, busy=False, can_prepare=False, saved=False,
-                     scan_blocker=None):
+                     scan_blocker=None, review_available=True):
     definition = model.selected_classifier
     idle = (not busy and not model.round_running
             and model.status.name != 'PREPARING' and definition is not None)
@@ -27,7 +27,7 @@ def learning_actions(model, *, busy=False, can_prepare=False, saved=False,
     return LearningActions(
         train=bool(idle and (ready or can_prepare) and positive),
         find=bool(idle and (ready or can_prepare) and can_find),
-        review=bool(idle and ready and model.review_queue),
+        review=bool(idle and ready and model.review_queue and review_available),
         scan=bool(idle and scan_blocker is None and fitted
                   and not getattr(definition, 'weights_stale', False)),
         remaining=remaining,

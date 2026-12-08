@@ -18,8 +18,7 @@ class ReviewChunk:
 def load_review_chunk(*, ref, packet, chunk_grid, audio_reader) -> ReviewChunk:
     """Read only the canonical chunk and calculate its spectrogram off-thread.
 
-    ``packet`` and the grid come from the compatible Explorer pipeline, but
-    Explorer's selection and playback are intentionally left untouched.
+    The caller supplies recording metadata and the compatible canonical grid.
     """
     if not isinstance(ref, EmbeddingRef):
         raise TypeError("Review candidate must be an EmbeddingRef")

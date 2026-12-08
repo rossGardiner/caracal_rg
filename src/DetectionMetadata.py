@@ -1,28 +1,30 @@
-"""Resolve optional Explorer recording metadata without audio I/O or Qt."""
+"""Resolve optional recording metadata without audio I/O or Qt."""
 
 from datetime import datetime, timezone
 
 from src.CanonicalChunkGrid import CanonicalChunkGrid
-from src.EmbeddingCorpus import EmbeddingSpaceKey
 
 
 class DetectionMetadata:
     """Only use packets belonging to the detection run's embedding space."""
 
     def __init__(self):
-        self.space = None
-        self.grid = None
-        self._packets = {}
+        self._context = None
         self._labels = {}
 
-    def set_context(self, space, packets=(), grid=None):
-        self.space = space
-        self.grid = grid
-        self._packets = {
-            str(packet.recording_id): packet
-            for packet in packets
-            if packet.recording_id is not None
-        }
+    @property
+    def space(self):
+        return self._context.space if self._context is not None else None
+
+    @property
+    def grid(self):
+        return self._context.grid if self._context is not None else None
+
+    def set_context(self, context):
+        self._context = context
+
+    def _packet(self, recording_id):
+        return self._context.packets.get(recording_id) if self._context is not None else None
 
     def set_labels(self, labels):
         """Human labels for the currently viewed classifier (not predictions)."""
@@ -31,14 +33,12 @@ class DetectionMetadata:
     def snapshot(self):
         """Freeze the current context for a background sort/page/export job.
 
-        Explorer can activate a different pipeline or labels can be edited
+        The project can activate a different pipeline or labels can be edited
         before a query completes. Each request must use one consistent view
         of the recording lookup and human-label mapping.
         """
         copy = DetectionMetadata()
-        copy.space = self.space
-        copy.grid = self.grid
-        copy._packets = self._packets.copy()
+        copy._context = self._context
         copy._labels = self._labels.copy()
         return copy
 
@@ -51,7 +51,7 @@ class DetectionMetadata:
         """
         if field == "recording":
             packet = (
-                self._packets.get(recording_id)
+                self._packet(recording_id)
                 if self.space == run.embedding_space else None
             )
             return (packet.display_name or recording_id) if packet else recording_id
@@ -81,16 +81,16 @@ class DetectionMetadata:
             "latitude": None,
             "longitude": None,
             "capture_start": None,
-            "source_status": "Matching pipeline not active in Explorer",
+            "source_status": "Matching recording inventory unavailable",
         }
         if self.space != run.embedding_space:
             return result
         if self.grid is None:
-            result["source_status"] = "Explorer has no active chunk grid"
+            result["source_status"] = "Recording inventory has no active chunk grid"
             return result
-        packet = self._packets.get(detection.ref.recording_id)
+        packet = self._packet(detection.ref.recording_id)
         if packet is None:
-            result["source_status"] = "Recording not present in Explorer's active dataset"
+            result["source_status"] = "Recording not present in the prepared dataset"
             return result
         result["source_status"] = "Chunk unavailable in the current recording"
 
@@ -101,7 +101,7 @@ class DetectionMetadata:
                     detection.ref.chunk_index, packet.duration
                 )
                 result.update(start_s=start, end_s=end, duration_s=end - start)
-                result["source_status"] = "Chunk reference resolves in Explorer"
+                result["source_status"] = "Chunk reference resolves in recording inventory"
             except (ValueError, IndexError, TypeError):
                 pass
 
