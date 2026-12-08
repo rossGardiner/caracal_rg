@@ -18,7 +18,7 @@ class NewClassifierDialog(ActiveLearningSettingsDialog):
         self.result_name = None
         self.model_directory = None
         # Reuse the same asynchronous audio import, table and cancellation code
-        # as Advanced Mode. Training settings remain in Advanced Mode.
+        # as the classifier settings dialog.
         self.tabs.removeTab(0)
         self.tabs.removeTab(0)
         self.tabs.setTabText(0, 'From audio')

@@ -1,8 +1,4 @@
-"""A small, optional guided workflow over an existing Caracal project session.
-
-Guided Mode has no pipeline runner, model store, playback engine, or worker of
-its own.  All work is delegated to the same controllers used by Advanced Mode.
-"""
+"""Caracal project workflow: preparation, learning and detections."""
 
 from pathlib import Path
 from functools import partial
@@ -12,7 +8,7 @@ from threading import Event
 from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, QTimer, Signal, Slot
 from PySide6.QtWidgets import (
     QComboBox, QFileDialog, QFormLayout,
-    QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMessageBox,
+    QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QMenu,
     QProgressBar, QPushButton, QScrollArea, QStackedWidget, QVBoxLayout, QWidget,
 )
 
@@ -128,18 +124,19 @@ def _button(text, handler):
     return button
 
 
-class GuidedMode(QWidget):
-    """Four navigable steps, never a second application or project."""
+class ProjectWorkspace(QWidget):
+    """Single project workspace with four navigable workflow steps."""
 
     recording_context_changed = Signal(object)
 
     def __init__(self, *, pipeline, active_learning, detections,
-                 quick_review, review_view=None, preview_audio=None, parent=None):
+                 detections_view, quick_review, review_view=None, preview_audio=None, parent=None):
         super().__init__(parent)
         self.setObjectName("guided_mode")
         self.pipeline = pipeline
         self.active_learning = active_learning
         self.detections = detections
+        self.detections_view = detections_view
         self._quick_review = quick_review
         self._review_view = review_view
         self._preview_audio = preview_audio
@@ -242,7 +239,7 @@ class GuidedMode(QWidget):
         self.go_to(0)
 
     def set_active(self, active):
-        """Pause preparation checks while Advanced Mode is visible."""
+        """Start/stop project-local refresh and preparation checks."""
         self._coverage_enabled = bool(active)
         if active:
             self._invalidate_coverage()
@@ -252,6 +249,9 @@ class GuidedMode(QWidget):
         else:
             self.shutdown_learning()
             self.timer.stop()
+            self._setup_timer.stop()
+            self._setup_pending = False
+            self._setup_generation += 1
             self._invalidate_coverage()
 
     def _page(self, heading, explanation):
@@ -390,12 +390,17 @@ class GuidedMode(QWidget):
         classifier_row.addWidget(self.training_classifier, 1)
         self.new_classifier_button = _button("New classifier", self._new_classifier)
         classifier_row.addWidget(self.new_classifier_button)
-        self.classifier_settings_button = _button("Settings", lambda: self._configure_classifier(False))
+        self.classifier_settings_button = QPushButton("Settings")
+        classifier_menu = QMenu(self.classifier_settings_button)
+        classifier_menu.addAction("Classifier settings…", lambda: self._configure_classifier(False))
+        self.export_classifier_action = classifier_menu.addAction("Share classifier…", self._export_classifier)
+        classifier_menu.addAction("Delete classifier…", self._delete_classifier)
+        self.classifier_settings_button.setMenu(classifier_menu)
         classifier_row.addWidget(self.classifier_settings_button)
         layout.addLayout(classifier_row)
         self.training_status = _value()
         self.training_status.setStyleSheet("font-weight: 600;")
-        self.learning_dashboard = LearningDashboard(interactive=True, browse=self._browse_examples,
+        self.learning_dashboard = LearningDashboard(browse=self._browse_examples,
                                                     imports=lambda: self._configure_classifier(True))
         self.training_prepare_progress = QProgressBar()
         self.training_prepare_progress.setObjectName("guided_training_prepare_progress")
@@ -418,7 +423,6 @@ class GuidedMode(QWidget):
             find=lambda: self._start_learning(train=False),
             review=self._open_review,
             scan=self._scan_recordings,
-            guided=True,
             parent=page,
         )
         self.train_button = self.learning_controls.train_button
@@ -430,8 +434,7 @@ class GuidedMode(QWidget):
         return page
 
     def _detections_page(self):
-        # MainWindow transfers the existing DetectionsView into this scroll
-        # area in Guided Mode. Its controller and table model never change.
+        # The detection view has one owner for the lifetime of this project.
         page = QWidget(self)
         layout = QVBoxLayout(page)
         layout.setContentsMargins(12, 8, 12, 12)
@@ -440,6 +443,7 @@ class GuidedMode(QWidget):
         self.detections_host = QScrollArea(page)
         self.detections_host.setFrameShape(QScrollArea.Shape.NoFrame)
         self.detections_host.setWidgetResizable(True)
+        self.detections_host.setWidget(self.detections_view)
         layout.addWidget(self.detections_host, 1)
         return page
 
@@ -464,8 +468,7 @@ class GuidedMode(QWidget):
         return self._setup_ready() and self._configured_inputs() == self._setup_inputs()
 
     def _can_configure(self):
-        return (self.pipeline.model.status not in _ACTIVE_RUN
-                and not self.pipeline.model.activation_pending)
+        return self.pipeline.model.status not in _ACTIVE_RUN
 
     def _queue_setup_check(self, *_args):
         self._setup_generation += 1
@@ -474,13 +477,14 @@ class GuidedMode(QWidget):
         root, _ = self._setup_inputs()
         self.setup_status.setText(Text.CHECKING if root else Text.NO_SELECTION)
         self.setup_model_status.clear()
-        self._setup_timer.start()
+        if self._coverage_enabled:
+            self._setup_timer.start()
         self._refresh_navigation()
 
     def _start_setup_check(self):
         # At most one filesystem scan per view. A later edit replaces the
         # queued request; older results never enable Continue.
-        if self._setup_worker is not None or not self._setup_pending:
+        if not self._coverage_enabled or self._setup_worker is not None or not self._setup_pending:
             return
         self._setup_pending = False
         worker = _SetupWorker(self._setup_generation, *self._setup_inputs())
@@ -491,6 +495,8 @@ class GuidedMode(QWidget):
     @Slot(int, object)
     def _finish_setup_check(self, generation, result):
         self._setup_worker = None
+        if not self._coverage_enabled:
+            return
         if generation == self._setup_generation:
             self._setup_result = result
             if not result.root:
@@ -576,6 +582,8 @@ class GuidedMode(QWidget):
     @Slot(int, object)
     def _coverage_finished(self, generation, result):
         self._coverage_worker = None
+        if not self._coverage_enabled:
+            return
         if generation != self._coverage_generation:
             self._start_coverage_worker()
             return
@@ -599,7 +607,7 @@ class GuidedMode(QWidget):
     def _analysis_busy(self):
         active = self.active_learning.model
         return (active.round_running or active.status is ActiveLearningStatus.PREPARING
-                or self.detections.model.scanning)
+                or self.detections.model.scanning or self.detections._exporting)
 
     def _refresh_navigation(self):
         index = self.pages.currentIndex()
@@ -727,7 +735,7 @@ class GuidedMode(QWidget):
         """Check for uncommitted text edits without writing or prompting."""
         definition = self.pipeline.pipeline_definitions.get(PipelineController.GUIDED_PIPELINE_NAME)
         if definition != self._last_definition:
-            return False  # Advanced Mode changed the authoritative definition.
+            return False  # The pipeline editor changed the authoritative definition.
         inputs = self._setup_inputs()
         return inputs != self._loaded_inputs and inputs != self._configured_inputs()
 
@@ -739,12 +747,12 @@ class GuidedMode(QWidget):
         """
         old = self.pipeline.pipeline_definitions.get(PipelineController.GUIDED_PIPELINE_NAME)
         if old != self._last_definition:
-            # Advanced Mode is authoritative when it has edited this definition.
+            # The pipeline editor is authoritative when it changes this definition.
             self._load_configuration()
         root, model = self._setup_inputs()
         configured = self._configured_inputs()
         if configured == (root, model) or self._loaded_inputs == (root, model):
-            return True  # No guided edit to commit; preserve Advanced settings.
+            return True  # No pending edit; preserve custom pipeline settings.
         if not self._can_configure() or self._analysis_busy():
             return False
         if old is not None:
@@ -775,15 +783,6 @@ class GuidedMode(QWidget):
         self._loaded_inputs = self._setup_inputs()
         self._invalidate_coverage()
         self.refresh()
-        return True
-
-    def prepare_for_advanced_mode(self):
-        if not self.commit_setup():
-            return False
-        name = PipelineController.GUIDED_PIPELINE_NAME
-        if (self.pages.currentIndex() == 0 and name in self.pipeline.pipeline_definitions
-                and self._can_configure() and self.pipeline.model.selected_pipeline != name):
-            self.pipeline.select_pipeline(name)
         return True
 
     def _start_embeddings(self):
@@ -874,7 +873,7 @@ class GuidedMode(QWidget):
     def _start_learning(self, *, train=True):
         model = self.active_learning.model
         if (self._learning is not None or self._analysis_busy() or model.selected_classifier is None
-                or self.pipeline.model.status in _ACTIVE_RUN or self.pipeline.model.activation_pending
+                or self.pipeline.model.status in _ACTIVE_RUN
                 or self.detections._exporting):
             return
         name = model.bound_pipeline_name or PipelineController.GUIDED_PIPELINE_NAME
@@ -905,7 +904,7 @@ class GuidedMode(QWidget):
         model = self.active_learning.model
         if (self._learning is not None or self._analysis_busy() or not model.is_ready
                 or not model.review_queue or self.pipeline.model.status in _ACTIVE_RUN
-                or self.pipeline.model.activation_pending or self.detections._exporting):
+                or self.detections._exporting):
             return
         if self.recording_context is None or self.recording_context.space != model.embedding_space:
             QMessageBox.warning(self, "Audio unavailable", "The matching recording inventory is unavailable.")
@@ -918,7 +917,7 @@ class GuidedMode(QWidget):
     def _scan_recordings(self):
         # Detection generation and threshold configuration belong to Detections.
         if (self._learning is not None or self._analysis_busy()
-                or self.pipeline.model.status in _ACTIVE_RUN or self.pipeline.model.activation_pending):
+                or self.pipeline.model.status in _ACTIVE_RUN):
             return
         if self._review_view is not None:
             self._review_view.hide()
@@ -929,7 +928,18 @@ class GuidedMode(QWidget):
         return (self.active_learning.model.selected_classifier is not None
                 and self._learning is None and not self._analysis_busy()
                 and self.pipeline.model.status not in _ACTIVE_RUN
-                and not self.pipeline.model.activation_pending and not self.detections._exporting)
+                and not self.detections._exporting)
+
+    def _export_classifier(self):
+        if self._can_manage_examples():
+            self.active_learning.export_shared_classifier()
+
+    def _delete_classifier(self):
+        if self._can_manage_examples():
+            if self._review_view is not None:
+                self._review_view.close()
+            self.active_learning.delete_selected_classifier()
+            self.refresh()
 
     def _configure_classifier(self, imports):
         if not self._can_manage_examples():
@@ -1047,11 +1057,11 @@ class GuidedMode(QWidget):
         complete = coverage is not None and coverage.complete
         self._refresh_navigation()
         self.embedding_start.setEnabled(self._setup_committed() and not busy
-                                        and not run.activation_pending and not self._analysis_busy()
+                                        and not self._analysis_busy()
                                         and not self._coverage_pending and not complete)
         self.refresh_inventory_button.setEnabled(
             not busy and self._setup_committed() and not self._analysis_busy()
-            and not self._coverage_pending and not run.activation_pending and not self.detections._exporting)
+            and not self._coverage_pending and not self.detections._exporting)
         self.embedding_start.setText(Text.RESUME_PROCESSING if has_audio else Text.START_PROCESSING)
         self.embedding_start.setVisible(not busy and not complete)
         self.embedding_stop.setVisible(busy and guided_run)
@@ -1120,22 +1130,20 @@ class GuidedMode(QWidget):
         self.training_classifier.setEnabled(available)
         has_seed = selected is not None and (selected.positive_count > 0 or saved)
         name = active.bound_pipeline_name or PipelineController.GUIDED_PIPELINE_NAME
-        actions = learning_actions(active, busy=not available or run.activation_pending or self.detections._exporting,
+        actions = learning_actions(active, busy=not available or self.detections._exporting,
                                    review_available=(self.recording_context is not None
                                                      and self.recording_context.space == active.embedding_space),
                                    can_prepare=name in self.pipeline.pipeline_definitions,
                                    saved=saved,
                                    scan_blocker=self.detections.scan_blocker_for(active.selected_classifier_id))
         self.learning_controls.render(actions, stale=bool(selected and selected.weights_stale),
-                                      fitted=bool(saved), can_navigate=available and not run.activation_pending
+                                      fitted=bool(saved), can_navigate=available
                                       and not self.detections._exporting)
         self.classifier_settings_button.setEnabled(self._can_manage_examples())
+        self.export_classifier_action.setEnabled(bool(fitted))
         self.learning_dashboard.set_management_enabled(self._can_manage_examples())
         preparing = active.status is ActiveLearningStatus.PREPARING
-        activating = run.activation_pending and active.selected_classifier is not None
         status_text = active.status.value
-        if activating:
-            status_text += " · Activating…"
         if learning:
             status_text = ('Preparing classifier…' if preparing else
                            'Training / finding examples…' if self._learning.train else 'Finding examples…')
@@ -1153,7 +1161,7 @@ class GuidedMode(QWidget):
         self._render_training_progress(
             self.training_prepare_progress, self.training_prepare_timing,
             self._training_prepare_clock,
-            (active.selected_classifier_id, preparing, activating) if preparing or activating else None,
+            (active.selected_classifier_id, preparing) if preparing else None,
         )
         if self.pages.currentIndex() == 2:
             self.learning_dashboard.render(active)

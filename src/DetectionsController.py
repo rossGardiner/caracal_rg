@@ -1,4 +1,4 @@
-"""Controller for saved detection scans, paged browsing, and Explorer links."""
+"""Controller for saved detection scans, paged browsing, and audio playback requests."""
 
 from functools import partial
 from threading import Event
@@ -513,7 +513,7 @@ class DetectionsController(QObject):
     def _page_count(self):
         return (self.model.total + PAGE_SIZE - 1) // PAGE_SIZE
 
-    def _load_page(self, page, *, select_local=0, open_in_explorer=False):
+    def _load_page(self, page, *, select_local=0):
         run = self.model.run
         if run is None:
             return
@@ -555,7 +555,7 @@ class DetectionsController(QObject):
         if rows:
             # Refreshing a page, changing filters or reloading metadata must
             # not trigger playback. Only explicit navigation should do that.
-            self._select_row(select_local, open_in_explorer=open_in_explorer)
+            self._select_row(select_local)
         if not rows:
             self.view.show_details(None, None, None)
             self.view.set_navigation(0, total, page, self._page_count())
@@ -585,12 +585,9 @@ class DetectionsController(QObject):
 
     @Slot(int)
     def select_row(self, local_row):
-        self._select_row(
-            local_row,
-            open_in_explorer=not self.view.table.bulk_selection_in_progress,
-        )
+        self._select_row(local_row)
 
-    def _select_row(self, local_row, *, open_in_explorer):
+    def _select_row(self, local_row):
         detection = self.model.select_local_row(local_row)
         self.view.set_navigation(
             self.model.position, self.model.total, self.model.page, self._page_count()
@@ -608,10 +605,6 @@ class DetectionsController(QObject):
                 and source_status != "Chunk reference resolves in recording inventory"):
             status = (status + " " if status else "") + "Selected source: " + str(source_status) + "."
         self.view.show_status(status)
-        if open_in_explorer:
-            # The bridge in explorer.py enforces compatibility a second time.
-            self._navigate_selected(reveal=False)
-
     @Slot(int, object)
     def show_label_context_menu(self, local_row, global_position):
         run = self.model.run
@@ -619,7 +612,7 @@ class DetectionsController(QObject):
             return
         detection = self.model.rows[local_row]
         # Right-click changes the inspector selection but never starts playback.
-        self._select_row(local_row, open_in_explorer=False)
+        self._select_row(local_row)
         compatible = tuple(
             (definition.classifier_id, definition.name,
              definition.label_for(detection.ref))
@@ -830,13 +823,13 @@ class DetectionsController(QObject):
             return
         page, local = divmod(target, PAGE_SIZE)
         if page != self.model.page:
-            self._load_page(page, select_local=local, open_in_explorer=True)
+            self._load_page(page, select_local=local)
         else:
             self.view.move_current_to_row(local)
             # A programmatic row selection may not emit currentRowChanged if
             # Qt already considers the requested row current.
             if self.model.selected_index != target:
-                self._select_row(local, open_in_explorer=True)
+                self._select_row(local)
 
     @Slot()
     def open_selected(self):
@@ -855,8 +848,7 @@ class DetectionsController(QObject):
         run = self.model.run
         if run is None:
             return "No detection run selected."
-        # Keep model version detail in Advanced, but never disguise a
-        # historical scan as current predictions.
+        # Never disguise a historical scan as current predictions.
         messages = []
         if self._model_state == "ready" and run.model_id != self._current_model_id:
             messages.append("Saved scan uses earlier classifier weights.")
@@ -867,7 +859,7 @@ class DetectionsController(QObject):
         if self.metadata.space != run.embedding_space:
             messages.append("The matching recording inventory is required to listen to detections.")
         if self.model.recording_id or (self.model.min_score is not None and self.model.min_score > run.threshold):
-            messages.append("Results filtered (Advanced).")
+            messages.append("Results filtered.")
         return " ".join(messages)
 
     def set_recording_context(self, context):

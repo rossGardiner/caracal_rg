@@ -51,9 +51,6 @@ class ActiveLearningModel:
     learner: ActiveLearner | None = None
     error: str | None = None
 
-    explorer_embedding_space: EmbeddingSpaceKey | None = None
-    explorer_ref: EmbeddingRef | None = None
-
     round_running: bool = False
     round_progress: ActiveLearningProgress | None = None
     round_error: str | None = None
@@ -133,31 +130,6 @@ class ActiveLearningModel:
         """The embedding-space binding makes pipeline selection permanent."""
         classifier = self.selected_classifier
         return classifier is not None and classifier.embedding_space is not None
-
-    @property
-    def explorer_is_compatible(self):
-        return (
-            self.is_ready
-            and self.explorer_embedding_space == self.embedding_space
-        )
-
-    @property
-    def can_label_explorer_ref(self):
-        return (
-            self.explorer_is_compatible
-            and self.explorer_ref is not None
-            and not self.round_running
-        )
-
-    @property
-    def explorer_label(self):
-        if self.explorer_ref is None:
-            return None
-        if self.learner is not None:
-            return self.learner.label_for(self.explorer_ref)
-        if self.selected_classifier is not None:
-            return self.selected_classifier.label_for(self.explorer_ref)
-        return None
 
     @property
     def current_candidate(self):
@@ -444,22 +416,6 @@ class ActiveLearningModel:
         self.clear_prepared_context()
         self.status = ActiveLearningStatus.FAILED
         self.error = str(message)
-
-    def set_explorer_selection(
-        self,
-        embedding_space: EmbeddingSpaceKey | None,
-        ref: EmbeddingRef | None,
-    ):
-        if embedding_space is not None and not isinstance(
-            embedding_space,
-            EmbeddingSpaceKey,
-        ):
-            raise TypeError("embedding_space must be an EmbeddingSpaceKey or None")
-        if ref is not None and not isinstance(ref, EmbeddingRef):
-            raise TypeError("ref must be an EmbeddingRef or None")
-
-        self.explorer_embedding_space = embedding_space
-        self.explorer_ref = ref
 
     def start_round(self):
         if not self.is_ready:

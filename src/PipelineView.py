@@ -1,4 +1,4 @@
-"""Presentation for pipeline editing, execution, and benchmarking."""
+"""Optional dialog for editing reusable pipeline definitions."""
 
 from pathlib import Path
 
@@ -31,46 +31,42 @@ from src.PipelineRunModel import PipelineRunModel, PipelineRunStatus
 from src.ResourcePaths import resource_path
 
 
-class PipelineView(QWidget):
-    """Qt view for pipeline editing, selection, control, and run metrics."""
+class PipelineView(QDialog):
+    """Advanced pipeline definition editor."""
 
     pipeline_selected = Signal(str)
     new_pipeline_requested = Signal()
     duplicate_pipeline_requested = Signal()
     save_pipeline_requested = Signal()
     delete_pipeline_requested = Signal()
-    use_in_explorer_requested = Signal()
+    use_for_project_requested = Signal()
     add_stage_requested = Signal(int)
     edit_stage_requested = Signal(int)
     remove_stage_requested = Signal(int)
     move_stage_up_requested = Signal(int)
     move_stage_down_requested = Signal(int)
-    start_requested = Signal()
-    pause_requested = Signal()
-    resume_requested = Signal()
-    stop_requested = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
 
+        self.setWindowTitle("Advanced pipeline editor")
+        self.resize(650, 500)
         self._selected_stage_index = None
         self._rendered_pipeline_name = None
         self._rendered_stages = None
         self._stages_editable = False
         self._stage_count = 0
 
-        # The common workflow is selecting a pipeline and using it in Explorer.
-        # Editing definitions and benchmarking are secondary, opt-in activities.
         self.pipeline_selector = QComboBox()
         self.pipeline_selector.currentTextChanged.connect(
             self.pipeline_selected.emit
         )
-        self.use_in_explorer_button = QPushButton("Use in Explorer")
-        self.use_in_explorer_button.setToolTip(
-            "Activate the selected pipeline in Explorer"
+        self.use_for_project_button = QPushButton("Use for project")
+        self.use_for_project_button.setToolTip(
+            "Use this saved compatible pipeline for recording preparation"
         )
-        self.use_in_explorer_button.clicked.connect(
-            self.use_in_explorer_requested.emit
+        self.use_for_project_button.clicked.connect(
+            self.use_for_project_requested.emit
         )
         self.new_pipeline_button = QPushButton("New")
         self.new_pipeline_button.setToolTip("Create an editable pipeline")
@@ -98,14 +94,8 @@ class PipelineView(QWidget):
         )
 
         self.definition_state_value = QLabel()
-        self.active_pipeline_value = QLabel()
-        self.active_pipeline_value.setWordWrap(True)
         self.description_value = QLabel()
         self.description_value.setWordWrap(True)
-        self.pipeline_hash_value = QLabel()
-        self.pipeline_hash_value.setWordWrap(True)
-        self.active_pipeline_details_value = QLabel()
-        self.active_pipeline_details_value.setWordWrap(True)
 
         # Single click SELECTS a stage; double click or Edit opens its editor.
         # This avoids the old hyperlink behaviour that opened the editor when
@@ -148,8 +138,6 @@ class PipelineView(QWidget):
         definition_layout.setContentsMargins(0, 0, 0, 0)
         details_form = QFormLayout()
         details_form.addRow("Description:", self.description_value)
-        details_form.addRow("Hash:", self.pipeline_hash_value)
-        details_form.addRow("Explorer:", self.active_pipeline_details_value)
         definition_layout.addLayout(details_form)
         definition_layout.addWidget(QLabel("Stages (top to bottom):"))
         definition_layout.addWidget(self.stages_list)
@@ -161,50 +149,11 @@ class PipelineView(QWidget):
         definition_layout.addLayout(management)
         self.details_toggle = self._make_disclosure("Details…", definition_content)
 
-        # Benchmarking is distinct from using a pipeline in Explorer. Its
-        # controls and metrics stay out of the way until explicitly expanded.
-        self.start_button = QPushButton("Run")
-        self.start_button.setToolTip(
-            "Benchmark the selected pipeline (does not activate it in Explorer)"
-        )
-        self.pause_button = QPushButton("Pause")
-        self.stop_button = QPushButton("Stop")
-        self.start_button.clicked.connect(self.start_requested.emit)
-        self.pause_button.clicked.connect(self._on_pause_resume_clicked)
-        self.stop_button.clicked.connect(self.stop_requested.emit)
-        self.pause_button.setVisible(False)
-        self.stop_button.setVisible(False)
-
-        benchmark_controls = QHBoxLayout()
-        benchmark_controls.addWidget(self.start_button)
-        benchmark_controls.addWidget(self.pause_button)
-        benchmark_controls.addWidget(self.stop_button)
-        benchmark_controls.addStretch(1)
-
-        self.status_value = QLabel()
-        self.chunks_value = QLabel()
-        self.audio_seconds_value = QLabel()
-        self.elapsed_value = QLabel()
-        self.chunk_rate_value = QLabel()
-        self.realtime_factor_value = QLabel()
-        benchmark_content = QWidget()
-        benchmark_layout = QVBoxLayout(benchmark_content)
-        benchmark_layout.setContentsMargins(0, 0, 0, 0)
-        benchmark_layout.addLayout(benchmark_controls)
-        benchmark_form = QFormLayout()
-        benchmark_form.addRow("Chunks:", self.chunks_value)
-        benchmark_form.addRow("Audio:", self.audio_seconds_value)
-        benchmark_form.addRow("Elapsed:", self.elapsed_value)
-        benchmark_form.addRow("Throughput:", self.chunk_rate_value)
-        benchmark_form.addRow("Realtime factor:", self.realtime_factor_value)
-        benchmark_layout.addLayout(benchmark_form)
-        self.benchmark_toggle = self._make_disclosure("Benchmark", benchmark_content)
-
         pipeline_group = QGroupBox("Pipeline")
         pipeline_layout = QVBoxLayout(pipeline_group)
         selector_row = QHBoxLayout()
         selector_row.addWidget(self.pipeline_selector, 1)
-        selector_row.addWidget(self.use_in_explorer_button)
+        selector_row.addWidget(self.use_for_project_button)
         pipeline_layout.addLayout(selector_row)
         actions_row = QHBoxLayout()
         actions_row.addWidget(self.new_pipeline_button)
@@ -212,18 +161,8 @@ class PipelineView(QWidget):
         actions_row.addStretch(1)
         pipeline_layout.addLayout(actions_row)
         pipeline_layout.addWidget(self.definition_state_value)
-        pipeline_layout.addWidget(self.active_pipeline_value)
         pipeline_layout.addWidget(self.details_toggle)
         pipeline_layout.addWidget(definition_content)
-
-        benchmark_group = QGroupBox("Performance")
-        performance_layout = QVBoxLayout(benchmark_group)
-        benchmark_summary = QHBoxLayout()
-        benchmark_summary.addWidget(self.benchmark_toggle)
-        benchmark_summary.addWidget(self.status_value)
-        benchmark_summary.addStretch(1)
-        performance_layout.addLayout(benchmark_summary)
-        performance_layout.addWidget(benchmark_content)
 
         self.error_value = QLabel()
         self.error_value.setWordWrap(True)
@@ -231,10 +170,15 @@ class PipelineView(QWidget):
             Qt.TextSelectableByMouse | Qt.TextSelectableByKeyboard
         )
         layout = QVBoxLayout(self)
+        guidance = QLabel("Save reusable pipeline definitions here. Only compatible embedding pipelines can be used for project preparation. Closing discards unsaved edits.")
+        guidance.setWordWrap(True)
+        layout.addWidget(guidance)
         layout.addWidget(pipeline_group)
-        layout.addWidget(benchmark_group)
         layout.addWidget(self.error_value)
         layout.addStretch(1)
+        close = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        close.rejected.connect(self.reject)
+        layout.addWidget(close)
 
     @staticmethod
     def _make_disclosure(title: str, content: QWidget) -> QToolButton:
@@ -357,31 +301,16 @@ class PipelineView(QWidget):
             PipelineRunStatus.PAUSED,
             PipelineRunStatus.STOPPING,
         }
-        busy = active or model.activation_pending
+        busy = active
 
         if model.pipeline_editable:
             definition_state = (
                 "Unsaved changes" if model.pipeline_dirty else "Saved"
             )
         else:
-            definition_state = "Built-in · Duplicate in Details… to edit"
+            definition_state = "Read-only · Duplicate in Details… to edit"
         self.definition_state_value.setText(definition_state)
-        self.active_pipeline_value.setText(
-            f"Explorer: {model.active_pipeline_name or 'None'}"
-        )
         self.description_value.setText(model.pipeline_description)
-        if model.active_pipeline_name is None:
-            active_details = "None"
-        elif model.active_pipeline_hash:
-            active_details = (
-                f"{model.active_pipeline_name} · {model.active_pipeline_hash}"
-            )
-        else:
-            active_details = model.active_pipeline_name
-        self.active_pipeline_details_value.setText(active_details)
-        self.pipeline_hash_value.setText(
-            model.pipeline_hash or "Not calculated"
-        )
         self._stages_editable = model.pipeline_editable and not busy
         self._stage_count = len(model.pipeline_stages)
         self._render_stages(model.pipeline_stages)
@@ -389,18 +318,6 @@ class PipelineView(QWidget):
         self.add_stage_button.setEnabled(self._stages_editable)
         self._update_stage_controls()
 
-        self.status_value.setText(model.status.value)
-        self.chunks_value.setText(str(model.chunks_processed))
-        self.audio_seconds_value.setText(
-            f"{model.audio_seconds_processed:.1f} s"
-        )
-        self.elapsed_value.setText(f"{model.elapsed_seconds:.1f} s")
-        self.chunk_rate_value.setText(
-            f"{model.chunks_per_second:.2f} chunks/s"
-        )
-        self.realtime_factor_value.setText(
-            f"{model.realtime_factor:.2f}×"
-        )
         self.error_value.setText(model.error or "")
         self.error_value.setVisible(bool(model.error))
 
@@ -414,32 +331,10 @@ class PipelineView(QWidget):
         self.delete_pipeline_button.setEnabled(
             not busy and model.pipeline_editable
         )
-        self.use_in_explorer_button.setEnabled(not busy)
-        self.use_in_explorer_button.setText(
-            "Activating…" if model.activation_pending else "Use in Explorer"
-        )
-
-        self.start_button.setVisible(not active)
-        self.start_button.setEnabled(not busy)
-        can_pause = model.status in {
-            PipelineRunStatus.RUNNING,
-            PipelineRunStatus.PAUSED,
-        }
-        self.pause_button.setVisible(can_pause)
-        self.pause_button.setEnabled(can_pause)
-        self.pause_button.setText(
-            "Resume" if model.status is PipelineRunStatus.PAUSED else "Pause"
-        )
-        can_stop = model.status in {
-            PipelineRunStatus.STARTING,
-            PipelineRunStatus.RUNNING,
-            PipelineRunStatus.PAUSED,
-        }
-        self.stop_button.setVisible(can_stop)
-        self.stop_button.setEnabled(can_stop)
+        self.use_for_project_button.setEnabled(not busy and not model.pipeline_dirty)
 
     def _render_stages(self, stage_names: tuple[str, ...]):
-        # Telemetry renders frequently during benchmarking; don't rebuild the
+        # Do not rebuild the
         # stage list unless its labels change. Still synchronise selection after
         # a move, even if two stages happen to have identical display names.
         names = tuple(stage_names)
@@ -503,13 +398,6 @@ class PipelineView(QWidget):
             index = self._selected_stage_index
             self._selected_stage_index = index + 1
             self.move_stage_down_requested.emit(index)
-
-    def _on_pause_resume_clicked(self):
-        if self.pause_button.text() == "Resume":
-            self.resume_requested.emit()
-        else:
-            self.pause_requested.emit()
-
 
 class _StageEditorDialog(QDialog):
     """Generated editor for the parameter schema of one registered stage."""

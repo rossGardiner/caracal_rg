@@ -17,7 +17,7 @@ from src.ActiveLearningClassifierDefinition import (
 )
 from src.ActiveLearningClassifierStore import ActiveLearningClassifierStore
 from src.ActiveLearningModel import ActiveLearningModel, ActiveLearningStatus
-from src.ActiveLearningView import ActiveLearningView
+from src import ClassifierDialogs
 from src.BinaryEmbeddingClassifier import BinaryEmbeddingClassifier
 from src.EmbeddingCacheLoader import EmbeddingCacheLoader
 from src.EmbeddingCorpus import EmbeddingRef, EmbeddingSpaceKey
@@ -52,20 +52,18 @@ class ActiveLearningController(QObject):
       * verify that pipeline resolves to the classifier's embedding space;
       * materialise only the selected classifier's corpus/learner runtime;
       * apply human labels and run train/score/select jobs off the Qt thread;
-      * request Explorer navigation without depending on ExplorerController.
 
     The controller never owns embedding vectors persistently and never performs
     audio playback.
     """
 
-    open_example_requested = Signal(object)
     workspace_state_changed = Signal()  # selected/updated classifier info for Detections
 
     def __init__(
         self,
         *,
         model: ActiveLearningModel,
-        view: ActiveLearningView,
+        dialog_parent,
         pipeline_factory: PipelineFactory,
         pipeline_definitions: tuple[PipelineDefinition, ...],
         classifier_store: ActiveLearningClassifierStore,
@@ -74,7 +72,7 @@ class ActiveLearningController(QObject):
         super().__init__(parent)
 
         self.model = model
-        self.view = view
+        self.dialog_parent = dialog_parent
         self.pipeline_factory = pipeline_factory
         self.classifier_store = classifier_store
         self._definitions = {}
@@ -96,33 +94,6 @@ class ActiveLearningController(QObject):
         self.round_jobs.ready.connect(self._round_ready)
         self.round_jobs.failed.connect(self._round_failed)
         self.round_jobs.progress.connect(self._round_progress)
-
-        self.view.classifier_selected.connect(self.select_classifier)
-        self.view.new_classifier_requested.connect(self.new_classifier)
-        self.view.add_pretrained_requested.connect(self.add_pretrained_classifier)
-        self.view.export_classifier_requested.connect(self.export_shared_classifier)
-        self.view.configure_classifier_requested.connect(self.configure_selected_classifier)
-        self.view.delete_classifier_requested.connect(self.delete_selected_classifier)
-        self.view.pipeline_selected.connect(self.select_pipeline)
-        self.view.prepare_requested.connect(self.prepare_selected_pipeline)
-        self.view.label_positive_requested.connect(self.label_current_positive)
-        self.view.label_negative_requested.connect(self.label_current_negative)
-        self.view.remove_label_requested.connect(self.remove_current_label)
-        self.view.run_round_requested.connect(self.run_round)
-        self.view.find_examples_requested.connect(self.find_examples)
-        self.view.open_candidate_requested.connect(self.open_current_candidate)
-        self.view.label_candidate_positive_requested.connect(
-            self.label_current_candidate_positive
-        )
-        self.view.label_candidate_negative_requested.connect(
-            self.label_current_candidate_negative
-        )
-        self.view.skip_candidate_requested.connect(self.skip_current_candidate)
-        self.view.previous_candidate_requested.connect(self.previous_candidate)
-        self.view.next_candidate_requested.connect(self.next_candidate)
-        self.view.remove_candidate_label_requested.connect(
-            self.remove_current_candidate_label
-        )
 
         self.set_pipeline_definitions(pipeline_definitions)
 
@@ -194,36 +165,6 @@ class ActiveLearningController(QObject):
 
         self.refresh_view()
 
-    @Slot()
-    def new_classifier(self):
-        name = self.view.prompt_new_classifier_name(
-            tuple(item.name for item in self.model.classifier_definitions)
-        )
-        if name is not None:
-            self.create_classifier_named(name)
-
-    def create_classifier_named(self, name: str) -> bool:
-        """Create from either interface using the same persistent store."""
-        name = str(name).strip()
-        if not name:
-            self.model.error = "Enter a classifier name"
-            self.refresh_view()
-            return False
-        if any(item.name == name for item in self.model.classifier_definitions):
-            self.model.error = f"A classifier named {name!r} already exists"
-            self.refresh_view()
-            return False
-        try:
-            definition = ActiveLearningClassifierDefinition.create(name)
-            self.model.add_classifier(definition)
-            self._save_definitions()
-        except (OSError, TypeError, ValueError) as exc:
-            self.model.error = f"Could not create classifier: {exc}"
-            self.refresh_view()
-            return False
-        self.refresh_view()
-        return True
-
     def create_classifier_from_audio(self, name, pipeline_name, examples):
         """Publish a new bound classifier only after its imported data is saved."""
         if self.model.round_running or self.model.status is ActiveLearningStatus.PREPARING:
@@ -279,46 +220,6 @@ class ActiveLearningController(QObject):
         return item
 
     @Slot()
-    def add_pretrained_classifier(self, pipeline_name=None):
-        from PySide6.QtWidgets import QInputDialog, QMessageBox
-        from src.ModelLibrary import ModelLibrary, pipeline_signature
-        from src.ModelLibraryDialog import ModelLibraryDialog
-        from src import ModelLibraryText as Text
-        from src.ErrorDialogs import show_error
-        if self.model.round_running or self.model.status is ActiveLearningStatus.PREPARING:
-            return None
-        if pipeline_name is None:
-            names = list(self._definitions)
-            if not names:
-                QMessageBox.information(self.view, Text.LIBRARY, "Select an embedding pipeline before importing audio.")
-                return None
-            index = names.index(self.model.selected_pipeline_name) if self.model.selected_pipeline_name in names else 0
-            pipeline_name, ok = QInputDialog.getItem(self.view, Text.LIBRARY, "Select training pipeline…", names, index, False)
-            if not ok:
-                return None
-        try:
-            library = ModelLibrary()
-            library.seed_bundled_models()
-            signature = pipeline_signature(self._definitions[pipeline_name], self.pipeline_factory)
-            dialog = ModelLibraryDialog(library, signature, self.view)
-            if not dialog.exec():
-                return None
-            data, _ = library.load(dialog.selected_directory)
-            existing = tuple(item.name for item in self.model.classifier_definitions)
-            name = self.view.prompt_new_classifier_name(existing, default_name=data['name'])
-            if name is None:
-                return None
-            item = self.add_shared_model(dialog.selected_directory, pipeline_name, name=name)
-        except FileExistsError:
-            QMessageBox.warning(self.view, Text.LIBRARY, Text.DUPLICATE)
-            return None
-        except Exception as exc:
-            show_error(self.view, Text.LIBRARY, Text.FAILED + "\n" + str(exc))
-            return None
-        self.prepare_selected_pipeline()
-        return item
-
-    @Slot()
     def export_shared_classifier(self):
         from PySide6.QtWidgets import QMessageBox
         from src.ModelLibrary import ModelLibrary, pipeline_signature, FORMAT
@@ -330,7 +231,7 @@ class ActiveLearningController(QObject):
         try:
             definition = self._definitions[item.pipeline_name]
             if self._shared_pipeline_space(definition) != item.embedding_space:
-                QMessageBox.warning(self.view, Text.LIBRARY, Text.MISMATCH)
+                QMessageBox.warning(self.dialog_parent, Text.LIBRARY, Text.MISMATCH)
                 return
             state = self.classifier_store.load_model_state(item.classifier_id)
             if state is None or item.weights_stale:
@@ -341,11 +242,11 @@ class ActiveLearningController(QObject):
                     'pipeline': pipeline_signature(definition, self.pipeline_factory)}
             library = ModelLibrary()
             library.save(data, state)
-            QMessageBox.information(self.view, Text.LIBRARY, Text.EXPORTED)
+            QMessageBox.information(self.dialog_parent, Text.LIBRARY, Text.EXPORTED)
         except FileExistsError:
-            QMessageBox.warning(self.view, Text.LIBRARY, Text.DUPLICATE)
+            QMessageBox.warning(self.dialog_parent, Text.LIBRARY, Text.DUPLICATE)
         except Exception as exc:
-            show_error(self.view, Text.LIBRARY, Text.FAILED + "\n" + str(exc))
+            show_error(self.dialog_parent, Text.LIBRARY, Text.FAILED + "\n" + str(exc))
 
     @Slot()
     def configure_selected_classifier(self, show_imports=False):
@@ -369,7 +270,7 @@ class ActiveLearningController(QObject):
             import_audio, self.pipeline_factory, pipeline.copy(), definition.embedding_space)
         other_bytes = sum(len(example.data) for item in self.model.classifier_definitions
                           if item.classifier_id != definition.classifier_id for example in item.imported_examples)
-        selected = self.view.prompt_classifier_parameters(
+        selected = ClassifierDialogs.prompt_classifier_parameters(self.dialog_parent,
             definition, importer=importer,
             budget=min(MAX_CLASSIFIER_BYTES, MAX_PROJECT_BYTES - other_bytes),
             show_imports=show_imports,
@@ -450,7 +351,7 @@ class ActiveLearningController(QObject):
         definition = self.model.selected_classifier
         if definition is None:
             return
-        if not self.view.confirm_delete_classifier(definition.name):
+        if not ClassifierDialogs.confirm_delete_classifier(self.dialog_parent, definition.name):
             return
 
         self._invalidate_pending_prepare()
@@ -463,11 +364,6 @@ class ActiveLearningController(QObject):
         except (OSError, TypeError, ValueError) as exc:
             self.model.error = f"Could not delete classifier: {exc}"
 
-        self.refresh_view()
-
-    @Slot(object, object)
-    def set_explorer_selection(self, embedding_space, ref):
-        self.model.set_explorer_selection(embedding_space, ref)
         self.refresh_view()
 
     @Slot(str)
@@ -534,25 +430,6 @@ class ActiveLearningController(QObject):
         )
 
     @Slot()
-    def label_current_positive(self):
-        self._label_current(BinaryLabel.POSITIVE)
-
-    @Slot()
-    def label_current_negative(self):
-        self._label_current(BinaryLabel.NEGATIVE)
-
-    @Slot()
-    def remove_current_label(self):
-        if not self._require_labelable_explorer_ref():
-            return
-
-        ref = self.model.explorer_ref
-        self.model.learner.remove_label(ref)
-        self.model.clear_review_disposition(ref)
-        self._persist_runtime_labels()
-        self.refresh_view()
-
-    @Slot()
     def run_round(self, *, find_examples=True, train=True):
         if self.model.round_running:
             return
@@ -601,12 +478,6 @@ class ActiveLearningController(QObject):
         self.run_round(train=False)
 
     @Slot()
-    def open_current_candidate(self):
-        candidate = self.model.current_candidate
-        if candidate is not None:
-            self.open_example_requested.emit(candidate.ref)
-
-    @Slot()
     def label_current_candidate_positive(self):
         self._label_current_candidate(BinaryLabel.POSITIVE)
 
@@ -622,52 +493,10 @@ class ActiveLearningController(QObject):
         self.refresh_view()
 
     @Slot()
-    def skip_current_candidate_as_unlabelled(self):
-        """Skip in Quick Review, clearing an accidental earlier label.
-
-        Going Back alone never changes labels. If the reviewer returns to a
-        labelled example and then chooses Skip, it should become unlabelled
-        rather than silently keeping its previous Positive/Negative choice.
-        """
-        if self.model.round_running or not self.model.is_ready:
-            return
-        candidate = self.model.current_candidate
-        if candidate is None or self.model.learner is None:
-            return
-        if self.model.learner.label_for(candidate.ref) is not None:
-            self.model.learner.remove_label(candidate.ref)
-            self._persist_runtime_labels()
-        self.model.mark_current_candidate_skipped()
-        self.model.round_error = None
-        self.refresh_view()
-
-    @Slot()
     def previous_candidate(self):
         if self.model.round_running:
             return
         self.model.previous_candidate()
-        self.refresh_view()
-
-    @Slot()
-    def next_candidate(self):
-        if self.model.round_running:
-            return
-        self.model.advance_candidate()
-        self.refresh_view()
-
-    @Slot()
-    def remove_current_candidate_label(self):
-        if self.model.round_running or not self.model.is_ready:
-            return
-
-        candidate = self.model.current_candidate
-        if candidate is None or self.model.learner is None:
-            return
-
-        self.model.learner.remove_label(candidate.ref)
-        self.model.clear_review_disposition(candidate.ref)
-        self.model.round_error = None
-        self._persist_runtime_labels()
         self.refresh_view()
 
     @Slot(int, object)
@@ -775,22 +604,6 @@ class ActiveLearningController(QObject):
             return
 
         self.model.set_round_failed(f"Could not run active learning: {message}")
-        self.refresh_view()
-
-    def _label_current(self, label: BinaryLabel):
-        if not self._require_labelable_explorer_ref():
-            return
-
-        ref = self.model.explorer_ref
-        current_candidate = self.model.current_candidate
-        self.model.learner.label(ref, label)
-
-        self.model.mark_candidate_labelled(ref)
-        if current_candidate is not None and current_candidate.ref == ref:
-            self.model.advance_candidate()
-
-        self.model.round_error = None
-        self._persist_runtime_labels()
         self.refresh_view()
 
     def _label_current_candidate(self, label: BinaryLabel):
@@ -948,28 +761,6 @@ class ActiveLearningController(QObject):
     def _save_definitions(self):
         self.classifier_store.save(self.model.classifier_definitions)
 
-    def _require_labelable_explorer_ref(self):
-        if self.model.round_running:
-            return False
-        if not self.model.is_ready:
-            self.model.round_error = (
-                "Prepare a training pipeline before labelling examples"
-            )
-            self.refresh_view()
-            return False
-        if self.model.explorer_ref is None:
-            self.model.round_error = "Select a chunk in Explorer first"
-            self.refresh_view()
-            return False
-        if not self.model.explorer_is_compatible:
-            self.model.round_error = (
-                "Explorer is using a different embedding space. Activate the "
-                "same pipeline in Explorer before labelling this chunk."
-            )
-            self.refresh_view()
-            return False
-        return True
-
     def scan_corpus_job(self, classifier_definition):
         """Capture a bound pipeline on the UI thread; resolve its cache on a worker."""
         if classifier_definition.embedding_space is None:
@@ -986,7 +777,7 @@ class ActiveLearningController(QObject):
 
     def _resolve_classifier_corpus(self, pipeline_definition, classifier_definition):
         # Preparing a classifier uses cached vectors only. Do not construct an
-        # ONNX session just to identify their embedding space; Explorer and
+        # ONNX session just to identify their embedding space; playback and
         # actual embedding computation own their executable pipelines.
         started = perf_counter()
         print(f"Preparing classifier cache metadata: {pipeline_definition.name}", flush=True)
@@ -1112,7 +903,6 @@ class ActiveLearningController(QObject):
                     self.model.replace_classifier(updated)
                 except (OSError, TypeError, ValueError) as exc:
                     self.model.round_error = f"Could not save review statistics: {exc}"
-        self.view.render(self.model)
         self.workspace_state_changed.emit()
 
     def shutdown(self):

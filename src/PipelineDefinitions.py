@@ -1,4 +1,4 @@
-"""Shared pipeline definitions used by explorer and precompute entry points."""
+"""Shared pipeline definitions used by the application and precompute entry points."""
 
 from src.PipelineDefinition import PipelineDefinition, StageDefinition
 from src.PipelineFactory import PipelineFactory
@@ -89,6 +89,25 @@ def _embedding_pipeline_definition(
 
 
 DEFAULT_EMBEDDING_PIPELINE = _embedding_pipeline_definition()
+
+
+def project_pipeline_from_template(template, current):
+    """Copy a saved template into the project's pipeline, preserving its source.
+
+    Incremental preparation supports the canonical stage graph; researchers
+    can edit other templates, but they cannot activate an unsupported graph.
+    The runtime factory performs the remaining parameter/cache validation.
+    """
+    expected = tuple(stage.stage_type for stage in DEFAULT_EMBEDDING_PIPELINE.stages)
+    if tuple(stage.stage_type for stage in template.stages) != expected:
+        raise ValueError("Project preparation requires the canonical embedding stage sequence")
+    root = next((stage.parameters.get("rootpath") for stage in current.stages
+                 if stage.stage_type == "caracal_streamer"), None)
+    if not root:
+        raise ValueError("The project recording source is missing")
+    replacement = template.copy(name=current.name)
+    replacement.stages[0].parameters["rootpath"] = root
+    return replacement
 
 
 def build_embedding_pipeline(
