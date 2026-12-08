@@ -423,7 +423,38 @@ def main():
                 pipeline_controller=pipeline_controller,
                 parent=quick_review_view,
             )
-            active_learning_view.quick_review_requested.connect(quick_review_controller.show)
+            def learning_external_busy():
+                return (pipeline_controller._run_is_active() or pipeline_run_model.activation_pending
+                        or detections_model.scanning or detections_controller._exporting)
+
+            def open_learning_review():
+                active = active_learning_model
+                if (learning_external_busy() or not active.is_ready or active.round_running
+                        or not active.review_queue):
+                    return
+                if not pipeline_controller.ensure_in_explorer(
+                        active.selected_pipeline_name, expected_hash=active.embedding_space.pipeline_hash):
+                    active_learning_view.error_value.setText("Could not activate the review audio pipeline.")
+                    return
+                quick_review_controller.show()
+
+            def scan_learning_recordings():
+                classifier_id = active_learning_model.selected_classifier_id
+                if learning_external_busy() or detections_controller.scan_blocker_for(classifier_id):
+                    return
+                quick_review_view.hide()
+                quick_review_view.stop_audio()
+                detections_controller.select_classifier(classifier_id)
+                window.focus_view(detections_view)
+                detections_controller.generate(detections_view.scan_threshold.value())
+
+            active_learning_view.set_learning_context(
+                busy=learning_external_busy, scan_blocker=detections_controller.scan_blocker_for,
+            )
+            detections_controller.scan_availability_changed.connect(active_learning_view.render_learning_controls)
+            pipeline_controller.operation_state_changed.connect(active_learning_view.render_learning_controls)
+            active_learning_view.quick_review_requested.connect(open_learning_review)
+            active_learning_view.scan_recordings_requested.connect(scan_learning_recordings)
 
             from src.GuidedMode import GuidedMode
             guided_view = GuidedMode(
@@ -432,8 +463,10 @@ def main():
                 detections=detections_controller,
                 quick_review=quick_review_controller.show,
                 review_view=quick_review_view,
+                preview_audio=quick_review_controller.show_training_example,
                 parent=window,
             )
+            window.guided_mode_changed.connect(explorer_controller.set_guided_mode)
             window.install_guided_view(guided_view)
 
             def open_active_learning_example(ref):
@@ -809,6 +842,7 @@ def main():
                 project_jobs.shutdown()
                 guided_view.shutdown_learning()
                 quick_review_controller.shutdown()
+                window.guided_mode_changed.disconnect(explorer_controller.set_guided_mode)
                 explorer_controller.shutdown()
                 explorer_view.shutdown()  # Stop playback when closing a project, not only on app exit.
                 detections_controller.shutdown()

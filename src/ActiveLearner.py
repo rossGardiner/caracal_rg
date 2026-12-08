@@ -12,6 +12,8 @@ from src.BinaryEmbeddingClassifier import (
     BinaryEmbeddingClassifier,
 )
 from src.EmbeddingCorpus import EmbeddingCorpus, EmbeddingRef
+from src.LearningMetrics import (CorpusMetrics, ProbeRefs, prepare_probe, prediction_change,
+                                 bounded_batch_size, MAX_SCORING_BATCH_BYTES)
 
 
 class BinaryLabel(Enum):
@@ -141,6 +143,10 @@ class ActiveLearningRoundResult:
     bootstrap_negative_refs: tuple[EmbeddingRef, ...]
     review_queue: tuple[ReviewCandidate, ...]
     scored_unlabelled_count: int
+    probe_refs: ProbeRefs = ProbeRefs()
+    innovation: Optional[float] = None
+    target_innovation: Optional[float] = None
+    histogram: tuple[int, ...] = ()
 
 
 class ActiveLearner:
@@ -237,11 +243,12 @@ class ActiveLearner:
         self._labels.pop(ref, None)
         self._last_result = None
 
-    def run_round(self, progress_callback=None, *, find_examples=True):
+    def run_round(self, progress_callback=None, *, find_examples=True, probe_refs=ProbeRefs(), train=True):
         """Train from current labels and produce a fresh review queue.
 
         A fitted head can also produce a review queue without positive labels.
-        Set find_examples=False to fit the final labels without rescoring the corpus.
+        Set find_examples=False to fit labels without rescoring the corpus.
+        Set train=False to find examples with the existing fitted weights.
 
         ``progress_callback`` is optional and receives
         :class:`ActiveLearningProgress` values.  It is intentionally a plain
@@ -249,6 +256,9 @@ class ActiveLearner:
         outside the GUI.
         """
 
+        if not train and (not find_examples or not self.classifier.is_fitted):
+            raise RuntimeError("Finding examples without training requires fitted weights")
+        metrics = CorpusMetrics(collect_probes=not probe_refs.global_refs)
         positive_refs = tuple(sorted(self.positive_refs))
         total = None
         if progress_callback is not None and (self.positive_count or self.classifier.is_fitted):
@@ -264,15 +274,17 @@ class ActiveLearner:
                 count = total if total is not None else "unknown or empty"
                 print(f"Checking existing embeddings: {perf_counter() - started:.3f}s "
                       f"(count: {count})", flush=True)
-        if not self.positive_count and self.classifier.is_fitted and find_examples:
+        if (not train or not self.positive_count) and self.classifier.is_fitted and find_examples:
             # A pretrained head can propose examples before any positive labels
             # exist. No pseudo-labels, optimisation or weight writes are needed.
-            review_queue, scored_count = self._score_corpus(progress_callback, total=total)
+            review_queue, scored_count = self._score_corpus(progress_callback, total=total, metrics=metrics)
             self._last_result = ActiveLearningRoundResult(
                 training=None,
                 bootstrap_negative_refs=(),
                 review_queue=review_queue,
                 scored_unlabelled_count=scored_count,
+                probe_refs=probe_refs if probe_refs.global_refs else metrics.probes(),
+                histogram=tuple(map(int, metrics.histogram)),
             )
             return self._last_result
         if not self.positive_count:
@@ -308,6 +320,8 @@ class ActiveLearner:
             completed=0,
             total=self.classifier.parameters.epochs,
         )
+        global_probe = prepare_probe(self.corpus, self.classifier, probe_refs.global_refs)
+        target_probe = prepare_probe(self.corpus, self.classifier, probe_refs.target_refs)
         training = self.classifier.fit(
             positive_vectors,
             negative_vectors,
@@ -318,15 +332,28 @@ class ActiveLearner:
                 total=total,
             ),
         )
+        bootstrap_refs = bootstrap_batch.refs
+        # Training matrices are no longer needed during diagnostics/scoring.
+        del positive_batch, human_negative_batch, bootstrap_batch, matrices
+        del positive_vectors, negative_vectors
+        # Compare the old and new heads in bounded batches, then release the
+        # old head before allocating the full-corpus scoring batch.
+        innovation = prediction_change(self.classifier, global_probe)
+        target_innovation = prediction_change(self.classifier, target_probe)
+        del global_probe, target_probe
         review_queue, scored_count = (self._score_corpus(
-            progress_callback=progress_callback, total=total,
+            progress_callback=progress_callback, total=total, metrics=metrics,
         ) if find_examples else ((), 0))
 
         self._last_result = ActiveLearningRoundResult(
             training=training,
-            bootstrap_negative_refs=bootstrap_batch.refs,
+            bootstrap_negative_refs=bootstrap_refs,
             review_queue=review_queue,
             scored_unlabelled_count=scored_count,
+            probe_refs=probe_refs if probe_refs.global_refs else metrics.probes(),
+            innovation=innovation,
+            target_innovation=target_innovation,
+            histogram=tuple(map(int, metrics.histogram)) if find_examples else (),
         )
         return self._last_result
 
@@ -366,7 +393,7 @@ class ActiveLearner:
         )
         return tuple(human_refs), bootstrap_batch
 
-    def _score_corpus(self, progress_callback=None, *, total=None):
+    def _score_corpus(self, progress_callback=None, *, total=None, metrics=None):
         selector = _ReviewSelector(self.parameters)
         labelled = self.labelled_refs
 
@@ -376,8 +403,11 @@ class ActiveLearner:
             completed=0, total=total,
         )
 
+        batch_size = bounded_batch_size(self.parameters.scoring_batch_size,
+                                        self.classifier.embedding_dimension,
+                                        MAX_SCORING_BATCH_BYTES)
         for batch in self.corpus.iter_batches(
-            batch_size=self.parameters.scoring_batch_size,
+            batch_size=batch_size,
             progress_callback=lambda scanned: self._emit_progress(
                 progress_callback,
                 ActiveLearningStage.SCORING,
@@ -385,6 +415,8 @@ class ActiveLearner:
             ),
         ):
             probabilities = self.classifier.predict_proba(batch.vectors)
+            if metrics is not None:
+                metrics.add(batch.refs, probabilities)
             for ref, probability in zip(batch.refs, probabilities):
                 if ref not in labelled:
                     selector.add(ref, float(probability))

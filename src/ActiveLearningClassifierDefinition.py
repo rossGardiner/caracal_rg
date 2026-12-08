@@ -6,6 +6,7 @@ from uuid import uuid4
 from src.ActiveLearner import ActiveLearningParameters, BinaryLabel
 from src.BinaryEmbeddingClassifier import BinaryClassifierParameters
 from src.EmbeddingCorpus import EmbeddingRef, EmbeddingSpaceKey
+from src.LearningMetrics import LearningRound, ProbeRefs
 from src.ImportedPositiveExamples import ImportedPositiveExamples, MAX_CLASSIFIER_BYTES
 
 
@@ -67,6 +68,9 @@ class ActiveLearningClassifierDefinition:
     # Retain previous weights as a training starting point, but do not use
     # them for new detections until the current labels have been fitted.
     weights_stale: bool = False
+    learning_history: tuple[LearningRound, ...] = ()
+    learning_probes: ProbeRefs = ProbeRefs()
+    learning_label_edits: int = 0
 
     def __post_init__(self):
         classifier_id = str(self.classifier_id).strip()
@@ -98,6 +102,12 @@ class ActiveLearningClassifierDefinition:
 
         if not isinstance(self.weights_stale, bool):
             raise TypeError("weights_stale must be a boolean")
+        if not isinstance(self.learning_label_edits, int) or self.learning_label_edits < 0:
+            raise ValueError("Invalid learning label edit count")
+        history = tuple(self.learning_history)
+        if not all(isinstance(row, LearningRound) for row in history) or not isinstance(self.learning_probes, ProbeRefs):
+            raise TypeError("Invalid learning history")
+        object.__setattr__(self, "learning_history", history)
         labels = tuple(self.labels)
         if not all(isinstance(item, LabelledEmbedding) for item in labels):
             raise TypeError("labels must contain LabelledEmbedding objects")
@@ -192,7 +202,7 @@ class ActiveLearningClassifierDefinition:
         remaining = [item for item in self.labels if item.ref != ref]
         if label is not None:
             remaining.append(LabelledEmbedding(ref=ref, label=label))
-        return replace(self, labels=tuple(remaining))
+        return replace(self, labels=tuple(remaining), learning_label_edits=self.learning_label_edits + 1)
 
     def with_labels_bulk(self, refs, label: BinaryLabel | None):
         """Update many training examples in one immutable replacement.
@@ -209,7 +219,8 @@ class ActiveLearningClassifierDefinition:
         if not refs:
             return self
         previous = {item.ref: item.label for item in self.labels}
-        if all(previous.get(ref) is label for ref in refs):
+        changed = sum(previous.get(ref) is not label for ref in refs)
+        if not changed:
             return self
         for ref in sorted(refs, key=lambda ref: (ref.recording_id, ref.chunk_index)):
             if label is None:
@@ -219,7 +230,7 @@ class ActiveLearningClassifierDefinition:
         return replace(self, labels=tuple(
             LabelledEmbedding(ref=ref, label=current)
             for ref, current in previous.items()
-        ))
+        ), learning_label_edits=self.learning_label_edits + changed)
 
     def with_labels_from(self, learner):
         """Return a copy containing the learner's current human labels."""
@@ -232,7 +243,10 @@ class ActiveLearningClassifierDefinition:
             LabelledEmbedding(ref=ref, label=BinaryLabel.NEGATIVE)
             for ref in learner.negative_refs
         )
-        return replace(self, labels=tuple(labelled))
+        old = {item.ref: item.label for item in self.labels}
+        new = {item.ref: item.label for item in labelled}
+        changed = sum(old.get(ref) is not new.get(ref) for ref in old.keys() | new.keys())
+        return replace(self, labels=tuple(labelled), learning_label_edits=self.learning_label_edits + changed)
 
     def to_dict(self):
         space = None
@@ -254,6 +268,9 @@ class ActiveLearningClassifierDefinition:
             "labels": [item.to_dict() for item in self.labels],
             "imported_examples": [item.to_dict() for item in self.imported_examples],
             "weights_stale": self.weights_stale,
+            "learning_history": [row.to_dict() for row in self.learning_history],
+            "learning_probes": self.learning_probes.to_dict(),
+            "learning_label_edits": self.learning_label_edits,
         }
 
     @classmethod
@@ -296,6 +313,9 @@ class ActiveLearningClassifierDefinition:
                 labels=labels,
                 imported_examples=tuple(ImportedPositiveExamples.from_dict(item) for item in payload.get("imported_examples", [])),
                 weights_stale=payload.get("weights_stale", False),
+                learning_history=tuple(LearningRound.from_dict(row) for row in payload.get("learning_history", ())),
+                learning_probes=ProbeRefs.from_dict(payload.get("learning_probes", {})),
+                learning_label_edits=payload.get("learning_label_edits", 0),
             )
         except (KeyError, TypeError, ValueError) as exc:
             raise ValueError("Invalid classifier definition") from exc

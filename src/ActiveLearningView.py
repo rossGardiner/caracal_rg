@@ -19,6 +19,9 @@ from PySide6.QtWidgets import (
 
 from src.ActiveLearner import ActiveLearningStage, BinaryLabel
 from src.ActiveLearningModel import ActiveLearningModel, ActiveLearningStatus
+from src.LearningDashboard import LearningDashboard
+from src.LearningActions import learning_actions
+from src.LearningControls import LearningControls
 from src import ImportedPositiveText as ImportText
 from src import ModelLibraryText as LibraryText
 
@@ -38,6 +41,8 @@ class ActiveLearningView(QWidget):
     label_negative_requested = Signal()
     remove_label_requested = Signal()
     run_round_requested = Signal()
+    find_examples_requested = Signal()
+    scan_recordings_requested = Signal()
     open_candidate_requested = Signal()
     label_candidate_positive_requested = Signal()
     label_candidate_negative_requested = Signal()
@@ -131,10 +136,18 @@ class ActiveLearningView(QWidget):
         label_buttons.addWidget(self.remove_label_button)
         label_buttons.addStretch(1)
 
-        self.positive_count_value = QLabel("0")
-        self.negative_count_value = QLabel("0")
-        self.run_round_button = QPushButton("Train")
-        self.run_round_button.clicked.connect(self.run_round_requested.emit)
+        self._learning_model = None
+        self._external_busy = lambda: False
+        self._scan_blocker = lambda _id: "Detection scanning is unavailable."
+        self.learning_controls = LearningControls(
+            train=lambda: self._request_new_batch(self.run_round_requested),
+            find=lambda: self._request_new_batch(self.find_examples_requested),
+            review=self.quick_review_requested.emit,
+            scan=self.scan_recordings_requested.emit,
+            parent=self,
+        )
+        self.run_round_button = self.learning_controls.train_button
+        self.quick_review_button = self.learning_controls.review_button
         self.round_status_value = QLabel()
         self.round_status_value.setWordWrap(True)
         self.round_progress_bar = QProgressBar()
@@ -154,11 +167,6 @@ class ActiveLearningView(QWidget):
         self.previous_candidate_button = QPushButton("Previous")
         self.next_candidate_button = QPushButton("Next")
         self.open_candidate_button = QPushButton("Open in Explorer")
-        self.quick_review_button = QPushButton("Review")
-        self.quick_review_button.setToolTip(
-            "Review spectrograms, play audio and label via P / N / S / Space"
-        )
-        self.quick_review_button.clicked.connect(self.quick_review_requested.emit)
         self.candidate_positive_button = QPushButton("Positive")
         self.candidate_negative_button = QPushButton("Negative")
         self.remove_candidate_label_button = QPushButton("Remove label")
@@ -308,15 +316,6 @@ class ActiveLearningView(QWidget):
         explorer_form.addRow("Human label:", self.explorer_label_value)
         training_layout.addLayout(explorer_form)
         training_layout.addLayout(label_buttons)
-        counts_row = QHBoxLayout()
-        counts_row.addWidget(QLabel("Positive labels:"))
-        counts_row.addWidget(self.positive_count_value)
-        counts_row.addSpacing(16)
-        counts_row.addWidget(QLabel("Negative labels:"))
-        counts_row.addWidget(self.negative_count_value)
-        counts_row.addStretch(1)
-        training_layout.addLayout(counts_row)
-        training_layout.addWidget(self.run_round_button)
         training_layout.addWidget(self.round_status_value)
         training_layout.addWidget(self.round_progress_bar)
 
@@ -328,7 +327,6 @@ class ActiveLearningView(QWidget):
         self.review_summary_value = QLabel("Train to find examples to review.")
         self.review_summary_value.setWordWrap(True)
         review_layout.addWidget(self.review_summary_value)
-        review_layout.addWidget(self.quick_review_button)
 
         manual_content = QWidget()
         manual_layout = QVBoxLayout(manual_content)
@@ -368,6 +366,9 @@ class ActiveLearningView(QWidget):
         layout.addWidget(setup_group)
         layout.addWidget(training_group)
         layout.addWidget(review_group)
+        layout.addWidget(self.learning_controls)
+        self.learning_dashboard = LearningDashboard(self)
+        layout.addWidget(self.learning_dashboard)
         layout.addWidget(self.error_value)
         layout.addStretch(1)
 
@@ -375,6 +376,31 @@ class ActiveLearningView(QWidget):
         # focus is on a classifier/pipeline selector elsewhere in this view.
         self._manual_shortcut_states = (False, False, False)
         self._update_manual_shortcuts()
+
+    def set_learning_context(self, *, busy, scan_blocker):
+        self._external_busy = busy
+        self._scan_blocker = scan_blocker
+        self.render_learning_controls()
+
+    def render_learning_controls(self):
+        model = self._learning_model
+        if model is None:
+            return
+        blocker = self._scan_blocker(model.selected_classifier_id)
+        state = learning_actions(model, busy=self._external_busy(),
+                                 saved=blocker is None, scan_blocker=blocker)
+        self.learning_controls.render(state, status='Working…' if model.round_running else '')
+
+    def _request_new_batch(self, signal):
+        model = self._learning_model
+        if model is not None and model.review_unreviewed_count:
+            if QMessageBox.question(self, "Replace review batch?",
+                    "There are unreviewed examples. Start a new batch?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+                return
+        if not self._external_busy():
+            signal.emit()
 
     @staticmethod
     def _make_disclosure(title: str, content: QWidget) -> QToolButton:
@@ -501,6 +527,8 @@ class ActiveLearningView(QWidget):
             model.selected_pipeline_name,
         )
 
+        self._learning_model = model
+        self.learning_dashboard.render(model)
         classifier = model.selected_classifier
         if classifier is None:
             self.bound_pipeline_value.setText("—")
@@ -589,11 +617,7 @@ class ActiveLearningView(QWidget):
             can_label and model.explorer_label is not None
         )
 
-        self.run_round_button.setEnabled(model.can_run_round)
-        self.run_round_button.setText(
-            "Training…" if model.round_running
-            else "Train / find examples"
-        )
+        self.render_learning_controls()
 
         has_candidate = model.current_candidate is not None and not model.round_running
         self.previous_candidate_button.setEnabled(
@@ -603,9 +627,6 @@ class ActiveLearningView(QWidget):
             not model.round_running and model.can_go_next_candidate
         )
         self.open_candidate_button.setEnabled(has_candidate)
-        self.quick_review_button.setEnabled(
-            bool(model.review_queue) and not model.round_running and model.is_ready
-        )
         self.candidate_positive_button.setEnabled(has_candidate)
         self.candidate_negative_button.setEnabled(has_candidate)
         self.remove_candidate_label_button.setEnabled(
@@ -669,9 +690,6 @@ class ActiveLearningView(QWidget):
         self.explorer_label_value.setText(text)
 
     def _render_learning_state(self, model: ActiveLearningModel):
-        self.positive_count_value.setText(str(model.positive_label_count))
-        self.negative_count_value.setText(str(model.negative_label_count))
-
         if model.selected_classifier is None:
             text = "Create or select a classifier first."
         elif model.round_running:

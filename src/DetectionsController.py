@@ -25,6 +25,7 @@ class DetectionsController(QObject):
     """Own browsing and background scan orchestration, not audio playback."""
 
     # The composition root validates the embedding space before navigating.
+    scan_availability_changed = Signal()
     open_detection_requested = Signal(object, object, bool)  # space, ref, explicit open
     label_detection_requested = Signal(str, object, object, object)
     label_detections_requested = Signal(str, object, object, object)
@@ -253,8 +254,13 @@ class DetectionsController(QObject):
                      if item.classifier_id == self.model.classifier_id), None)
 
     def _scan_blocker(self):
+        return self.scan_blocker_for(self.model.classifier_id)
+
+    def scan_blocker_for(self, classifier_id):
+        """Check an explicit classifier without changing the selected results."""
         active = self.active_learning_model
-        definition = self._scan_definition()
+        definition = next((item for item in active.classifier_definitions
+                           if item.classifier_id == classifier_id), None)
         if self.model.scanning or self._exporting:
             return "Wait for the current operation to finish."
         if active.round_running or active.status is ActiveLearningStatus.PREPARING:
@@ -283,6 +289,8 @@ class DetectionsController(QObject):
             and self._scan_cancel_event is not None
             and not self._scan_cancel_event.is_set()
         )
+
+        self.scan_availability_changed.emit()
 
     def _update_export_enabled(self):
         self.view.set_export_state(

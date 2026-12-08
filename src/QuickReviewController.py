@@ -5,6 +5,7 @@ from functools import partial
 from PySide6.QtCore import QObject, Slot
 
 from src.LatestJobRunner import LatestJobRunner
+from src.LearningActions import review_start_index
 from src.QuickReviewAudio import ReviewChunk, load_review_chunk
 
 
@@ -37,6 +38,7 @@ class QuickReviewController(QObject):
         self.view.skip_requested.connect(self.skip)
         self.view.back_requested.connect(self.back)
         self.view.closed.connect(self._window_closed)
+        self.view.finish_requested.connect(self.view.close)
         self.active_learning.workspace_state_changed.connect(self.refresh)
         self.pipeline.explorer_activation_changed.connect(
             lambda: self.refresh(force=True)
@@ -44,15 +46,29 @@ class QuickReviewController(QObject):
 
     @Slot()
     def show(self):
+        model = self.active_learning.model
+        if not model.is_ready or model.round_running or not model.review_queue:
+            return
         self._detection = None
+        index = review_start_index(model)
+        if model.review_index != index:
+            model.review_index = index
+            self.active_learning.refresh_view()
         self.view.set_detection_mode(False)
+        self.view.finish_button.setText("Close review")
+        self.view.finish_button.show()
         self._show_window()
 
     def show_detection(self, space, ref):
         """Listen to a detection without modifying the active-learning queue."""
         self._detection = (space, ref)
         self.view.set_detection_mode(True)
+        self.view.finish_button.hide()
         self._show_window()
+
+    def show_training_example(self, space, ref):
+        self.show_detection(space, ref)
+        self.view.setWindowTitle("Training example audio")
 
     def _show_window(self):
         self.view.show()
@@ -67,6 +83,8 @@ class QuickReviewController(QObject):
             self._refresh_detection(force=force)
             return
         model = self.active_learning.model
+        self.view.set_review_progress(len(model.review_queue), model.review_positive_count,
+                                      model.review_negative_count, model.review_skipped_count)
         self.view.set_back_enabled(
             model.is_ready and not model.round_running
             and model.can_go_previous_candidate
@@ -232,9 +250,8 @@ class QuickReviewController(QObject):
     @Slot()
     def skip(self):
         if self._detection is None and self.view.isVisible():
-            # Unlike merely stepping past an already-labelled queue entry,
-            # Quick Review Skip means "leave this example unlabelled".
-            self.active_learning.skip_current_candidate_as_unlabelled()
+            # Skipping never deletes a previously saved training label.
+            self.active_learning.skip_current_candidate()
 
     @Slot()
     def back(self):

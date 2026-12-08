@@ -4,7 +4,7 @@ Each MVC view lives in a movable dock whose content scrolls independently
 when the user shrinks the main window or splits several workspaces.
 """
 
-from PySide6.QtCore import QPoint, Qt, QTimer
+from PySide6.QtCore import QPoint, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QGuiApplication
 from PySide6.QtWidgets import (
     QDockWidget,
@@ -145,6 +145,8 @@ class MainWindow(QMainWindow):
     The shell owns layout only. Explorer, pipeline, active-learning,
     detections, and terminal behaviour remains inside their existing MVC objects.
     """
+
+    guided_mode_changed = Signal(bool)
 
     def __init__(
         self,
@@ -332,6 +334,7 @@ class MainWindow(QMainWindow):
             self._guided_dock_visibility.clear()
         self.workspace_toolbar.setVisible(not enabled)
         self._sync_mode_actions()
+        self.guided_mode_changed.emit(enabled)
 
     def _place_detections_view(self, *, in_guided):
         """Transfer the same MVC widget, never its dock or controller."""

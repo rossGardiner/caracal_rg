@@ -24,6 +24,7 @@ from src.EmbeddingCorpus import EmbeddingRef, EmbeddingSpaceKey
 from src.EmbeddingCorpusLoader import EmbeddingCorpusLoader
 from src.EmbeddingsCreator import EmbeddingsCreator
 from src.LatestJobRunner import LatestJobRunner
+from src.LearningMetrics import LearningRound, with_current_review
 from src.ImportedPositiveExamples import import_audio, MAX_CLASSIFIER_BYTES, MAX_PROJECT_BYTES
 from src.PipelineDefinition import PipelineDefinition
 from src.PipelineFactory import PipelineFactory
@@ -108,6 +109,7 @@ class ActiveLearningController(QObject):
         self.view.label_negative_requested.connect(self.label_current_negative)
         self.view.remove_label_requested.connect(self.remove_current_label)
         self.view.run_round_requested.connect(self.run_round)
+        self.view.find_examples_requested.connect(self.find_examples)
         self.view.open_candidate_requested.connect(self.open_current_candidate)
         self.view.label_candidate_positive_requested.connect(
             self.label_current_candidate_positive
@@ -551,7 +553,7 @@ class ActiveLearningController(QObject):
         self.refresh_view()
 
     @Slot()
-    def run_round(self, *, find_examples=True):
+    def run_round(self, *, find_examples=True, train=True):
         if self.model.round_running:
             return
         if not self.model.is_ready:
@@ -569,6 +571,11 @@ class ActiveLearningController(QObject):
             return
 
         learner = self.model.learner
+        if not train and (not learner.classifier.is_fitted or
+                          (self.model.selected_classifier.weights_stale and self.model.positive_label_count)):
+            self.model.round_error = "Train the latest labels before finding examples."
+            self.refresh_view()
+            return
         self._round_request_id += 1
         request_id = self._round_request_id
         self._round_learner = learner
@@ -580,12 +587,18 @@ class ActiveLearningController(QObject):
             partial(
                 learner.run_round,
                 find_examples=find_examples,
+                train=train,
+                probe_refs=self.model.selected_classifier.learning_probes,
                 progress_callback=partial(
                     self.round_jobs.report_progress,
                     request_id,
                 ),
             ),
         )
+
+    @Slot()
+    def find_examples(self):
+        self.run_round(train=False)
 
     @Slot()
     def open_current_candidate(self):
@@ -728,21 +741,22 @@ class ActiveLearningController(QObject):
             return
 
         try:
-            # A score-only round must not change the fitted state or mark
-            # previously stale weights as trained on the new labels.
+            # Score-only batches have review history but do not count as training.
+            definition = self.model.selected_classifier.with_labels_from(self.model.learner)
             if result.training is not None:
-                self._persist_runtime_labels()
-                definition = self.model.selected_classifier
                 state = self.model.learner.classifier.export_state()
-                if definition is not None and state is not None:
-                    self.classifier_store.save_model_state(
-                        definition.classifier_id, state,
-                    )
-                    updated = replace(definition, weights_stale=False)
-                    replacements = tuple(updated if item.classifier_id == updated.classifier_id else item
-                                         for item in self.model.classifier_definitions)
-                    self.classifier_store.save(replacements)
-                    self.model.replace_classifier(updated)
+                if state is None:
+                    raise RuntimeError("Training returned no fitted state")
+                self.classifier_store.save_model_state(definition.classifier_id, state)
+                definition = replace(definition, weights_stale=False)
+            updated = replace(definition,
+                              learning_history=definition.learning_history + (LearningRound.from_result(definition, result),),
+                              learning_probes=result.probe_refs,
+                              learning_label_edits=0 if result.training is not None else definition.learning_label_edits)
+            replacements = tuple(updated if item.classifier_id == updated.classifier_id else item
+                                 for item in self.model.classifier_definitions)
+            self.classifier_store.save(replacements)
+            self.model.replace_classifier(updated)
         except (OSError, TypeError, ValueError, RuntimeError) as exc:
             self.model.set_round_failed(
                 f"Round completed, but classifier could not be saved: {exc}"
@@ -921,9 +935,11 @@ class ActiveLearningController(QObject):
             return
 
         updated = definition.with_labels_from(learner)
+        if updated.labels != definition.labels:
+            updated = replace(updated, weights_stale=self.classifier_store.has_model_state(updated.classifier_id))
+        updated = with_current_review(updated, self.model)
         if updated == definition:
             return
-        updated = replace(updated, weights_stale=self.classifier_store.has_model_state(updated.classifier_id))
         replacements = tuple(updated if item.classifier_id == updated.classifier_id else item
                              for item in self.model.classifier_definitions)
         self.classifier_store.save(replacements)
@@ -1083,6 +1099,19 @@ class ActiveLearningController(QObject):
         self.model.round_running = False
 
     def refresh_view(self):
+        # Skips and detection-side edits also change review dispositions.
+        # Navigation/progress heartbeats are no-ops when counts are unchanged.
+        definition = self.model.selected_classifier
+        if definition is not None:
+            updated = with_current_review(definition, self.model)
+            if updated != definition:
+                try:
+                    replacements = tuple(updated if item.classifier_id == updated.classifier_id else item
+                                         for item in self.model.classifier_definitions)
+                    self.classifier_store.save(replacements)
+                    self.model.replace_classifier(updated)
+                except (OSError, TypeError, ValueError) as exc:
+                    self.model.round_error = f"Could not save review statistics: {exc}"
         self.view.render(self.model)
         self.workspace_state_changed.emit()
 

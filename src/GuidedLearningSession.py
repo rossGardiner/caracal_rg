@@ -1,75 +1,36 @@
-"""UI-independent orchestration for one guided active-learning session.
-
-Human labels remain owned by ActiveLearningController. This only decides when
-to prepare, train, review or finish; it never starts a worker itself.
-"""
+"""UI-independent orchestration of one explicitly requested learning action."""
 
 
 class GuidedLearningSession:
-    def __init__(self, classifier_id):
+    def __init__(self, classifier_id, *, train=True):
         self.classifier_id = classifier_id
+        self.train = train
         self.phase = 'preparing'
-        self.finish_requested = False
-        self.review_labels = ()
         self.message = ''
 
-    def finish(self):
-        self.finish_requested = True
-
     def abort(self, message):
-        return self._stop(message)
-
-    def _stop(self, message):
         self.phase = 'finished'
         self.message = message
         return 'finish'
-
-    def _train(self, *, final=False):
-        self.phase = 'final' if final else 'training'
-        return 'train'
 
     def advance(self, model):
         if self.phase == 'finished':
             return None
         if model.selected_classifier_id != self.classifier_id:
-            return self._stop('Classifier selection changed. Learning stopped.')
+            return self.abort('Classifier selection changed.')
         if model.round_error or model.error:
-            return self._stop(model.round_error or model.error)
+            return self.abort(model.round_error or model.error)
         if model.round_running or model.status.name == 'PREPARING':
             return None
         if not model.is_ready:
-            return self._stop('Could not prepare this classifier.')
-        definition = model.selected_classifier
+            return self.abort('Could not prepare this classifier.')
         if self.phase == 'preparing':
-            if self.finish_requested:
-                return self._stop('Learning stopped.')
-            if not model.can_run_round:
-                return self._stop('Add positive audio or a fitted model before training.')
-            return self._train()
-        if self.phase in ('training', 'final'):
-            if model.last_round_result is None:
-                return self._stop('Learning round did not complete.')
-            if self.finish_requested or self.phase == 'final' or not model.review_queue:
-                return self._completed(definition)
-            self.review_labels = definition.labels
-            self.phase = 'reviewing'
-            return 'review'
-        if self.phase == 'reviewing':
-            if not self.finish_requested and model.current_candidate is not None:
-                return None
-            changed = definition.labels != self.review_labels
-            if self.finish_requested:
-                # A partial review must be fitted before detections can use it.
-                if definition.weights_stale and model.positive_label_count and model.can_run_round:
-                    return self._train(final=True)
-                return self._completed(definition)
-            if changed and model.can_run_round:
-                return self._train()
-            # All skipped, or no new labels: don't rescore the same queue forever.
-            return self._completed(definition)
-        return None
-
-    def _completed(self, definition):
-        if definition.weights_stale:
-            return self._stop('Learning paused: label a positive example before the updated classifier can be used for detections.')
-        return self._stop('Learning complete. Your classifier is ready to scan.')
+            if self.train and not model.positive_label_count:
+                return self.abort('Add positive examples before training.')
+            if not self.train and not model.learner.classifier.is_fitted:
+                return self.abort('Train the classifier before finding examples.')
+            self.phase = 'running'
+            return 'train' if self.train else 'find'
+        if model.last_round_result is None:
+            return self.abort('Learning round did not complete.')
+        return self.abort('Review batch ready.' if model.review_queue else 'No review candidates found.')

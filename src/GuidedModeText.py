@@ -2,7 +2,7 @@
 
 # Batch A — navigation.
 WORKFLOW = "Analysis workflow"
-STEP_NAMES = ("Select recordings", "Prepare recordings", "Train classifier", "Find detections")
+STEP_NAMES = ("Select recordings", "Prepare recordings", "Active learning", "Find detections")
 BACK = "Back"
 STEP_PROGRESS = "Step {current} of {total}"
 

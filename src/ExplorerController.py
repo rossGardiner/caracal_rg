@@ -84,6 +84,7 @@ class ExplorerController(QObject):
         )
 
         self._is_shutdown = False
+        self._browsing_enabled = True
 
         self._browsing_request_id = 0
         self._processed_spectrogram_request_id = 0
@@ -342,6 +343,7 @@ class ExplorerController(QObject):
         self._clear_processed_audio()
         self.view.clear_recording_embeddings(
             f"Loading cached {self.model.embedding_name!r} embeddings..."
+            if self._browsing_enabled else "Explorer paused in Guided Mode"
         )
 
         if selected_packet_index is None:
@@ -375,6 +377,36 @@ class ExplorerController(QObject):
 
         self.recording_selected(packet_index)
 
+    @Slot(bool)
+    def set_guided_mode(self, enabled):
+        """Keep recording metadata available, but suspend legacy Explorer work.
+
+        Quick Review and Detections read their own requested audio chunks.
+        Neither needs the hidden Explorer's recording-wide embedding PCA.
+        """
+        browsing = not enabled
+        if self._is_shutdown or self._browsing_enabled == browsing:
+            return
+        self._browsing_enabled = browsing
+        if not browsing:
+            # Invalidate already queued results; a running worker can finish,
+            # but its result must not trigger more hidden GUI or inference work.
+            self._browsing_request_id += 1
+            self._embedding_cache_request_id += 1
+            self._interactive_embedding_request_id += 1
+            self.stop_browsing_playback_requested.emit()
+            self.model.browsing_buffers = []
+            self.model.interactive_embeddings_by_key.clear()
+            self._clear_processed_audio()
+            self.view.clear_recording_embeddings("Explorer paused in Guided Mode")
+            self.view.clear_browsing_spectrogram()
+            self.view.set_browsing_controls_enabled(False)
+        elif self.model.current_audio_packet is not None:
+            # Restore the selected recording/chunk only when Advanced Mode is
+            # explicitly opened, not on every review or detection navigation.
+            self._request_cached_embeddings()
+            self._request_selected_chunk()
+
     # ======================================================
     # Optional processed-pipeline observation
     # ======================================================
@@ -383,6 +415,8 @@ class ExplorerController(QObject):
     def update_processed_buffers(self, buffers):
         """Receive a processed batch from an optional GuiPipelineLink."""
 
+        if not self._browsing_enabled:
+            return
         buffers = list(buffers)
 
         if not buffers:
@@ -597,6 +631,7 @@ class ExplorerController(QObject):
 
         self.view.set_selected_embedding_status(
             "Selected chunk embedding: waiting for source audio..."
+            if self._browsing_enabled else "Explorer paused in Guided Mode"
         )
 
         self.model.set_recording_navigation(
@@ -664,7 +699,7 @@ class ExplorerController(QObject):
         self._request_selected_chunk()
 
     def _request_selected_chunk(self):
-        if self.model.current_audio_packet is None:
+        if not self._browsing_enabled or self.model.current_audio_packet is None:
             return
 
         self.stop_browsing_playback_requested.emit()
@@ -735,6 +770,8 @@ class ExplorerController(QObject):
     # ======================================================
 
     def _request_cached_embeddings(self):
+        if not self._browsing_enabled:
+            return
         recording_id = self.model.selected_recording_id
 
         self._embedding_cache_request_id += 1

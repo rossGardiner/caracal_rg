@@ -3,7 +3,7 @@
 from PySide6.QtCore import QByteArray, QBuffer, QIODevice, Qt, Signal
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtMultimedia import QAudio, QAudioFormat, QAudioSink, QMediaDevices
-from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QSlider, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QHBoxLayout, QLabel, QProgressBar, QPushButton, QSlider, QVBoxLayout, QWidget
 
 from src.Spectrogram import Spectrogram
 from src.PlaybackAudio import prepare_playback
@@ -25,7 +25,7 @@ class QuickReviewView(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent, Qt.WindowType.Window)
-        self.setWindowTitle("Active Learning — Quick Review")
+        self.setWindowTitle("Active Learning — Review sounds")
         self.resize(920, 530)
         self.setMinimumSize(580, 340)
 
@@ -50,13 +50,13 @@ class QuickReviewView(QWidget):
         self.volume_slider.valueChanged.connect(self._volume_changed)
 
         self.play_button = QPushButton("▶ Play / Stop  [Space]")
-        self.positive_button = QPushButton("✓ Positive  [P]")
-        self.negative_button = QPushButton("✗ Negative  [N]")
+        self.positive_button = QPushButton("✓ Target  [P]")
+        self.negative_button = QPushButton("✗ Other  [N]")
         self.skip_button = QPushButton("Skip  [S]")
         self.back_button = QPushButton("← Back  [B / ←]")
         self.back_button.setToolTip("Revisit the previous item without changing its label")
         self.skip_button.setToolTip(
-            "Leave this item unlabelled; clears a previous label when revisiting"
+            "Move on without changing an existing label"
         )
 
         self.play_button.clicked.connect(self.toggle_playback)
@@ -96,6 +96,9 @@ class QuickReviewView(QWidget):
 
         layout = QVBoxLayout(self)
         layout.addWidget(self.position_label)
+        self.review_progress = QProgressBar()
+        self.review_progress.hide()
+        layout.addWidget(self.review_progress)
         layout.addWidget(self.spectrogram, 1)
         layout.addWidget(self.status_label)
         volume_row = QHBoxLayout()
@@ -113,14 +116,21 @@ class QuickReviewView(QWidget):
     def set_detection_mode(self, enabled: bool):
         """Reuse the same player, but never expose training actions for detections."""
         self._detection_mode = bool(enabled)
+        self.review_progress.hide()
         self.setWindowTitle(
-            "Detection audio" if enabled else "Active Learning — Quick Review"
+            "Detection audio" if enabled else "Active Learning — Review sounds"
         )
         for button in (self.positive_button, self.negative_button,
                        self.skip_button, self.back_button):
             button.setVisible(not enabled)
         self.clear_chunk("Loading spectrogram and audio…", can_skip=False)
         self.set_back_enabled(False)
+
+    def set_review_progress(self, total, positive, negative, skipped):
+        self.review_progress.setVisible(bool(total) and not self._detection_mode)
+        self.review_progress.setRange(0, max(1, total))
+        self.review_progress.setValue(positive + negative + skipped)
+        self.review_progress.setFormat(f'%v / %m  ·  +{positive}  /  −{negative}  /  {skipped} skipped')
 
     def set_candidate_summary(self, text: str):
         self.position_label.setText(text)

@@ -17,6 +17,7 @@ from src.PipelineView import PipelineView
 class PipelineController(QObject):
     """Coordinate pipeline editing, execution, telemetry, and presentation."""
 
+    operation_state_changed = Signal()
     pipeline_activation_ready = Signal(str, object)
     explorer_activation_changed = Signal()
     pipeline_definitions_changed = Signal(object)
@@ -539,6 +540,7 @@ class PipelineController(QObject):
 
     def refresh_view(self):
         self.view.render(self.model)
+        self.operation_state_changed.emit()
 
     @Slot(str)
     def _on_prepared(self, pipeline_hash: str):
