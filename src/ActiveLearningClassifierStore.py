@@ -91,7 +91,7 @@ class ActiveLearningClassifierStore:
                 temporary_path.unlink()
 
     def load_model_state(self, classifier_id: str):
-        path = self._model_path(classifier_id)
+        path = self.model_path(classifier_id)
         if not path.exists():
             return None
         import torch
@@ -104,7 +104,7 @@ class ActiveLearningClassifierStore:
 
     def has_model_state(self, classifier_id: str) -> bool:
         """Check for persisted weights; the definition records whether they are stale."""
-        return self._model_path(classifier_id).is_file()
+        return self.model_path(classifier_id).is_file()
 
     def model_state_signature(self, classifier_id: str):
         """Cheap change token; only used to decide when to rehash saved weights.
@@ -113,13 +113,13 @@ class ActiveLearningClassifierStore:
         SHA-256 fingerprint of the saved state and classifier configuration.
         """
         try:
-            stat = self._model_path(classifier_id).stat()
+            stat = self.model_path(classifier_id).stat()
         except FileNotFoundError:
             return None
         return (stat.st_mtime_ns, stat.st_size)
 
     def save_model_state(self, classifier_id: str, state):
-        path = self._model_path(classifier_id)
+        path = self.model_path(classifier_id)
         path.parent.mkdir(parents=True, exist_ok=True)
         temporary_path = path.with_suffix(path.suffix + ".tmp")
         try:
@@ -132,11 +132,11 @@ class ActiveLearningClassifierStore:
                 temporary_path.unlink()
 
     def delete_model_state(self, classifier_id: str):
-        path = self._model_path(classifier_id)
+        path = self.model_path(classifier_id)
         if path.exists():
             path.unlink()
 
-    def _model_path(self, classifier_id: str):
+    def model_path(self, classifier_id: str):
         classifier_id = str(classifier_id).strip()
         if not classifier_id:
             raise ValueError("classifier_id cannot be empty")

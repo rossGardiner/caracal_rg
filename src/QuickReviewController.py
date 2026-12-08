@@ -208,6 +208,10 @@ class QuickReviewController(QObject):
         self._request_id += 1
         self._selection_key = None
 
+    @property
+    def background_jobs(self):
+        return (self.jobs,)
+
     def shutdown(self):
         self._reset_selection()
         self.view.stop_audio()

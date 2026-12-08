@@ -142,9 +142,6 @@ class ProjectWorkspace(QWidget):
         self._preview_audio = preview_audio
         self._learning = None
         self._learning_message = ''
-        self._learning_timer = QTimer(self)
-        self._learning_timer.setInterval(150)
-        self._learning_timer.timeout.connect(self._advance_learning)
         self._last_definition = None
         self._loaded_inputs = None
         self._restore_step = None
@@ -232,9 +229,21 @@ class ProjectWorkspace(QWidget):
         self.data_path.textChanged.connect(self._queue_setup_check)
         self.model_path.textChanged.connect(self._queue_setup_check)
 
-        self.timer = QTimer(self)
-        self.timer.setInterval(750)
-        self.timer.timeout.connect(self.refresh)
+        self._worker_pool = QThreadPool(self)
+        self._worker_pool.setMaxThreadCount(2)
+        self._refresh_timer = QTimer(self)
+        self._refresh_timer.setSingleShot(True)
+        self._refresh_timer.setInterval(0)
+        self._refresh_timer.timeout.connect(self._process_state_change)
+        self._progress_timer = QTimer(self)
+        self._progress_timer.setSingleShot(True)
+        self._progress_timer.setInterval(200)
+        self._progress_timer.timeout.connect(self.schedule_refresh)
+        self.pipeline.progress_changed.connect(self.schedule_progress_refresh)
+        self.active_learning.progress_changed.connect(self.schedule_progress_refresh)
+        self.pipeline.operation_state_changed.connect(self.schedule_refresh)
+        self.active_learning.workspace_state_changed.connect(self.schedule_refresh)
+        self.detections.scan_availability_changed.connect(self.schedule_refresh)
         self._load_configuration()
         self.go_to(0)
 
@@ -245,14 +254,40 @@ class ProjectWorkspace(QWidget):
             self._invalidate_coverage()
             self._queue_setup_check()
             self.refresh()
-            self.timer.start()
         else:
             self.shutdown_learning()
-            self.timer.stop()
+            self._refresh_timer.stop()
+            self._progress_timer.stop()
             self._setup_timer.stop()
             self._setup_pending = False
             self._setup_generation += 1
+            self._worker_pool.clear()
             self._invalidate_coverage()
+
+    @property
+    def is_alive(self):
+        return self._worker_pool.activeThreadCount() > 0
+
+    @property
+    def is_busy(self):
+        return self.pipeline.is_busy or self._analysis_busy() or self._learning is not None
+
+    @Slot()
+    def schedule_refresh(self):
+        if self._coverage_enabled and not self._refresh_timer.isActive():
+            self._refresh_timer.start()
+
+    @Slot()
+    def schedule_progress_refresh(self):
+        if self._coverage_enabled and not self._progress_timer.isActive():
+            self._progress_timer.start()
+
+    @Slot()
+    def _process_state_change(self):
+        if not self._coverage_enabled:
+            return
+        self._advance_learning()
+        self.refresh()
 
     def _page(self, heading, explanation):
         panel = QWidget(self)
@@ -490,7 +525,7 @@ class ProjectWorkspace(QWidget):
         worker = _SetupWorker(self._setup_generation, *self._setup_inputs())
         worker.signals.finished.connect(self._finish_setup_check, Qt.ConnectionType.QueuedConnection)
         self._setup_worker = worker
-        QThreadPool.globalInstance().start(worker)
+        self._worker_pool.start(worker)
 
     @Slot(int, object)
     def _finish_setup_check(self, generation, result):
@@ -543,7 +578,7 @@ class ProjectWorkspace(QWidget):
 
     def _refresh_inventory(self):
         if (not self._setup_committed() or self._analysis_busy() or not self._can_configure()
-                or self._coverage_pending or self.detections._exporting):
+                or self._coverage_pending):
             return
         self._request_coverage(
             self.pipeline.pipeline_definitions[PipelineController.GUIDED_PIPELINE_NAME],
@@ -570,14 +605,13 @@ class ProjectWorkspace(QWidget):
         worker.signals.finished.connect(self._coverage_finished, Qt.ConnectionType.QueuedConnection)
         worker.signals.progress.connect(self._coverage_advanced, Qt.ConnectionType.QueuedConnection)
         self._coverage_worker = worker
-        QThreadPool.globalInstance().start(worker)
+        self._worker_pool.start(worker)
 
     @Slot(int, object)
     def _coverage_advanced(self, generation, counts):
         if generation == self._coverage_generation:
             self._coverage_progress = counts
-            # The regular refresh timer renders this snapshot. Avoid triggering
-            # a full GUI refresh for each parsed syslog.
+            self.schedule_progress_refresh()
 
     @Slot(int, object)
     def _coverage_finished(self, generation, result):
@@ -605,9 +639,7 @@ class ProjectWorkspace(QWidget):
         print(f"Preparation UI: snapshot applied in {perf_counter() - started:.3f}s", flush=True)
 
     def _analysis_busy(self):
-        active = self.active_learning.model
-        return (active.round_running or active.status is ActiveLearningStatus.PREPARING
-                or self.detections.model.scanning or self.detections._exporting)
+        return self.active_learning.is_busy or self.detections.is_busy
 
     def _refresh_navigation(self):
         index = self.pages.currentIndex()
@@ -618,7 +650,7 @@ class ProjectWorkspace(QWidget):
         coverage = self._coverage_now()
         has_audio = coverage is not None and coverage.chunks > 0
         self.step_progress.setText(Text.STEP_PROGRESS.format(current=index + 1, total=self.pages.count()))
-        learning = self._learning is not None
+        learning = self._learning is not None or self._analysis_busy()
         self.back_button.setEnabled(index > 0 and not busy and not learning)
         self.next_button.setText(Text.CONTINUE_PREPARATION if index == 0 else
                                  (Text.STOP_AND_TRAIN if busy else Text.CONTINUE_TRAINING)
@@ -654,7 +686,7 @@ class ProjectWorkspace(QWidget):
         if index < 0 or index >= self.pages.count():
             return
         coverage = self._coverage_now()
-        if (self._learning is not None and index != self.pages.currentIndex()
+        if ((self._learning is not None or self._analysis_busy()) and index != self.pages.currentIndex()
                 or self.pipeline.model.status in _ACTIVE_RUN and index != self.pages.currentIndex()
                 or index > 0 and not self._setup_committed()
                 or index > 1 and (coverage is None or not coverage.chunks)):
@@ -666,6 +698,9 @@ class ProjectWorkspace(QWidget):
             classifier_id = self.active_learning.model.selected_classifier_id
             if classifier_id:
                 self.detections.select_classifier(classifier_id)
+        if index != self.pages.currentIndex() and self._review_view is not None:
+            self._review_view.hide()
+            self._review_view.stop_audio()
         self.pages.setCurrentIndex(index)
         self.refresh()
 
@@ -873,8 +908,7 @@ class ProjectWorkspace(QWidget):
     def _start_learning(self, *, train=True):
         model = self.active_learning.model
         if (self._learning is not None or self._analysis_busy() or model.selected_classifier is None
-                or self.pipeline.model.status in _ACTIVE_RUN
-                or self.detections._exporting):
+                or self.pipeline.is_busy):
             return
         name = model.bound_pipeline_name or PipelineController.GUIDED_PIPELINE_NAME
         if name not in self.pipeline.pipeline_definitions:
@@ -893,18 +927,17 @@ class ProjectWorkspace(QWidget):
         self._learning = GuidedLearningSession(model.selected_classifier_id, train=train)
         model.round_error = None
         model.error = None
+        # Defer advancing until preparation has been requested. State signals
+        # emitted during selection are coalesced by the event loop.
         if not model.is_ready:
             self.active_learning.select_pipeline(name)
             self.active_learning.prepare_selected_pipeline()
-        self._learning_timer.start()
-        self._advance_learning()
-        self.refresh()
+        self.schedule_refresh()
 
     def _open_review(self):
         model = self.active_learning.model
         if (self._learning is not None or self._analysis_busy() or not model.is_ready
-                or not model.review_queue or self.pipeline.model.status in _ACTIVE_RUN
-                or self.detections._exporting):
+                or not model.review_queue or self.pipeline.is_busy):
             return
         if self.recording_context is None or self.recording_context.space != model.embedding_space:
             QMessageBox.warning(self, "Audio unavailable", "The matching recording inventory is unavailable.")
@@ -927,8 +960,7 @@ class ProjectWorkspace(QWidget):
     def _can_manage_examples(self):
         return (self.active_learning.model.selected_classifier is not None
                 and self._learning is None and not self._analysis_busy()
-                and self.pipeline.model.status not in _ACTIVE_RUN
-                and not self.detections._exporting)
+                and not self.pipeline.is_busy)
 
     def _export_classifier(self):
         if self._can_manage_examples():
@@ -991,12 +1023,8 @@ class ProjectWorkspace(QWidget):
         elif action == 'finish':
             self._learning_message = session.message
             self._learning = None
-            self._learning_timer.stop()
-        if action is not None:
-            self.refresh()
 
     def shutdown_learning(self):
-        self._learning_timer.stop()
         self._learning = None
         if self._review_view is not None:
             self._review_view.hide()
@@ -1027,8 +1055,8 @@ class ProjectWorkspace(QWidget):
         label.show()
 
     def refresh(self):
-        """Render lightweight snapshots; never starts jobs or scans the filesystem."""
-        if self.pipeline is None:
+        """Render state and schedule coverage checks only when inputs change."""
+        if self.pipeline is None or not self._coverage_enabled:
             return
         self._sync_classifier_options()
         guided = self.pipeline.pipeline_definitions.get(PipelineController.GUIDED_PIPELINE_NAME)
@@ -1061,7 +1089,7 @@ class ProjectWorkspace(QWidget):
                                         and not self._coverage_pending and not complete)
         self.refresh_inventory_button.setEnabled(
             not busy and self._setup_committed() and not self._analysis_busy()
-            and not self._coverage_pending and not self.detections._exporting)
+            and not self._coverage_pending)
         self.embedding_start.setText(Text.RESUME_PROCESSING if has_audio else Text.START_PROCESSING)
         self.embedding_start.setVisible(not busy and not complete)
         self.embedding_stop.setVisible(busy and guided_run)
@@ -1130,15 +1158,14 @@ class ProjectWorkspace(QWidget):
         self.training_classifier.setEnabled(available)
         has_seed = selected is not None and (selected.positive_count > 0 or saved)
         name = active.bound_pipeline_name or PipelineController.GUIDED_PIPELINE_NAME
-        actions = learning_actions(active, busy=not available or self.detections._exporting,
+        actions = learning_actions(active, busy=not available,
                                    review_available=(self.recording_context is not None
                                                      and self.recording_context.space == active.embedding_space),
                                    can_prepare=name in self.pipeline.pipeline_definitions,
                                    saved=saved,
                                    scan_blocker=self.detections.scan_blocker_for(active.selected_classifier_id))
         self.learning_controls.render(actions, stale=bool(selected and selected.weights_stale),
-                                      fitted=bool(saved), can_navigate=available
-                                      and not self.detections._exporting)
+                                      fitted=bool(saved), can_navigate=available)
         self.classifier_settings_button.setEnabled(self._can_manage_examples())
         self.export_classifier_action.setEnabled(bool(fitted))
         self.learning_dashboard.set_management_enabled(self._can_manage_examples())

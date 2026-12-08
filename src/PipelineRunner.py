@@ -207,6 +207,11 @@ class PipelineRunner(QObject):
 
         return True
 
+    @property
+    def is_alive(self):
+        with self._lock:
+            return self._thread is not None and self._thread.is_alive()
+
     def shutdown(self):
         """Request termination without blocking the Qt shutdown path."""
 
@@ -318,7 +323,8 @@ class PipelineRunner(QObject):
                             _LOG.exception("Could not update embedding index; NPZ cache retained")
             with self._lock:
                 self._gate = None
-                self._thread = None
+                # Retain the thread reference until the next start. Session
+                # retirement must also wait for terminal signal emission.
                 self._pause_requested = False
                 self._stop_requested = False
             terminal.emit(*terminal_args)

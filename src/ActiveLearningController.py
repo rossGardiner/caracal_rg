@@ -57,6 +57,7 @@ class ActiveLearningController(QObject):
     audio playback.
     """
 
+    progress_changed = Signal()
     workspace_state_changed = Signal()  # selected/updated classifier info for Detections
 
     def __init__(
@@ -89,7 +90,7 @@ class ActiveLearningController(QObject):
 
         self.round_jobs = LatestJobRunner(
             name="active-learning-round-jobs",
-            parent=self,
+            parent=self, exclusive=True,
         )
         self.round_jobs.ready.connect(self._round_ready)
         self.round_jobs.failed.connect(self._round_failed)
@@ -554,7 +555,7 @@ class ActiveLearningController(QObject):
             return
 
         self.model.set_round_progress(progress)
-        self.refresh_view()
+        self.progress_changed.emit()
 
     @Slot(int, object)
     def _round_ready(self, request_id: int, result):
@@ -905,6 +906,17 @@ class ActiveLearningController(QObject):
                     self.model.round_error = f"Could not save review statistics: {exc}"
         self.workspace_state_changed.emit()
 
+    @property
+    def is_busy(self):
+        return self.model.status is ActiveLearningStatus.PREPARING or self.model.round_running
+
+    @property
+    def background_jobs(self):
+        return (self.prepare_jobs, self.round_jobs)
+
     def shutdown(self):
+        self._invalidate_pending_prepare()
+        self._invalidate_pending_round()
+        self.blockSignals(True)
         self.prepare_jobs.shutdown()
         self.round_jobs.shutdown()

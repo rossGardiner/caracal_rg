@@ -16,6 +16,7 @@ class PipelineController(QObject):
     """Coordinate preparation and optional pipeline definition editing."""
 
     operation_state_changed = Signal()
+    progress_changed = Signal()
     pipeline_definitions_changed = Signal(object)
 
     def __init__(
@@ -80,7 +81,7 @@ class PipelineController(QObject):
     def open_editor(self, parent):
         """The optional editor owns no runner; routine preparation is elsewhere."""
         from src.PipelineView import PipelineView
-        if self._run_is_active() or self.view is not None:
+        if self.is_busy or self.view is not None:
             return
         previous = self.model.selected_pipeline
         self.view = PipelineView(parent)
@@ -156,7 +157,7 @@ class PipelineController(QObject):
     def select_pipeline(self, name: str):
         """Record the selected pipeline definition while no run is active."""
 
-        if self._run_is_active():
+        if self.is_busy:
             return
 
         self.model.select_pipeline(name)
@@ -172,7 +173,7 @@ class PipelineController(QObject):
         alternative runtime, worker, cache, or stage implementation is created.
         Saving is atomic with respect to the controller's in-memory state.
         """
-        if self._run_is_active():
+        if self.is_busy:
             raise RuntimeError("Wait for the current pipeline operation to finish")
         data_root = str(data_root).strip()
         model_path = str(model_path).strip()
@@ -228,7 +229,7 @@ class PipelineController(QObject):
     def new_pipeline(self):
         """Create an editable pipeline from the application's default template."""
 
-        if self._run_is_active():
+        if self.is_busy:
             return
 
         suggested = self._unique_name("New pipeline")
@@ -250,7 +251,7 @@ class PipelineController(QObject):
     def duplicate_pipeline(self):
         """Create an editable copy of the currently selected pipeline."""
 
-        if self._run_is_active():
+        if self.is_busy:
             return
 
         source = self._selected_definition()
@@ -272,7 +273,7 @@ class PipelineController(QObject):
     def save_pipeline(self):
         """Persist the currently selected user pipeline definition."""
 
-        if self._run_is_active() or not self._selected_pipeline_is_editable():
+        if self.is_busy or not self._selected_pipeline_is_editable():
             return
 
         definition = self._selected_definition().copy()
@@ -303,7 +304,7 @@ class PipelineController(QObject):
     def delete_pipeline(self):
         """Delete the selected user pipeline from memory and persistence."""
 
-        if self._run_is_active() or not self._selected_pipeline_is_editable():
+        if self.is_busy or not self._selected_pipeline_is_editable():
             return
 
         name = self.model.selected_pipeline
@@ -333,7 +334,7 @@ class PipelineController(QObject):
     def add_stage(self, after_index: int):
         """Add a registered stage after the selected stage, or at the end."""
 
-        if self._run_is_active() or not self._selected_pipeline_is_editable():
+        if self.is_busy or not self._selected_pipeline_is_editable():
             return
 
         stage_type_id = self.view.choose_stage_type(
@@ -357,7 +358,7 @@ class PipelineController(QObject):
     def edit_stage(self, index: int):
         """Edit one stage using the parameter schema in the stage registry."""
 
-        if self._run_is_active() or not self._selected_pipeline_is_editable():
+        if self.is_busy or not self._selected_pipeline_is_editable():
             return
 
         definition = self._selected_definition()
@@ -395,7 +396,7 @@ class PipelineController(QObject):
     def remove_stage(self, index: int):
         """Remove the selected stage while keeping pipelines non-empty."""
 
-        if self._run_is_active() or not self._selected_pipeline_is_editable():
+        if self.is_busy or not self._selected_pipeline_is_editable():
             return
 
         definition = self._selected_definition()
@@ -420,7 +421,7 @@ class PipelineController(QObject):
     def start(self, *, incremental=False):
         """Start a fresh instance of the selected pipeline."""
 
-        if self._run_is_active():
+        if self.is_busy:
             return
 
         self._reset_run_state()
@@ -478,8 +479,19 @@ class PipelineController(QObject):
             self.model.status = PipelineRunStatus.STOPPING
             self.refresh_view()
 
+    @property
+    def background_jobs(self):
+        return (self.runner,)
+
+    def user_pipeline_snapshot(self):
+        return tuple(definition.copy() for name, definition in self.pipeline_definitions.items()
+                     if name not in self._builtin_pipeline_names)
+
     def shutdown(self):
         self.runner.shutdown()
+        # Already queued callbacks may still reach the retired controller, but
+        # no state notifications should reach an obsolete workspace.
+        self.blockSignals(True)
 
     def refresh_view(self):
         if self.view is not None:
@@ -522,7 +534,7 @@ class PipelineController(QObject):
         self.model.elapsed_seconds = elapsed_seconds
         self.model.chunks_per_second = chunks_per_second
         self.model.realtime_factor = realtime_factor
-        self.refresh_view()
+        self.progress_changed.emit()
 
     @Slot()
     def _on_finished(self):
@@ -576,7 +588,7 @@ class PipelineController(QObject):
         self.refresh_view()
 
     def _move_stage(self, source_index: int, target_index: int):
-        if self._run_is_active() or not self._selected_pipeline_is_editable():
+        if self.is_busy or not self._selected_pipeline_is_editable():
             return
 
         definition = self._selected_definition()
@@ -650,7 +662,8 @@ class PipelineController(QObject):
         self.model.error = message
         self.refresh_view()
 
-    def _run_is_active(self):
+    @property
+    def is_busy(self):
         return self.model.status in {
             PipelineRunStatus.STARTING,
             PipelineRunStatus.RUNNING,

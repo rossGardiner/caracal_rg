@@ -92,7 +92,7 @@ class DetectionsController(QObject):
         self.provenance_jobs = LatestJobRunner(name="detection-provenance", parent=self)
         self.provenance_jobs.ready.connect(self._provenance_ready)
         self.provenance_jobs.failed.connect(self._provenance_failed)
-        self.scan_jobs = LatestJobRunner(name="detection-scans", parent=self)
+        self.scan_jobs = LatestJobRunner(name="detection-scans", parent=self, exclusive=True)
         self.scan_jobs.ready.connect(self._scan_ready)
         self.scan_jobs.failed.connect(self._scan_failed)
         self.scan_jobs.progress.connect(self._scan_progress)
@@ -109,7 +109,7 @@ class DetectionsController(QObject):
         view.refresh_requested.connect(self.refresh_runs)
         view.generate_requested.connect(self.generate)
         view.cancel_requested.connect(self.cancel_scan)
-        self.export_jobs = LatestJobRunner(name="detection-csv-export", parent=self)
+        self.export_jobs = LatestJobRunner(name="detection-csv-export", parent=self, exclusive=True)
         self.export_jobs.ready.connect(self._export_ready)
         self.export_jobs.failed.connect(self._export_failed)
         self.export_jobs.progress.connect(self._export_progress)
@@ -1108,7 +1108,30 @@ class DetectionsController(QObject):
             if cancelled else f"CSV export failed: {message}"
         )
 
+    @property
+    def is_busy(self):
+        return self.model.scanning or self._exporting
+
+    @property
+    def grouping_preferred(self):
+        return self._grouping_preferred
+
+    @property
+    def background_jobs(self):
+        return (self.selection_jobs, self.grouping_jobs, self.provenance_jobs,
+                self.scan_jobs, self.export_jobs)
+
+    def restore_selection(self, refs, page):
+        self.model.selected_refs = set(refs)
+        self._show_selection_count()
+        if page:
+            self._load_page(page)
+
     def shutdown(self):
+        self._scan_request_id += 1
+        self._export_request_id += 1
+        self._provenance_request_id += 1
+        self.blockSignals(True)
         self._cancel_selection_request()
         self.selection_jobs.shutdown()
         self._cancel_grouping_request()
