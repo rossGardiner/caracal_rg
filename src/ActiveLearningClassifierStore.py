@@ -1,152 +1,152 @@
-"""Persistent store for named active-learning classifiers."""
+"""Application-wide classifier library: definitions and model revisions in SQLite.
 
+A model revision and its definition are committed together. Project archives
+reference classifier IDs; no project can overwrite the library on open.
+"""
+from contextlib import contextmanager
+from io import BytesIO
 import json
 import os
 from pathlib import Path
-from src.ApplicationIdentity import existing_or_default_path
+import sqlite3
+from uuid import uuid4
 
-
-from src.ActiveLearningClassifierDefinition import (
-    ActiveLearningClassifierDefinition,
-)
+from src.ApplicationIdentity import STORAGE_DIRECTORY
+from src.ActiveLearningClassifierDefinition import ActiveLearningClassifierDefinition
 
 
 class ActiveLearningClassifierStore:
-    """Persist classifier definitions and fitted PyTorch state separately.
-
-    JSON contains durable, inspectable metadata/configuration/human labels.
-    Small PyTorch state dictionaries live in per-classifier ``.pt`` files.
-    Survey embeddings remain in EmbeddingCache; small imported positive sets
-    are stored inline in their classifier definition.
-    """
-
-    FORMAT_VERSION = 1
-
     def __init__(self, path=None):
-        if path is None:
-            path = self.default_path()
-        self.path = Path(path).expanduser()
-        self.model_directory = self.path.parent / "classifier_models"
+        self.path = Path(path or self.default_path()).expanduser()
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._generation = None
+        self._definitions = ()
+        with self._database() as db:
+            db.executescript('''
+                CREATE TABLE IF NOT EXISTS library_state (id INTEGER PRIMARY KEY CHECK(id=1), generation INTEGER NOT NULL);
+                INSERT OR IGNORE INTO library_state VALUES (1, 0);
+                CREATE TABLE IF NOT EXISTS classifiers (
+                    id TEXT PRIMARY KEY, definition TEXT NOT NULL, revision TEXT);
+                CREATE TABLE IF NOT EXISTS revisions (
+                    id TEXT PRIMARY KEY, classifier_id TEXT NOT NULL REFERENCES classifiers(id) ON DELETE CASCADE,
+                    weights BLOB NOT NULL, metadata TEXT NOT NULL);
+            ''')
 
     @staticmethod
     def default_path():
-        config_home = os.environ.get("XDG_CONFIG_HOME")
-        if config_home:
-            root = Path(config_home).expanduser()
-        else:
-            root = Path.home() / ".config"
-        return existing_or_default_path(root, "active_learning_classifiers.json")
+        root = Path(os.environ.get('XDG_DATA_HOME') or Path.home() / '.local' / 'share')
+        return root / STORAGE_DIRECTORY / 'classifier-library.sqlite3'
+
+    @contextmanager
+    def _database(self):
+        db = sqlite3.connect(self.path, timeout=10)
+        try:
+            db.execute('PRAGMA foreign_keys=ON')
+            with db:
+                yield db
+        except sqlite3.Error as exc:
+            raise OSError(f'Classifier library: {exc}') from exc
+        finally:
+            db.close()
+
+    @staticmethod
+    def _version(db):
+        return db.execute('SELECT generation FROM library_state WHERE id=1').fetchone()[0]
 
     def load(self):
-        if not self.path.exists():
-            return ()
-
-        with self.path.open("r", encoding="utf-8") as handle:
-            payload = json.load(handle)
-
-        if not isinstance(payload, dict):
-            raise ValueError("Classifier definition file must contain an object")
-        if payload.get("version") != self.FORMAT_VERSION:
-            raise ValueError(
-                "Unsupported active-learning classifier format version: "
-                f"{payload.get('version')!r}"
-            )
-
-        raw_definitions = payload.get("classifiers", [])
-        if not isinstance(raw_definitions, list):
-            raise ValueError("'classifiers' must be a list")
-
-        definitions = tuple(
-            ActiveLearningClassifierDefinition.from_dict(item)
-            for item in raw_definitions
-        )
+        with self._database() as db:
+            db.execute('BEGIN')
+            generation = self._version(db)
+            definitions = tuple(ActiveLearningClassifierDefinition.from_dict(json.loads(row[0]))
+                                for row in db.execute('SELECT definition FROM classifiers ORDER BY rowid'))
         self._validate_unique(definitions)
+        self._generation = generation
+        self._definitions = definitions
         return definitions
 
-    def save(self, definitions):
-        definitions = tuple(definitions)
-        if not all(
-            isinstance(item, ActiveLearningClassifierDefinition)
-            for item in definitions
-        ):
-            raise TypeError(
-                "definitions must contain ActiveLearningClassifierDefinition objects"
-            )
-        self._validate_unique(definitions)
+    def assert_current(self):
+        """Reject stale sessions instead of overwriting another instance's work."""
+        with self._database() as db:
+            if self._generation != self._version(db):
+                raise OSError('The classifier library changed in another session. Reopen this project to refresh it.')
 
-        payload = {
-            "version": self.FORMAT_VERSION,
-            "classifiers": [item.to_dict() for item in definitions],
-        }
+    def save(self, definitions, *, clear_model_id=None):
+        self._commit(definitions, clear_model_id=clear_model_id)
 
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        temporary_path = self.path.with_suffix(self.path.suffix + ".tmp")
-        try:
-            with temporary_path.open("w", encoding="utf-8") as handle:
-                json.dump(payload, handle, indent=2)
-                handle.write("\n")
-            temporary_path.replace(self.path)
-        finally:
-            if temporary_path.exists():
-                temporary_path.unlink()
-
-    def load_model_state(self, classifier_id: str):
-        path = self.model_path(classifier_id)
-        if not path.exists():
-            return None
+    def commit_model(self, definitions, classifier_id, state, *, revision=None):
+        """Publish new weights and metadata in one transaction; preserve old revisions."""
         import torch
+        from src.ModelLibrary import validate_state, MAX_WEIGHTS
+        definitions = tuple(definitions)
+        item = next((item for item in definitions if item.classifier_id == classifier_id), None)
+        if item is None:
+            raise ValueError('Unknown classifier for new model revision')
+        # Validate shape and finiteness without stripping local training metrics.
+        validate_state(state, item.classifier_parameters.hidden_dimension)
+        data = BytesIO()
+        torch.save(state, data)
+        if data.tell() > MAX_WEIGHTS:
+            raise ValueError('Classifier weights exceed the library size limit')
+        from dataclasses import asdict
+        metadata = json.dumps({'pipeline_signature': item.pipeline_signature,
+                               'classifier_parameters': asdict(item.classifier_parameters),
+                               'name': item.name}, allow_nan=False)
+        self._commit(definitions, new_model=(classifier_id, revision or uuid4().hex, data.getvalue(), metadata))
 
-        return torch.load(
-            path,
-            map_location="cpu",
-            weights_only=True,
-        )
+    def _commit(self, definitions, *, new_model=None, clear_model_id=None):
+        definitions = tuple(definitions)
+        self._validate_unique(definitions)
+        # Encode before opening a write transaction.
+        previous = {item.classifier_id: item for item in self._definitions}
+        rows = [(item.classifier_id, json.dumps(item.to_dict(), allow_nan=False)) for item in definitions
+                if previous.get(item.classifier_id) != item]
+        ids = {item.classifier_id for item in definitions}
+        with self._database() as db:
+            db.execute('BEGIN IMMEDIATE')
+            version = self._version(db)
+            if self._generation != version and not (self._generation is None and version == 0):
+                raise OSError('The classifier library changed in another session. Reopen this project to refresh it.')
+            for old_id in previous.keys() - ids:
+                db.execute('DELETE FROM classifiers WHERE id=?', (old_id,))
+            db.executemany('''INSERT INTO classifiers(id, definition) VALUES (?, ?)
+                ON CONFLICT(id) DO UPDATE SET definition=excluded.definition''', rows)
+            if clear_model_id is not None:
+                db.execute('UPDATE classifiers SET revision=NULL WHERE id=?', (clear_model_id,))
+            if new_model is not None:
+                classifier_id, revision, weights, metadata = new_model
+                db.execute('INSERT INTO revisions VALUES (?, ?, ?, ?)', (revision, classifier_id, weights, metadata))
+                db.execute('UPDATE classifiers SET revision=? WHERE id=?', (revision, classifier_id))
+            db.execute('UPDATE library_state SET generation=generation+1 WHERE id=1')
+        self._generation = version + 1
+        self._definitions = definitions
 
-    def has_model_state(self, classifier_id: str) -> bool:
-        """Check for persisted weights; the definition records whether they are stale."""
-        return self.model_path(classifier_id).is_file()
+    def model_state_signature(self, classifier_id):
+        with self._database() as db:
+            row = db.execute('SELECT revision FROM classifiers WHERE id=?', (classifier_id,)).fetchone()
+        return row[0] if row else None
 
-    def model_state_signature(self, classifier_id: str):
-        """Cheap change token; only used to decide when to rehash saved weights.
+    def revision_ids(self, classifier_id):
+        with self._database() as db:
+            return tuple(row[0] for row in db.execute('SELECT id FROM revisions WHERE classifier_id=? ORDER BY rowid', (classifier_id,)))
 
-        This token is NOT a model identity. The worker computes the actual
-        SHA-256 fingerprint of the saved state and classifier configuration.
-        """
-        try:
-            stat = self.model_path(classifier_id).stat()
-        except FileNotFoundError:
-            return None
-        return (stat.st_mtime_ns, stat.st_size)
+    def has_model_state(self, classifier_id):
+        return self.model_state_signature(classifier_id) is not None
 
-    def save_model_state(self, classifier_id: str, state):
-        path = self.model_path(classifier_id)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        temporary_path = path.with_suffix(path.suffix + ".tmp")
-        try:
-            import torch
-
-            torch.save(state, temporary_path)
-            temporary_path.replace(path)
-        finally:
-            if temporary_path.exists():
-                temporary_path.unlink()
-
-    def delete_model_state(self, classifier_id: str):
-        path = self.model_path(classifier_id)
-        if path.exists():
-            path.unlink()
-
-    def model_path(self, classifier_id: str):
-        classifier_id = str(classifier_id).strip()
-        if not classifier_id:
-            raise ValueError("classifier_id cannot be empty")
-        return self.model_directory / f"{classifier_id}.pt"
+    def load_model_state(self, classifier_id):
+        import torch
+        with self._database() as db:
+            db.execute('BEGIN')
+            if self._generation != self._version(db):
+                raise OSError('The classifier library changed. Reopen the project to refresh it.')
+            row = db.execute('''SELECT weights FROM revisions JOIN classifiers
+                ON revisions.id=classifiers.revision WHERE classifiers.id=?''', (classifier_id,)).fetchone()
+        return torch.load(BytesIO(row[0]), map_location='cpu', weights_only=True) if row else None
 
     @staticmethod
     def _validate_unique(definitions):
-        ids = tuple(item.classifier_id for item in definitions)
-        names = tuple(item.name for item in definitions)
-        if len(set(ids)) != len(ids):
-            raise ValueError("Classifier IDs must be unique")
-        if len(set(names)) != len(names):
-            raise ValueError("Classifier names must be unique")
+        if not all(isinstance(item, ActiveLearningClassifierDefinition) for item in definitions):
+            raise TypeError('Expected classifier definitions')
+        if len({item.classifier_id for item in definitions}) != len(definitions):
+            raise ValueError('Classifier IDs must be unique')
+        if len({item.name for item in definitions}) != len(definitions):
+            raise ValueError('Classifier names must be unique')

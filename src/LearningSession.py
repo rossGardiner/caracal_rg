@@ -1,7 +1,7 @@
 """UI-independent orchestration of one explicitly requested learning action."""
 
 
-class GuidedLearningSession:
+class LearningSession:
     def __init__(self, classifier_id, *, train=True):
         self.classifier_id = classifier_id
         self.train = train

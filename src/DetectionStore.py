@@ -223,6 +223,11 @@ class DetectionStore:
             ).fetchone()
         return self._run_from_row(row) if row is not None else None
 
+    def classifier_ids(self):
+        """Historical results remain browsable even if their model was deleted."""
+        with self._connect() as connection:
+            return tuple(row[0] for row in connection.execute('SELECT DISTINCT classifier_id FROM detection_runs ORDER BY classifier_id'))
+
     def list_runs(self, *, classifier_id=None, limit=100, offset=0):
         limit, offset = self._page(limit, offset)
         query = "SELECT * FROM detection_runs"

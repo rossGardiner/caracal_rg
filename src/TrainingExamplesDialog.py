@@ -126,8 +126,8 @@ class TrainingExamplesDialog(QDialog):
         item, definition = self._selected(), self._definition()
         if item is None or definition is None:
             return
-        ok, message = self.controller.apply_detection_label(
-            self.classifier_id, item.ref, definition.embedding_space, label)
+        ok, message = self.controller.set_labels(
+            self.classifier_id, (item.ref,), definition.embedding_space, label)
         if not ok:
             QMessageBox.warning(self, 'Could not update label', message)
         self._refresh()

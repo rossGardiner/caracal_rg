@@ -1,8 +1,8 @@
 """Versioned, portable application project archives.
 
 A .audioproj file is a ZIP containing a readable project.json, a consistent
-SQLite snapshot, and any fitted classifier .pt files. External recordings,
-models, and embedding caches are intentionally *referenced*, not duplicated.
+SQLite snapshot. The global classifier library, recordings and embeddings
+are referenced, not duplicated.
 """
 
 from contextlib import closing
@@ -10,21 +10,20 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
-import re
 import shutil
 import sqlite3
 import tempfile
 from zipfile import ZIP_DEFLATED, ZipFile, BadZipFile
 
-from src.ActiveLearningClassifierDefinition import ActiveLearningClassifierDefinition
 from src.PipelineDefinition import PipelineDefinition
+from src.ReviewSession import decode_review_sessions
 from src.ApplicationIdentity import (
     PROJECT_EXTENSION, PROJECT_FORMAT,
 )
 
 
 class ProjectFile:
-    VERSION = 1
+    VERSION = 2
     EXTENSION = PROJECT_EXTENSION
     FORMAT = PROJECT_FORMAT
     OPEN_FILTER = f"Project files (*{EXTENSION});;All files (*)"
@@ -34,58 +33,39 @@ class ProjectFile:
     # Avoid extracting unexpected paths, and reject huge decompression bombs.
     MAX_MANIFEST_BYTES = 64 * 1024 * 1024
     MAX_ASSET_BYTES = 64 * 1024 * 1024 * 1024
-    MAX_MODEL_BYTES = 4 * 1024 * 1024 * 1024
-
-    @staticmethod
-    def _model_member(classifier_id):
-        if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", classifier_id):
-            raise ValueError("Invalid classifier ID for project model file")
-        return f"models/{classifier_id}.pt"
-
     @classmethod
     def _validate_manifest(cls, payload):
         if not isinstance(payload, dict) or payload.get("format") != cls.FORMAT:
             raise ValueError("Not a supported project file")
         if payload.get("version") != cls.VERSION:
             raise ValueError(f"Unsupported project version: {payload.get('version')!r}")
+        if "classifiers" in payload:
+            raise ValueError("Project cannot contain embedded classifier definitions")
         if not isinstance(payload.get("pipelines"), list):
             raise ValueError("Project pipelines must be a list")
-        if not isinstance(payload.get("classifiers"), list):
-            raise ValueError("Project classifiers must be a list")
         if not isinstance(payload.get("session"), dict):
             raise ValueError("Project session must be an object")
         pipelines = tuple(PipelineDefinition.from_dict(item) for item in payload["pipelines"])
-        classifiers = tuple(
-            ActiveLearningClassifierDefinition.from_dict(item)
-            for item in payload["classifiers"]
-        )
         if len({item.name for item in pipelines}) != len(pipelines):
             raise ValueError("Project pipeline names must be unique")
-        if len({item.classifier_id for item in classifiers}) != len(classifiers):
-            raise ValueError("Project classifier IDs must be unique")
-        if len({item.name for item in classifiers}) != len(classifiers):
-            raise ValueError("Project classifier names must be unique")
-        for classifier in classifiers:
-            cls._model_member(classifier.classifier_id)
-        return pipelines, classifiers
+        # A project is valid even if a classifier was deleted from the global library.
+        decode_review_sessions(payload["session"].get("review_sessions", ()))
+        return pipelines
 
     @classmethod
-    def save(cls, path, *, pipelines, classifiers, classifier_store,
-             detection_store, session):
+    def save(cls, path, *, pipelines, detection_store, session):
         """Write a complete, atomic project snapshot without modifying stores."""
         path = Path(path).expanduser().resolve()
         pipelines = tuple(pipelines)
-        classifiers = tuple(classifiers)
         payload = {
             "format": cls.FORMAT,
             "version": cls.VERSION,
             "saved_utc": datetime.now(timezone.utc).isoformat(),
             "external_files": (
-                "Audio recordings, pipeline model files and embedding caches "
-                "are referenced by their pipeline paths and are NOT bundled."
+                "Audio recordings, classifiers, pipeline model files and embedding caches "
+                "are referenced by IDs or paths and are NOT bundled."
             ),
             "pipelines": [item.to_dict() for item in pipelines],
-            "classifiers": [item.to_dict() for item in classifiers],
             "session": session,
         }
         cls._validate_manifest(payload)
@@ -118,11 +98,6 @@ class ProjectFile:
                              allowZip64=True) as archive:
                     archive.writestr(cls.MANIFEST, manifest)
                     archive.write(db_path, cls.DETECTIONS)
-                    for classifier in classifiers:
-                        member = cls._model_member(classifier.classifier_id)
-                        model_path = classifier_store.model_path(classifier.classifier_id)
-                        if model_path.is_file():
-                            archive.write(model_path, member)
             os.replace(temp_path, path)
         finally:
             temp_path.unlink(missing_ok=True)
@@ -147,16 +122,11 @@ class ProjectFile:
         if archive.getinfo(cls.MANIFEST).file_size > cls.MAX_MANIFEST_BYTES:
             raise ValueError("Project manifest is too large")
         payload = json.loads(archive.read(cls.MANIFEST))
-        _, classifiers = cls._validate_manifest(payload)
-        expected = {cls.MANIFEST, cls.DETECTIONS, "models/"}
-        expected.update(cls._model_member(item.classifier_id) for item in classifiers)
-        if not set(names) <= expected:
+        cls._validate_manifest(payload)
+        if set(names) != {cls.MANIFEST, cls.DETECTIONS}:
             raise ValueError("Project contains an unexpected file")
         if archive.getinfo(cls.DETECTIONS).file_size > cls.MAX_ASSET_BYTES:
             raise ValueError("Project detection database is too large")
-        for name in names:
-            if name.startswith("models/") and archive.getinfo(name).file_size > cls.MAX_MODEL_BYTES:
-                raise ValueError("Project classifier model is too large")
         return payload
 
     @classmethod
@@ -170,28 +140,13 @@ class ProjectFile:
         directory = Path(directory)
         directory.mkdir(parents=True, exist_ok=True)
         pipeline_path = directory / "pipelines.json"
-        classifier_path = directory / "classifiers.json"
-        model_dir = directory / "classifier_models"
-        model_dir.mkdir(parents=True, exist_ok=True)
         # Validate and extract the same open archive, not a second file that
         # could have been replaced between inspection and extraction.
         with ZipFile(path, "r") as archive:
             payload = cls._inspect_archive(archive)
-            # The pipeline and classifier stores retain their existing file format.
             pipeline_path.write_text(json.dumps({"version": 1, "pipelines": payload["pipelines"]}, indent=2) + "\n", encoding="utf-8")
-            classifier_path.write_text(json.dumps({"version": 1, "classifiers": payload["classifiers"]}, indent=2) + "\n", encoding="utf-8")
-            for item in archive.infolist():
-                if item.filename in (cls.MANIFEST, "models/"):
-                    continue
-                if item.filename == cls.DETECTIONS:
-                    destination = directory / cls.DETECTIONS
-                else:
-                    # inspect() already checked this is a model for a known ID.
-                    destination = model_dir / Path(item.filename).name
-                # Copy incrementally to avoid loading potentially huge SQLite
-                # databases or model tensors into memory.
-                with archive.open(item, "r") as source, destination.open("wb") as target:
-                    shutil.copyfileobj(source, target, length=1024 * 1024)
+            with archive.open(cls.DETECTIONS, "r") as source, (directory / cls.DETECTIONS).open("wb") as target:
+                shutil.copyfileobj(source, target, length=1024 * 1024)
         db_path = directory / cls.DETECTIONS
         with closing(sqlite3.connect(db_path)) as database:
             tables = {row[0] for row in database.execute("SELECT name FROM sqlite_master WHERE type='table'")}

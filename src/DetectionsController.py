@@ -2,6 +2,7 @@
 
 from functools import partial
 from threading import Event
+from types import SimpleNamespace
 
 from PySide6.QtCore import QObject, QSettings, Signal, Slot
 
@@ -34,7 +35,7 @@ class DetectionsController(QObject):
         self, *, model: DetectionsModel, view: DetectionsView,
         store: DetectionStore, active_learning_model, classifier_store,
         parent=None, grouping_preference=None, grouping_gap=None,
-        scan_corpus_job=None,
+        scan_corpus_job=None, scan_compatible=None,
     ):
         super().__init__(parent)
         self.model = model
@@ -43,8 +44,11 @@ class DetectionsController(QObject):
         self.active_learning_model = active_learning_model
         self.classifier_store = classifier_store
         self.scan_corpus_job = scan_corpus_job
+        self.scan_compatible = scan_compatible
         self.metadata = DetectionMetadata()
         self._available_classifiers = ()
+        self._classifier_choices = ()
+        self._historical_classifier_ids = self.store.classifier_ids()
         self._labels_version = None
         self._scan_request_id = 0
         self._scan_cancel_event = None
@@ -129,22 +133,31 @@ class DetectionsController(QObject):
     @Slot()
     def refresh_from_active_learning(self):
         """Update classifier names and scan readiness without resetting pages."""
+        if self.active_learning_model.library_import_running:
+            # The library may be waiting for a SQLite writer. Do not read it
+            # synchronously just to refresh an inactive detection workspace.
+            self._update_scan_enabled()
+            return
         definitions = tuple(self.active_learning_model.classifier_definitions)
-        signature = tuple((item.classifier_id, item.name) for item in definitions)
-        old_signature = tuple((item.classifier_id, item.name) for item in self._available_classifiers)
+        ids = {item.classifier_id for item in definitions}
+        choices = definitions + tuple(SimpleNamespace(classifier_id=cid, name=f'Unavailable classifier ({cid[:8]})')
+                                      for cid in self._historical_classifier_ids if cid not in ids)
+        signature = tuple((item.classifier_id, item.name) for item in choices)
+        old_signature = tuple((item.classifier_id, item.name) for item in self._classifier_choices)
         self._available_classifiers = definitions
+        self._classifier_choices = choices
         if signature != old_signature:
-            ids = {item.classifier_id for item in definitions}
-            if self.model.classifier_id not in ids:
+            choice_ids = {item.classifier_id for item in choices}
+            if self.model.classifier_id not in choice_ids:
                 self.model.classifier_id = (
                     self.active_learning_model.selected_classifier_id
-                    if self.active_learning_model.selected_classifier_id in ids
-                    else definitions[0].classifier_id if definitions else None
+                    if self.active_learning_model.selected_classifier_id in choice_ids
+                    else choices[0].classifier_id if choices else None
                 )
-                self.view.set_classifiers(definitions, self.model.classifier_id)
+                self.view.set_classifiers(choices, self.model.classifier_id)
                 self.refresh_runs()
             else:
-                self.view.set_classifiers(definitions, self.model.classifier_id)
+                self.view.set_classifiers(choices, self.model.classifier_id)
         self._refresh_labels()
         self._refresh_model_provenance()
         self._update_scan_enabled()
@@ -263,6 +276,8 @@ class DetectionsController(QObject):
                            if item.classifier_id == classifier_id), None)
         if self.model.scanning or self._exporting:
             return "Wait for the current operation to finish."
+        if active.library_import_running:
+            return "Wait for classifier import to finish."
         if active.round_running or active.status is ActiveLearningStatus.PREPARING:
             return "Wait for classifier preparation or training to finish."
         if definition is None:
@@ -270,13 +285,9 @@ class DetectionsController(QObject):
         if (definition.weights_stale or
                 not self.classifier_store.has_model_state(definition.classifier_id)):
             return "Train this classifier before scanning."
-        if (active.is_ready and active.selected_classifier_id == definition.classifier_id
-                and active.learner.classifier.is_fitted):
+        if self.scan_corpus_job is not None and self.scan_compatible is not None and self.scan_compatible(definition):
             return None
-        if (self.scan_corpus_job is not None and definition.embedding_space is not None
-                and definition.pipeline_name in active.available_pipelines):
-            return None
-        return "The classifier's bound pipeline is unavailable. Prepare it before scanning."
+        return "Prepare recordings with the classifier's required embedding pipeline."
 
     def _update_scan_enabled(self):
         blocker = self._scan_blocker()
@@ -307,7 +318,7 @@ class DetectionsController(QObject):
         if classifier_id == self.model.classifier_id:
             return
         self.model.classifier_id = classifier_id or None
-        self.view.set_classifiers(self._available_classifiers, self.model.classifier_id)
+        self.view.set_classifiers(self._classifier_choices, self.model.classifier_id)
         self._refresh_labels()
         self._refresh_model_provenance()
         self.refresh_runs()
@@ -868,6 +879,7 @@ class DetectionsController(QObject):
         grid = context.grid if context is not None else None
         old_space, old_grid = self.metadata.space, self.metadata.grid
         self.metadata.set_context(context)
+        self._update_scan_enabled()
         if self.model.run is None:
             return
         if self._grouping_preferred and (
@@ -897,15 +909,10 @@ class DetectionsController(QObject):
         definition = self._scan_definition()
         classifier_id = definition.classifier_id
         parameters = definition.classifier_parameters
-        expected_space = definition.embedding_space
         try:
-            if active.is_ready and active.selected_classifier_id == classifier_id:
-                corpus = active.corpus
-                if corpus.space != active.embedding_space:
-                    raise ValueError("Prepared corpus does not match the classifier embedding space.")
-                corpus_job = lambda: corpus
-            else:
-                corpus_job = self.scan_corpus_job(definition)
+            # Always resolve the current project pipeline, not the training
+            # directory attached to the global classifier.
+            corpus_job = self.scan_corpus_job(definition)
         except Exception as exc:
             self.view.show_status(f"Could not prepare scan: {exc}")
             return
@@ -924,8 +931,6 @@ class DetectionsController(QObject):
 
         def job():
             corpus = corpus_job()
-            if expected_space is not None and corpus.space != expected_space:
-                raise ValueError("Scan corpus does not match the classifier embedding space.")
             saved_state = classifier_store.load_model_state(classifier_id)
             if saved_state is None:
                 raise RuntimeError("No saved fitted model. Run an Active Learning round after your latest label changes.")
@@ -980,6 +985,7 @@ class DetectionsController(QObject):
         self._scan_cancel_event = None
         self._update_scan_enabled()
         self._update_export_enabled()
+        self._historical_classifier_ids = self.store.classifier_ids()
         if run.classifier_id == self.model.classifier_id:
             self.refresh_runs(preferred_id=run.run_id)
         else:

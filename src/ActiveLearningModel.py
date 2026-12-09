@@ -1,23 +1,24 @@
 """Application state for the Active Learning tab."""
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 
 from src.ActiveLearner import (
     ActiveLearner,
     ActiveLearningProgress,
     ActiveLearningRoundResult,
-    BinaryLabel,
-    ReviewCandidate,
 )
 from src.ActiveLearningClassifierDefinition import (
     ActiveLearningClassifierDefinition,
 )
 from src.EmbeddingCorpus import (
     EmbeddingCorpus,
-    EmbeddingRef,
     EmbeddingSpaceKey,
 )
+
+
+from src.ReviewSession import ReviewSession, decode_review_sessions
+from src.LearningMetrics import total_review, ReviewCounts
 
 
 class ActiveLearningStatus(Enum):
@@ -51,15 +52,12 @@ class ActiveLearningModel:
     learner: ActiveLearner | None = None
     error: str | None = None
 
+    library_import_running: bool = False
     round_running: bool = False
     round_progress: ActiveLearningProgress | None = None
     round_error: str | None = None
-    review_queue: tuple[ReviewCandidate, ...] = field(default_factory=tuple)
-    review_index: int = 0
-    review_skipped_refs: set[EmbeddingRef] = field(default_factory=set)
+    review_sessions: dict[str, ReviewSession] = field(default_factory=dict)
     last_round_result: ActiveLearningRoundResult | None = None
-    # Explicit review decisions, unlike navigation or asynchronous restoration.
-    review_edit_revision: int = 0
 
     def __post_init__(self):
         self.set_available_pipelines(
@@ -91,22 +89,13 @@ class ActiveLearningModel:
         )
 
     @property
-    def can_run_round(self):
-        return (self.is_ready and not self.round_running and
-                (self.positive_label_count > 0 or self.learner.classifier.is_fitted))
-
-    @property
     def positive_label_count(self):
-        if self.learner is not None:
-            return self.learner.positive_count
         if self.selected_classifier is not None:
             return self.selected_classifier.positive_count
         return 0
 
     @property
     def negative_label_count(self):
-        if self.learner is not None:
-            return len(self.learner.negative_refs)
         if self.selected_classifier is not None:
             return self.selected_classifier.negative_count
         return 0
@@ -132,10 +121,31 @@ class ActiveLearningModel:
         return classifier is not None and classifier.embedding_space is not None
 
     @property
+    def review_session(self):
+        session = self.review_sessions.get(self.selected_classifier_id)
+        return session if session is not None and session.matches(self.selected_classifier) else None
+
+    @property
+    def review_queue(self):
+        session = self.review_session
+        return session.queue if session else ()
+
+    @property
+    def review_index(self):
+        session = self.review_session
+        return session.index if session else 0
+
+    @property
+    def review_skipped_refs(self):
+        session = self.review_session
+        return session.skipped if session else frozenset()
+
+    @property
     def current_candidate(self):
-        if not 0 <= self.review_index < len(self.review_queue):
-            return None
-        return self.review_queue[self.review_index]
+        session = self.review_session
+        if session and session.index < len(session.queue):
+            return session.queue[session.index]
+        return None
 
     @property
     def review_position(self):
@@ -146,56 +156,22 @@ class ActiveLearningModel:
     @property
     def current_candidate_label(self):
         candidate = self.current_candidate
-        if candidate is None or self.learner is None:
-            return None
-        return self.learner.label_for(candidate.ref)
+        return self.selected_classifier.label_for(candidate.ref) if candidate else None
 
     @property
     def current_candidate_is_skipped(self):
         candidate = self.current_candidate
-        return (
-            candidate is not None
-            and candidate.ref in self.review_skipped_refs
-            and self.current_candidate_label is None
-        )
+        return (candidate is not None and candidate.ref in self.review_skipped_refs
+                and self.current_candidate_label is None)
 
     @property
-    def review_positive_count(self):
-        if self.learner is None:
-            return 0
-        return sum(
-            self.learner.label_for(candidate.ref) is BinaryLabel.POSITIVE
-            for candidate in self.review_queue
-        )
-
-    @property
-    def review_negative_count(self):
-        if self.learner is None:
-            return 0
-        return sum(
-            self.learner.label_for(candidate.ref) is BinaryLabel.NEGATIVE
-            for candidate in self.review_queue
-        )
-
-    @property
-    def review_skipped_count(self):
-        if self.learner is None:
-            return 0
-        return sum(
-            candidate.ref in self.review_skipped_refs
-            and self.learner.label_for(candidate.ref) is None
-            for candidate in self.review_queue
-        )
+    def review_summary(self):
+        session = self.review_session
+        return total_review(session.counts(self.selected_classifier)) if session else ReviewCounts()
 
     @property
     def review_unreviewed_count(self):
-        if self.learner is None:
-            return len(self.review_queue)
-        return sum(
-            self.learner.label_for(candidate.ref) is None
-            and candidate.ref not in self.review_skipped_refs
-            for candidate in self.review_queue
-        )
+        return self.review_summary.remaining
 
     @property
     def can_go_previous_candidate(self):
@@ -204,6 +180,24 @@ class ActiveLearningModel:
     @property
     def can_go_next_candidate(self):
         return bool(self.review_queue) and self.review_index < len(self.review_queue)
+
+    def set_review_session(self, session):
+        definition = next((item for item in self.classifier_definitions
+                           if item.classifier_id == session.classifier_id), None)
+        if not session.matches(definition):
+            raise ValueError('Review session does not match classifier')
+        self.review_sessions[session.classifier_id] = session
+
+    def move_review(self, index):
+        session = self.review_session
+        if session is not None:
+            self.set_review_session(replace(session, index=max(0, min(index, len(session.queue)))))
+
+    def review_snapshot(self):
+        return [session.to_dict() for _, session in sorted(self.review_sessions.items())]
+
+    def restore_review_sessions(self, records, *, skip_missing=False):
+        self.review_sessions = decode_review_sessions(records, self.classifier_definitions, skip_missing=skip_missing)
 
     def set_available_pipelines(
         self,
@@ -303,6 +297,7 @@ class ActiveLearningModel:
             for item in self.classifier_definitions
             if item.classifier_id != classifier_id
         )
+        self.review_sessions.pop(classifier_id, None)
         if self.selected_classifier_id == classifier_id:
             self.clear_classifier_selection()
 
@@ -424,9 +419,6 @@ class ActiveLearningModel:
         self.round_running = True
         self.round_progress = None
         self.round_error = None
-        self.review_queue = ()
-        self.review_index = 0
-        self.review_skipped_refs.clear()
         self.last_round_result = None
 
     def set_round_progress(self, progress: ActiveLearningProgress):
@@ -444,63 +436,19 @@ class ActiveLearningModel:
         self.round_progress = None
         self.round_error = None
         self.last_round_result = result
-        self.review_queue = tuple(result.review_queue)
-        self.review_index = 0
-        self.review_skipped_refs.clear()
+        if result.review_queue:
+            self.set_review_session(ReviewSession.for_round(self.selected_classifier, result.review_queue))
+        else:
+            self.review_sessions.pop(self.selected_classifier_id, None)
 
     def set_round_failed(self, message: str):
         self.round_running = False
         self.round_progress = None
         self.round_error = str(message)
-        self.review_queue = ()
-        self.review_index = 0
-        self.review_skipped_refs.clear()
         self.last_round_result = None
 
     def clear_round_state(self):
         self.round_running = False
         self.round_progress = None
         self.round_error = None
-        self.review_queue = ()
-        self.review_index = 0
-        self.review_skipped_refs.clear()
         self.last_round_result = None
-
-    def advance_candidate(self):
-        """Move forward one queue position, including into the completed state."""
-
-        if self.current_candidate is not None:
-            self.review_index += 1
-
-    def previous_candidate(self):
-        """Move backward one position, including back from the completed state."""
-
-        if not self.review_queue or self.review_index <= 0:
-            return
-        self.review_index -= 1
-
-    def mark_candidate_labelled(self, ref: EmbeddingRef):
-        """Record that a queue item is no longer explicitly skipped."""
-
-        if not isinstance(ref, EmbeddingRef):
-            raise TypeError("ref must be an EmbeddingRef")
-        self.review_skipped_refs.discard(ref)
-
-    def mark_current_candidate_skipped(self):
-        """Mark the current unlabelled item skipped for this review round."""
-
-        candidate = self.current_candidate
-        if candidate is None:
-            return
-        if self.learner is not None and self.learner.label_for(candidate.ref) is None:
-            if candidate.ref not in self.review_skipped_refs:
-                self.review_skipped_refs.add(candidate.ref)
-                self.review_edit_revision += 1
-        self.advance_candidate()
-
-    def clear_review_disposition(self, ref: EmbeddingRef):
-        """Return one queue item to the unreviewed state for this round."""
-
-        if not isinstance(ref, EmbeddingRef):
-            raise TypeError("ref must be an EmbeddingRef")
-        self.review_skipped_refs.discard(ref)

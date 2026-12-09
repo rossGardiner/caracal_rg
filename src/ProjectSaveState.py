@@ -14,21 +14,15 @@ def _definitions(items, key):
 @dataclass(frozen=True)
 class ProjectSaveState:
     pipelines: str
-    classifiers: str
-    weights: tuple
+    selected_classifier: str | None
     detection_runs: tuple
-    review_edits: int
+    review_sessions: str
 
     @classmethod
-    def capture(cls, *, pipelines, classifiers, classifier_store,
-                detection_store, review_edits=0):
-        classifiers = tuple(classifiers)
+    def capture(cls, *, pipelines, detection_store, review_sessions=(), selected_classifier=None):
         return cls(
             _definitions(pipelines, lambda item: item.name),
-            _definitions(classifiers, lambda item: item.classifier_id),
-            tuple((item.classifier_id,
-                   classifier_store.model_state_signature(item.classifier_id))
-                  for item in sorted(classifiers, key=lambda item: item.classifier_id)),
+            selected_classifier,
             detection_store.project_run_signature(),
-            review_edits,
+            json.dumps(list(review_sessions), sort_keys=True),
         )

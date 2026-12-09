@@ -27,18 +27,24 @@ class CachedEmbeddingSource:
     def __init__(
         self,
         cache: EmbeddingCache,
+        *, recording_ids=None,
     ):
         if not isinstance(cache, EmbeddingCache):
             raise TypeError("cache must be an EmbeddingCache")
 
         self.cache = cache
+        self.recording_ids = None if recording_ids is None else frozenset(recording_ids)
 
     def estimate_count(self, space):
+        if self.recording_ids is not None:
+            return self.count(space)
         return self.cache.estimate_embedding_count(
             space.pipeline_hash, space.embedding_name,
         )
 
     def count(self, space):
+        if self.recording_ids is not None:
+            return sum(1 for _ in self.iter_refs(space))
         return self.cache.count_embeddings(space.pipeline_hash, space.embedding_name)
 
     def iter_refs(
@@ -52,6 +58,8 @@ class CachedEmbeddingSource:
             pipeline_hash=space.pipeline_hash,
             embedding_name=space.embedding_name,
         ):
+            if self.recording_ids is not None and identity["recording_id"] not in self.recording_ids:
+                continue
             yield EmbeddingRef(
                 recording_id=identity["recording_id"],
                 chunk_index=identity["chunk_index"],
@@ -136,6 +144,7 @@ class CachedEmbeddingSource:
         for embedding in self.cache.iter_embeddings(
             pipeline_hash=space.pipeline_hash,
             embedding_name=space.embedding_name,
+            recording_ids=self.recording_ids,
         ):
             ref = EmbeddingRef(
                 recording_id=embedding["recording_id"],
@@ -201,6 +210,8 @@ class CachedEmbeddingSource:
         space: EmbeddingSpaceKey,
         ref: EmbeddingRef,
     ):
+        if self.recording_ids is not None and ref.recording_id not in self.recording_ids:
+            raise FileNotFoundError(f"Training recording is no longer in this project: {ref.recording_id}")
         cached = self.cache.load(
             recording_id=ref.recording_id,
             chunk_index=ref.chunk_index,

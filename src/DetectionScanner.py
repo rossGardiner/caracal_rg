@@ -1,6 +1,6 @@
 """Explicit, bounded-memory detection scanning of an already fitted classifier."""
 
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 import hashlib
 import json
 
@@ -27,14 +27,14 @@ class DetectionScanCancelled(RuntimeError):
 def fingerprint_classifier_state(parameters, state):
     """Fingerprint saved weights without instantiating or fitting a network.
 
-    The hashing algorithm intentionally matches classifier_fingerprint from
-    Patches 1-3, so existing detection runs need no database migration.
+    Only architecture and fitted tensors affect inference; optimiser settings
+    and the device must not change a portable model identity.
     """
     if state is None:
         raise RuntimeError("Cannot fingerprint missing classifier weights")
     digest = hashlib.sha256()
     digest.update(
-        json.dumps(asdict(parameters), sort_keys=True).encode("utf-8")
+        json.dumps({"hidden_dimension": parameters.hidden_dimension}, sort_keys=True).encode("utf-8")
     )
     digest.update(str(state["embedding_dimension"]).encode("ascii"))
     for name, tensor in sorted(state["model_state"].items()):

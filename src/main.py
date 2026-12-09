@@ -1,7 +1,7 @@
 """Caracal application entry point.
 
 A single QMainWindow hosts Getting Started and successive project sessions.
-Every project has isolated stores and workers, retired safely on Close/Open.
+Projects own their workers and detections; classifiers are application-wide.
 """
 
 import argparse
@@ -167,7 +167,7 @@ def main():
         dialog = QMessageBox(window)
         dialog.setWindowTitle(title)
         dialog.setText("Save the current project before continuing?")
-        dialog.setInformativeText("Discard will lose changes not saved to a project file.")
+        dialog.setInformativeText("Discard loses unsaved project changes. Classifier changes are saved in the library immediately.")
         dialog.setStandardButtons(
             QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Discard |
             QMessageBox.StandardButton.Cancel

@@ -52,7 +52,7 @@ class ActiveLearningClassifierDefinition:
     """Persistent configuration and human labels for one binary detector.
 
     This object deliberately contains no corpus, PyTorch module, review queue,
-    cache object, or Qt state.  Those are runtime concerns.  The durable
+    cache object, or Qt state. Project-local review sessions are stored separately.  The durable
     binding is the ``EmbeddingSpaceKey``; ``pipeline_name`` is only the last
     pipeline definition used to resolve that space for the UI.
     """
@@ -71,8 +71,19 @@ class ActiveLearningClassifierDefinition:
     learning_history: tuple[LearningRound, ...] = ()
     learning_probes: ProbeRefs = ProbeRefs()
     learning_label_edits: int = 0
+    # Portable input identity is distinct from the local cache hash.
+    pipeline_signature: str | None = None
+    description: str = ""
+    author: str = ""
+    parent_model: str | None = None
+    parent_revision: str | None = None
 
     def __post_init__(self):
+        if self.pipeline_signature is not None:
+            from src.ModelLibrary import signature_key
+            import json
+            if signature_key(json.loads(self.pipeline_signature)) != self.pipeline_signature:
+                raise ValueError("Invalid portable pipeline signature")
         classifier_id = str(self.classifier_id).strip()
         name = str(self.name).strip()
         if not classifier_id:
@@ -138,12 +149,20 @@ class ActiveLearningClassifierDefinition:
         )
 
     @property
+    def human_positive_count(self):
+        return sum(item.label is BinaryLabel.POSITIVE for item in self.labels)
+
+    @property
+    def imported_count(self):
+        return sum(item.count for item in self.imported_examples)
+
+    @property
     def positive_count(self):
-        return sum(item.label is BinaryLabel.POSITIVE for item in self.labels) + sum(item.count for item in self.imported_examples)
+        return self.human_positive_count + self.imported_count
 
     @property
     def negative_count(self):
-        return sum(item.label is BinaryLabel.NEGATIVE for item in self.labels)
+        return len(self.labels) - self.human_positive_count
 
     def label_for(self, ref: EmbeddingRef):
         if not isinstance(ref, EmbeddingRef):
@@ -193,16 +212,7 @@ class ActiveLearningClassifierDefinition:
         Labels are training examples, not entries in the transient review queue.
         Passing None removes an existing label. Unchanged labels are a no-op.
         """
-        if not isinstance(ref, EmbeddingRef):
-            raise TypeError("ref must be an EmbeddingRef")
-        if label is not None and not isinstance(label, BinaryLabel):
-            raise TypeError("label must be BinaryLabel or None")
-        if self.label_for(ref) is label:
-            return self
-        remaining = [item for item in self.labels if item.ref != ref]
-        if label is not None:
-            remaining.append(LabelledEmbedding(ref=ref, label=label))
-        return replace(self, labels=tuple(remaining), learning_label_edits=self.learning_label_edits + 1)
+        return self.with_labels_bulk((ref,), label)
 
     def with_labels_bulk(self, refs, label: BinaryLabel | None):
         """Update many training examples in one immutable replacement.
@@ -232,22 +242,6 @@ class ActiveLearningClassifierDefinition:
             for ref, current in previous.items()
         ), learning_label_edits=self.learning_label_edits + changed)
 
-    def with_labels_from(self, learner):
-        """Return a copy containing the learner's current human labels."""
-
-        labelled = [
-            LabelledEmbedding(ref=ref, label=BinaryLabel.POSITIVE)
-            for ref in learner.positive_refs
-        ]
-        labelled.extend(
-            LabelledEmbedding(ref=ref, label=BinaryLabel.NEGATIVE)
-            for ref in learner.negative_refs
-        )
-        old = {item.ref: item.label for item in self.labels}
-        new = {item.ref: item.label for item in labelled}
-        changed = sum(old.get(ref) is not new.get(ref) for ref in old.keys() | new.keys())
-        return replace(self, labels=tuple(labelled), learning_label_edits=self.learning_label_edits + changed)
-
     def to_dict(self):
         space = None
         if self.embedding_space is not None:
@@ -271,6 +265,11 @@ class ActiveLearningClassifierDefinition:
             "learning_history": [row.to_dict() for row in self.learning_history],
             "learning_probes": self.learning_probes.to_dict(),
             "learning_label_edits": self.learning_label_edits,
+            "pipeline_signature": self.pipeline_signature,
+            "description": self.description,
+            "author": self.author,
+            "parent_model": self.parent_model,
+            "parent_revision": self.parent_revision,
         }
 
     @classmethod
@@ -316,6 +315,11 @@ class ActiveLearningClassifierDefinition:
                 learning_history=tuple(LearningRound.from_dict(row) for row in payload.get("learning_history", ())),
                 learning_probes=ProbeRefs.from_dict(payload.get("learning_probes", {})),
                 learning_label_edits=payload.get("learning_label_edits", 0),
+                pipeline_signature=payload.get("pipeline_signature"),
+                description=payload.get("description", ""),
+                author=payload.get("author", ""),
+                parent_model=payload.get("parent_model"),
+                parent_revision=payload.get("parent_revision"),
             )
         except (KeyError, TypeError, ValueError) as exc:
             raise ValueError("Invalid classifier definition") from exc

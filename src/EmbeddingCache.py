@@ -459,6 +459,7 @@ class EmbeddingCache:
         self,
         pipeline_hash,
         embedding_name,
+        *, recording_ids=None,
     ):
         """Yield every cached embedding in one compatible embedding space.
 
@@ -482,7 +483,7 @@ class EmbeddingCache:
             return
 
         for path in self._iter_space_embedding_paths(
-            space_directory
+            space_directory, recording_ids=recording_ids
         ):
             with np.load(
                 path,
@@ -504,6 +505,9 @@ class EmbeddingCache:
                 metadata = json.loads(
                     saved["metadata"].item()
                 )
+
+            if recording_ids is not None and recording_id not in recording_ids:
+                continue
 
             if stored_pipeline_hash != pipeline_hash:
                 raise ValueError(
@@ -552,8 +556,8 @@ class EmbeddingCache:
 
         return path.is_file()
     
-    @staticmethod
-    def _iter_space_embedding_paths(space_directory):
+    @classmethod
+    def _iter_space_embedding_paths(cls, space_directory, *, recording_ids=None):
         """Yield cache files deterministically without listing the whole corpus.
 
         Sorting every ``*/*.npz`` path at once creates a potentially enormous
@@ -563,10 +567,10 @@ class EmbeddingCache:
         one recording at a time. Hidden temporary archives are excluded.
         """
 
+        allowed = None if recording_ids is None else {cls._cache_hash_directory_name(item) for item in recording_ids}
         recording_directories = sorted(
-            path
-            for path in space_directory.iterdir()
-            if path.is_dir()
+            path for path in space_directory.iterdir()
+            if path.is_dir() and (allowed is None or path.name in allowed)
         )
         for recording_directory in recording_directories:
             yield from sorted(

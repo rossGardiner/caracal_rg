@@ -22,11 +22,12 @@ from src.ActiveLearningModel import ActiveLearningStatus
 from src.EmbeddingWorkPlanner import Coverage, canonical_links, inventory
 from src.PreparationProgressPlot import PreparationProgressPlot
 from src.TrainingProgress import StageClock, format_duration
-from src.GuidedLearningSession import GuidedLearningSession
+from src.LearningSession import LearningSession
 from src.LearningDashboard import LearningDashboard
 from src.LearningControls import LearningControls
 from src.LearningActions import learning_actions
 from src.RecordingContext import RecordingContext
+from src.ModelLibrary import pipeline_signature, signature_key
 
 
 _ACTIVE_RUN = {
@@ -95,7 +96,8 @@ class _CoverageWorker(QRunnable):
             started = perf_counter()
             self.signals.progress.emit(self.generation, "cache")
             result = inventory(pipeline, check=self._check, links=links, packets=packets)
-            context = RecordingContext.from_pipeline(links[1], links[6], packets)
+            context = RecordingContext.from_pipeline(links[1], links[6], packets,
+                signature=signature_key(pipeline_signature(self.definition, self.factory)))
             result = (result, context)
             print(f"Preparation embedding coverage: {perf_counter() - started:.3f}s", flush=True)
         except Exception:
@@ -243,6 +245,9 @@ class ProjectWorkspace(QWidget):
         self.active_learning.progress_changed.connect(self.schedule_progress_refresh)
         self.pipeline.operation_state_changed.connect(self.schedule_refresh)
         self.active_learning.workspace_state_changed.connect(self.schedule_refresh)
+        self.active_learning.import_finished.connect(self._classifier_import_finished)
+        self.active_learning.import_failed.connect(self._classifier_import_failed)
+        self.active_learning.review_changed.connect(self.schedule_refresh)
         self.detections.scan_availability_changed.connect(self.schedule_refresh)
         self._load_configuration()
         self.go_to(0)
@@ -418,22 +423,35 @@ class ProjectWorkspace(QWidget):
         layout.setContentsMargins(12, 8, 12, 12)
         layout.setSpacing(12)
         classifier_row = QHBoxLayout()
-        classifier_row.addWidget(QLabel("Classifier"))
+        classifier_row.addWidget(QLabel("Classifier library"))
         self.training_classifier = QComboBox()
         self.training_classifier.setObjectName("guided_training_classifier")
         self.training_classifier.currentIndexChanged.connect(self._select_training_classifier)
         classifier_row.addWidget(self.training_classifier, 1)
         self.new_classifier_button = _button("New classifier", self._new_classifier)
         classifier_row.addWidget(self.new_classifier_button)
+        self.import_classifier_button = QPushButton('Import…')
+        import_menu = QMenu(self.import_classifier_button)
+        import_menu.addAction('Classifier package…', self._import_classifier)
+        import_menu.addAction('Legacy model folder…', lambda: self._import_classifier(folder=True))
+        from src.ResourcePaths import resource_path
+        bundled = resource_path('assets/models/lion')
+        if bundled.is_dir():
+            import_menu.addAction('Bundled Lion classifier', lambda: self._import_classifier(source=bundled))
+        self.import_classifier_button.setMenu(import_menu)
+        classifier_row.addWidget(self.import_classifier_button)
         self.classifier_settings_button = QPushButton("Settings")
         classifier_menu = QMenu(self.classifier_settings_button)
-        classifier_menu.addAction("Classifier settings…", lambda: self._configure_classifier(False))
-        self.export_classifier_action = classifier_menu.addAction("Share classifier…", self._export_classifier)
-        classifier_menu.addAction("Delete classifier…", self._delete_classifier)
+        self.configure_classifier_action = classifier_menu.addAction("Classifier settings…", lambda: self._configure_classifier(False))
+        self.export_classifier_action = classifier_menu.addAction("Export classifier…", self._export_classifier)
+        self.refine_classifier_action = classifier_menu.addAction("Create training copy here…", self._refine_classifier)
+        classifier_menu.addAction("Delete from library…", self._delete_classifier)
         self.classifier_settings_button.setMenu(classifier_menu)
         classifier_row.addWidget(self.classifier_settings_button)
         layout.addLayout(classifier_row)
         self.training_status = _value()
+        self.refine_classifier_button = _button('Create training copy here', self._refine_classifier)
+        self.refine_classifier_button.hide()
         self.training_status.setStyleSheet("font-weight: 600;")
         self.learning_dashboard = LearningDashboard(browse=self._browse_examples,
                                                     imports=lambda: self._configure_classifier(True))
@@ -462,7 +480,7 @@ class ProjectWorkspace(QWidget):
         )
         self.train_button = self.learning_controls.train_button
         layout.addWidget(self.learning_controls)
-        for widget in (self.training_status, self.training_prepare_progress, self.training_prepare_timing,
+        for widget in (self.training_status, self.refine_classifier_button, self.training_prepare_progress, self.training_prepare_timing,
                        self.training_round, self.training_round_progress, self.training_round_timing):
             self.learning_controls.layout().addWidget(widget)
         layout.addWidget(self.learning_dashboard, 1)
@@ -857,6 +875,8 @@ class ProjectWorkspace(QWidget):
     def _select_training_classifier(self, index):
         classifier_id = self.training_classifier.itemData(index) if index >= 0 else None
         if classifier_id and self._learning is None:
+            if self._review_view is not None:
+                self._review_view.close()
             self._learning_message = ''
             self.active_learning.select_classifier(classifier_id)
             self.refresh()
@@ -865,50 +885,102 @@ class ProjectWorkspace(QWidget):
         if (self._learning is not None or self._analysis_busy() or not self._setup_committed()
                 or self.pipeline.model.status in _ACTIVE_RUN):
             return
-        from src.ImportedPositiveExamples import import_audio, MAX_CLASSIFIER_BYTES, MAX_PROJECT_BYTES
-        from src.ModelLibrary import ModelLibrary, pipeline_signature
+        from src.ImportedPositiveExamples import import_audio, MAX_CLASSIFIER_BYTES
         from src.NewClassifierDialog import NewClassifierDialog
         name = PipelineController.GUIDED_PIPELINE_NAME
         definition = self.pipeline.pipeline_definitions.get(name)
-        if definition is None:
+        if definition is None or self.recording_context is None:
             return
         controller = self.active_learning
         try:
-            library, signature, library_error = None, None, None
-            try:
-                library = ModelLibrary()
-                library.seed_bundled_models()
-                signature = pipeline_signature(definition, controller.pipeline_factory)
-            except Exception as exc:
-                library = None
-                library_error = str(exc)
             existing = controller.model.classifier_definitions
-            budget = min(MAX_CLASSIFIER_BYTES, MAX_PROJECT_BYTES - sum(
-                len(example.data) for item in existing for example in item.imported_examples))
             dialog = NewClassifierDialog(
-                library=library, signature=signature, library_error=library_error,
                 importer=partial(import_audio, controller.pipeline_factory, definition.copy(), None),
-                budget=budget, existing_names=tuple(item.name for item in existing), parent=self,
+                budget=MAX_CLASSIFIER_BYTES, existing_names=tuple(item.name for item in existing), parent=self,
             )
             if not dialog.exec():
                 return
             if (self._analysis_busy() or definition != self.pipeline.pipeline_definitions.get(name)
                     or existing != controller.model.classifier_definitions):
                 raise ValueError('The project changed while creating the classifier. Please try again.')
-            if dialog.model_directory is not None:
-                item = controller.add_shared_model(dialog.model_directory, name, name=dialog.result_name)
-            else:
-                item = controller.create_classifier_from_audio(dialog.result_name, name, dialog.imported_examples)
+            item = controller.create_classifier_from_audio(dialog.result_name, name, dialog.imported_examples)
             self.detections.select_classifier(item.classifier_id)
             self._learning_message = ''
         except Exception as exc:
             QMessageBox.warning(self, 'Could not create classifier', str(exc))
         self.refresh()
 
+    def _library_idle(self):
+        return self._learning is None and not self._analysis_busy() and not self.pipeline.is_busy
+
+    def _import_classifier(self, *, folder=False, source=None):
+        from src.ModelLibrary import FILTER
+        if not self._library_idle():
+            return
+        if source is None:
+            if folder:
+                source = QFileDialog.getExistingDirectory(self, 'Select legacy classifier folder')
+            else:
+                source, _ = QFileDialog.getOpenFileName(self, 'Import classifier', '', FILTER)
+        if not source:
+            return
+        # Recheck after a file dialog's nested event loop.
+        if not self._library_idle():
+            return
+        if self._review_view is not None:
+            self._review_view.close()
+        try:
+            self.active_learning.add_shared_model(source)
+            self._learning_message = ''
+        except Exception as exc:
+            QMessageBox.warning(self, 'Could not import classifier', str(exc))
+        self.refresh()
+
+    @Slot(str)
+    def _classifier_import_finished(self, classifier_id):
+        self.detections.select_classifier(classifier_id)
+        self._learning_message = ''
+        self.schedule_refresh()
+
+    @Slot(str)
+    def _classifier_import_failed(self, message):
+        self.schedule_refresh()
+        QMessageBox.warning(self, 'Could not import classifier', message)
+
+    def _refine_classifier(self):
+        if not self._library_idle():
+            return
+        try:
+            item = self.active_learning.create_refinement()
+            self.detections.select_classifier(item.classifier_id)
+            self._learning_message = ''
+        except Exception as exc:
+            QMessageBox.warning(self, 'Could not create training copy', str(exc))
+        self.refresh()
+
+    def _learning_action_state(self):
+        model = self.active_learning.model
+        selected = model.selected_classifier
+        coverage = self._coverage_now() if self._setup_committed() else None
+        available = bool(coverage is not None and coverage.chunks and not self.pipeline.is_busy
+                         and not self._analysis_busy() and self._learning is None)
+        saved = bool(selected and not model.library_import_running
+                     and self.active_learning.classifier_store.has_model_state(selected.classifier_id))
+        matching = self.active_learning.can_train_here(selected)
+        inference_matching = self.active_learning.can_infer_here(selected)
+        name = model.bound_pipeline_name or PipelineController.GUIDED_PIPELINE_NAME
+        actions = learning_actions(model, busy=not available,
+                                   compatible=matching, inference_compatible=inference_matching,
+                                   review_available=matching,
+                                   can_prepare=name in self.pipeline.pipeline_definitions,
+                                   saved=saved,
+                                   scan_blocker=self.detections.scan_blocker_for(model.selected_classifier_id))
+        return actions, available, saved, matching
+
     def _start_learning(self, *, train=True):
         model = self.active_learning.model
-        if (self._learning is not None or self._analysis_busy() or model.selected_classifier is None
-                or self.pipeline.is_busy):
+        actions, _, _, _ = self._learning_action_state()
+        if not (actions.train if train else actions.find):
             return
         name = model.bound_pipeline_name or PipelineController.GUIDED_PIPELINE_NAME
         if name not in self.pipeline.pipeline_definitions:
@@ -924,7 +996,7 @@ class ProjectWorkspace(QWidget):
             self._review_view.hide()
             self._review_view.stop_audio()
         self._learning_message = ''
-        self._learning = GuidedLearningSession(model.selected_classifier_id, train=train)
+        self._learning = LearningSession(model.selected_classifier_id, train=train)
         model.round_error = None
         model.error = None
         # Defer advancing until preparation has been requested. State signals
@@ -935,13 +1007,8 @@ class ProjectWorkspace(QWidget):
         self.schedule_refresh()
 
     def _open_review(self):
-        model = self.active_learning.model
-        if (self._learning is not None or self._analysis_busy() or not model.is_ready
-                or not model.review_queue or self.pipeline.is_busy):
-            return
-        if self.recording_context is None or self.recording_context.space != model.embedding_space:
-            QMessageBox.warning(self, "Audio unavailable", "The matching recording inventory is unavailable.")
-            self.refresh()
+        actions, _, _, _ = self._learning_action_state()
+        if not actions.review:
             return
         self._learning_message = ''
         self._quick_review()
@@ -958,16 +1025,14 @@ class ProjectWorkspace(QWidget):
         self.go_to(3)
 
     def _can_manage_examples(self):
-        return (self.active_learning.model.selected_classifier is not None
-                and self._learning is None and not self._analysis_busy()
-                and not self.pipeline.is_busy)
+        return self._library_idle() and self.active_learning.can_train_here(self.active_learning.model.selected_classifier)
 
     def _export_classifier(self):
-        if self._can_manage_examples():
+        if self._library_idle():
             self.active_learning.export_shared_classifier()
 
     def _delete_classifier(self):
-        if self._can_manage_examples():
+        if self._library_idle():
             if self._review_view is not None:
                 self._review_view.close()
             self.active_learning.delete_selected_classifier()
@@ -977,12 +1042,6 @@ class ProjectWorkspace(QWidget):
         if not self._can_manage_examples():
             return
         model = self.active_learning.model
-        if model.review_unreviewed_count and QMessageBox.question(
-                self, 'Change classifier settings?',
-                'Saving changed settings replaces the current review batch. Continue?',
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
-            return
         if self._review_view is not None:
             self._review_view.close()
         self._learning_message = ''
@@ -1150,30 +1209,35 @@ class ProjectWorkspace(QWidget):
 
         active = self.active_learning.model
         selected = active.selected_classifier
-        saved = selected is not None and self.active_learning.classifier_store.has_model_state(selected.classifier_id)
+        actions, available, saved, matching = self._learning_action_state()
         fitted = saved and not selected.weights_stale
         learning = self._learning is not None
-        available = not busy and has_audio and not self._analysis_busy() and not learning
         self.new_classifier_button.setEnabled(available)
-        self.training_classifier.setEnabled(available)
+        self.training_classifier.setEnabled(self._library_idle())
+        self.import_classifier_button.setEnabled(self._library_idle())
+        self.import_classifier_button.setText("Importing…" if active.library_import_running else "Import…")
         has_seed = selected is not None and (selected.positive_count > 0 or saved)
-        name = active.bound_pipeline_name or PipelineController.GUIDED_PIPELINE_NAME
-        actions = learning_actions(active, busy=not available,
-                                   review_available=(self.recording_context is not None
-                                                     and self.recording_context.space == active.embedding_space),
-                                   can_prepare=name in self.pipeline.pipeline_definitions,
-                                   saved=saved,
-                                   scan_blocker=self.detections.scan_blocker_for(active.selected_classifier_id))
         self.learning_controls.render(actions, stale=bool(selected and selected.weights_stale),
                                       fitted=bool(saved), can_navigate=available)
-        self.classifier_settings_button.setEnabled(self._can_manage_examples())
-        self.export_classifier_action.setEnabled(bool(fitted))
+        self.classifier_settings_button.setEnabled(bool(selected and self._library_idle()))
+        self.configure_classifier_action.setEnabled(self._can_manage_examples())
+        self.export_classifier_action.setEnabled(bool(fitted and selected.pipeline_signature))
+        can_refine = bool(fitted and self.active_learning.can_infer_here(selected) and self._library_idle())
+        self.refine_classifier_button.setVisible(can_refine and not matching)
+        self.refine_classifier_action.setVisible(not (can_refine and not matching))
+        self.refine_classifier_action.setEnabled(can_refine)
         self.learning_dashboard.set_management_enabled(self._can_manage_examples())
         preparing = active.status is ActiveLearningStatus.PREPARING
         status_text = active.status.value
-        if learning:
+        if active.library_import_running:
+            status_text = "Importing classifier…"
+        elif learning:
             status_text = ('Preparing classifier…' if preparing else
                            'Training / finding examples…' if self._learning.train else 'Finding examples…')
+        elif selected is not None and not matching:
+            status_text = ('Ready for detections · create a training copy to refine'
+                           if can_refine else 'Classifier requires a different prepared embedding pipeline.'
+                           if not self.active_learning.can_infer_here(selected) else 'No current fitted weights available for these recordings.')
         elif selected is not None and selected.weights_stale:
             status_text = 'Retraining needed'
         elif selected is None:

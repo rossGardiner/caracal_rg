@@ -122,9 +122,8 @@ class LearningRound:
     @classmethod
     def from_result(cls, definition, result):
         return cls(datetime.now(timezone.utc).isoformat(),
-                   sum(item.label.name == 'POSITIVE' for item in definition.labels),
-                   sum(item.label.name == 'NEGATIVE' for item in definition.labels),
-                   sum(item.count for item in definition.imported_examples),
+                   definition.human_positive_count, definition.negative_count,
+                   definition.imported_count,
                    definition.classifier_parameters.epochs if result.training is not None else 0,
                    len(result.bootstrap_negative_refs), result.innovation,
                    result.target_innovation, result.histogram,
@@ -137,17 +136,6 @@ class LearningRound:
     def from_dict(cls, data):
         return cls(**{**data, 'histogram': tuple(data.get('histogram', ())),
                       'review': tuple(ReviewCounts(**row) for row in data['review'])})
-
-
-def with_current_review(definition, model):
-    """Update only the active batch's row; old batches remain historical snapshots."""
-    if not definition.learning_history or not model.review_queue or model.learner is None or model.round_running:
-        return definition
-    last = definition.learning_history[-1]
-    counts = review_counts(model.review_queue, model.learner.label_for, model.review_skipped_refs)
-    if counts == last.review:
-        return definition
-    return replace(definition, learning_history=definition.learning_history[:-1] + (replace(last, review=counts),))
 
 
 class CorpusMetrics:

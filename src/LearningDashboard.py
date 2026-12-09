@@ -236,11 +236,11 @@ class LearningDashboard(QGroupBox):
             self._last_scan_key = None
             self._last_key = None
         # Counts come from persisted human labels, not bootstrap negatives.
-        positive = sum(item.label.name == 'POSITIVE' for item in definition.labels)
+        positive = definition.human_positive_count
         negative = len(definition.labels) - positive
-        imported = sum(item.count for item in definition.imported_examples)
+        imported = definition.imported_count
         key = (definition.classifier_id, history, positive, negative, imported,
-               definition.weights_stale, definition.learning_label_edits, bool(model.review_queue), model.round_running)
+               definition.weights_stale, definition.learning_label_edits)
         if key == self._last_key:
             return
         self._last_key = key

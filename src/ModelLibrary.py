@@ -2,19 +2,52 @@
 import hashlib
 import json
 from pathlib import Path
-import shutil
+import os
+import re
+from io import BytesIO
+from functools import lru_cache
+from zipfile import ZipFile, ZIP_DEFLATED
 import tempfile
-from uuid import uuid4
 
-from src.ApplicationIdentity import STORAGE_DIRECTORY
 from src.BinaryEmbeddingClassifier import BinaryClassifierParameters, BinaryEmbeddingClassifier
 from src.ResourcePaths import resource_path
 
 FORMAT = 'audio-analysis-shared-classifier'
 MAX_WEIGHTS = 64 * 1024 * 1024
+MAX_METADATA = 1024 * 1024
+EXTENSION = '.audioclassifier'
+FILTER = f'Classifier packages (*{EXTENSION})'
 
 
-def pipeline_signature(definition, factory):
+@lru_cache(maxsize=16)
+def _model_digest(path, size, mtime_ns, ctime_ns):
+    with Path(path).open('rb') as handle:
+        return hashlib.file_digest(handle, 'sha256').hexdigest()
+
+
+def signature_key(stages):
+    if not isinstance(stages, list) or not stages or any(
+            not isinstance(stage, dict) or set(stage) != {'type', 'parameters'}
+            or not isinstance(stage['parameters'], dict) for stage in stages):
+        raise ValueError('Invalid portable pipeline signature')
+    return json.dumps(stages, sort_keys=True, separators=(',', ':'), allow_nan=False)
+
+
+def compatible(definition, space, signature):
+    # Legacy in-memory/test definitions without a portable signature may only
+    # operate on their exact cache space. Portable heads always require the
+    # same preprocessing and model content, even if the cache hash matches.
+    return bool(space and (definition.pipeline_signature == signature
+                if definition.pipeline_signature is not None else definition.embedding_space == space))
+
+
+def training_compatible(definition, space, signature):
+    return bool(definition and compatible(definition, space, signature)
+                and definition.embedding_space == space)
+
+
+
+def pipeline_signature(definition, factory, *, legacy=False):
     """Compare signal-processing settings, not recording/cache locations."""
     stages = []
     kinds = [stage.stage_type for stage in definition.stages]
@@ -31,16 +64,19 @@ def pipeline_signature(definition, factory):
                     'embedding_cache_loader', 'embedding_cache_saver'):
             continue
         if kind == 'audio_buffer_loader':
-            parameters = {'chunk_duration_s': parameters['chunk_duration_s']}
+            if legacy:
+                parameters = {'chunk_duration_s': parameters['chunk_duration_s']}
         elif kind == 'embeddings_creator':
             path = parameters.pop('model_path')
             parameters.pop('use_cuda')
             bundled = resource_path('assets/perch_v2.onnx')
-            if str(path).replace('\\', '/') == 'assets/perch_v2.onnx' or Path(path).expanduser().resolve() == bundled:
+            is_bundled = str(path).replace('\\', '/') == 'assets/perch_v2.onnx' or Path(path).expanduser().resolve() == bundled
+            if legacy and is_bundled:
                 parameters['model_identity'] = 'bundled:perch_v2'
             else:
-                with Path(path).expanduser().open('rb') as handle:
-                    parameters['model_identity'] = 'sha256:' + hashlib.file_digest(handle, 'sha256').hexdigest()
+                resolved = bundled if is_bundled else Path(path).expanduser().resolve()
+                stat = resolved.stat()
+                parameters['model_identity'] = 'sha256:' + _model_digest(str(resolved), stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
         elif kind not in ('high_pass_filter', 'resampler'):
             raise ValueError('Unsupported preprocessing stage: ' + kind)
         stages.append({'type': kind, 'parameters': parameters})
@@ -62,6 +98,8 @@ def validate_state(state, hidden_dimension):
                 if hidden_dimension is None else
                 {'network.0.weight': (hidden_dimension, dimension), 'network.0.bias': (hidden_dimension,),
                  'network.2.weight': (1, hidden_dimension), 'network.2.bias': (1,)})
+    if sum(shape[0] * (shape[1] if len(shape) > 1 else 1) * 4 for shape in expected.values()) > MAX_WEIGHTS:
+        raise ValueError('Classifier architecture exceeds size limit')
     tensors = state['model_state']
     if set(tensors) != set(expected):
         raise ValueError('Unexpected classifier tensor names')
@@ -79,78 +117,151 @@ def validate_state(state, hidden_dimension):
 
 
 class ModelLibrary:
-    def __init__(self, root=None):
-        if root is None:
-            from PySide6.QtCore import QStandardPaths
-            base = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.GenericDataLocation)
-            if not base:
-                raise OSError('No application data directory')
-            root = Path(base) / STORAGE_DIRECTORY / 'models'
-        self.root = Path(root)
-        self.root.mkdir(parents=True, exist_ok=True)
-
-    def seed_bundled_models(self):
-        source = resource_path('assets/models/lion')
-        # Never overwrite an existing library model or reinstall after explicit removal.
-        if source.is_dir() and not (self.root / 'lion').exists() and not (self.root / '.lion-installed').exists():
-            if not any(data['name'] == 'Lion' for _, data in self.entries()):
-                self.import_directory(source, directory_name='lion')
-            (self.root / '.lion-installed').touch()
+    """Portable inference package codec; the SQLite store is the only library."""
 
     @staticmethod
-    def metadata(directory):
-        path = Path(directory) / 'metadata.json'
-        if path.stat().st_size > 1024 * 1024:
+    def _metadata(raw):
+        if len(raw) > MAX_METADATA:
             raise ValueError('Model metadata too large')
-        data = json.loads(path.read_text(encoding='utf-8'))
-        if (not isinstance(data, dict) or data.get('format') != FORMAT or data.get('version') != 1
+        data = json.loads(raw)
+        if (not isinstance(data, dict) or data.get('format') != FORMAT
+                or data.get('version') not in (1, 2)
                 or not isinstance(data.get('name'), str) or not data['name'].strip()
-                or not isinstance(data.get('pipeline'), list) or 'hidden_dimension' not in data
-                or type(data.get('embedding_dimension')) is not int):
+                or 'hidden_dimension' not in data or type(data.get('embedding_dimension')) is not int):
             raise ValueError('Invalid shared classifier metadata')
+        signature_key(data.get('pipeline'))
+        for key in ('author', 'description', 'model_id', 'revision'):
+            if key in data and not isinstance(data[key], str):
+                raise ValueError('Invalid classifier metadata: ' + key)
+        if data['version'] == 2 and any(not re.fullmatch(r'[0-9a-f]{32}', data.get(key, ''))
+                                        for key in ('model_id', 'revision')):
+            raise ValueError('Invalid model or revision identity')
         return data
 
     @classmethod
-    def load(cls, directory):
+    def load(cls, source):
+        """Read a single package or the previous two-file directory format."""
         import torch
-        data = cls.metadata(directory)
-        path = Path(directory) / 'weights.pt'
-        if not 0 < path.stat().st_size <= MAX_WEIGHTS:
-            raise ValueError('Invalid classifier file size')
-        state = validate_state(torch.load(path, map_location='cpu', weights_only=True), data['hidden_dimension'])
+        source = Path(source)
+        if source.is_dir():
+            metadata, weights = source / 'metadata.json', source / 'weights.pt'
+            if metadata.stat().st_size > MAX_METADATA or not 0 < weights.stat().st_size <= MAX_WEIGHTS:
+                raise ValueError('Invalid model package size')
+            data, raw = cls._metadata(metadata.read_bytes()), weights.read_bytes()
+        else:
+            with ZipFile(source) as archive:
+                if sorted(archive.namelist()) != ['metadata.json', 'weights.pt']:
+                    raise ValueError('Unexpected classifier package members')
+                if archive.getinfo('metadata.json').file_size > MAX_METADATA or not 0 < archive.getinfo('weights.pt').file_size <= MAX_WEIGHTS:
+                    raise ValueError('Invalid model package size')
+                data, raw = cls._metadata(archive.read('metadata.json')), archive.read('weights.pt')
+        # Torch's ZIP serialization can itself contain compressed entries.
+        with ZipFile(BytesIO(raw)) as weights_archive:
+            if sum(item.file_size for item in weights_archive.infolist()) > MAX_WEIGHTS:
+                raise ValueError('Uncompressed classifier weights exceed size limit')
+        state = validate_state(torch.load(BytesIO(raw), map_location='cpu', weights_only=True), data['hidden_dimension'])
         if state['embedding_dimension'] != data['embedding_dimension']:
             raise ValueError('Embedding dimension mismatch')
         return data, state
 
-    def entries(self):
-        result = []
-        for directory in sorted(self.root.iterdir()):
-            if directory.is_dir() and not directory.name.startswith('.'):
-                try:
-                    result.append((directory, self.metadata(directory)))
-                except (OSError, ValueError, TypeError):
-                    continue
-        return result
-
-    def import_directory(self, source, directory_name=None):
-        data, state = self.load(source)
-        return self.save(data, state, directory_name=directory_name)
-
-    def save(self, data, state, directory_name=None):
+    @classmethod
+    def export(cls, path, definition, state, revision):
+        """Write an atomic, path-independent inference-only package."""
         import torch
-        state = validate_state(state, data['hidden_dimension'])
-        if data['embedding_dimension'] != state['embedding_dimension']:
-            raise ValueError('Embedding dimension mismatch')
-        target = self.root / (directory_name or uuid4().hex)
-        if target.exists() or any(meta['name'] == data['name'] for _, meta in self.entries()):
-            raise FileExistsError(data['name'])
-        temp = Path(tempfile.mkdtemp(prefix='.import-', dir=self.root))
+        if definition.weights_stale or definition.pipeline_signature is None or state is None:
+            raise ValueError('A fitted, up-to-date classifier with a portable pipeline is required')
+        state = validate_state(state, definition.classifier_parameters.hidden_dimension)
+        data = {'format': FORMAT, 'version': 2, 'name': definition.name,
+                'description': definition.description, 'author': definition.author,
+                'model_id': definition.classifier_id, 'revision': revision,
+                'embedding_dimension': state['embedding_dimension'],
+                'hidden_dimension': definition.classifier_parameters.hidden_dimension,
+                'pipeline': json.loads(definition.pipeline_signature)}
+        raw = json.dumps(data, allow_nan=False, indent=2).encode('utf-8')
+        cls._metadata(raw)
+        buffer = BytesIO()
+        torch.save(state, buffer)
+        if buffer.tell() > MAX_WEIGHTS:
+            raise ValueError('Classifier weights exceed package size limit')
+        path = Path(path).expanduser()
+        fd, name = tempfile.mkstemp(prefix='.classifier-', suffix='.tmp', dir=path.parent)
+        os.close(fd)
+        temp = Path(name)
         try:
-            (temp / 'metadata.json').write_text(json.dumps(data, indent=2) + '\n', encoding='utf-8')
-            torch.save(state, temp / 'weights.pt')
-            self.load(temp)
-            temp.rename(target)
+            with ZipFile(temp, 'w', compression=ZIP_DEFLATED) as archive:
+                archive.writestr('metadata.json', raw)
+                archive.writestr('weights.pt', buffer.getvalue())
+            temp.replace(path)
         finally:
-            if temp.exists():
-                shutil.rmtree(temp)
-        return target
+            temp.unlink(missing_ok=True)
+        return path
+
+
+def unique_name(definitions, name):
+    names = {item.name for item in definitions}
+    result, suffix = name, 2
+    while result in names:
+        result, suffix = f'{name} ({suffix})', suffix + 1
+    return result
+
+
+def imported_definition(data, definitions, *, space=None, pipeline_name=None):
+    from dataclasses import replace
+    from src.ActiveLearningClassifierDefinition import ActiveLearningClassifierDefinition
+    item = ActiveLearningClassifierDefinition.create(unique_name(definitions, data['name']))
+    original_id = data.get('model_id')
+    if original_id and all(existing.classifier_id != original_id for existing in definitions):
+        item = replace(item, classifier_id=original_id)
+    return replace(item, pipeline_signature=signature_key(data['pipeline']),
+                   classifier_parameters=BinaryClassifierParameters(hidden_dimension=data['hidden_dimension']),
+                   embedding_space=space, pipeline_name=pipeline_name if space else None,
+                   author=data.get('author', ''), description=data.get('description', ''),
+                   parent_model=original_id if original_id != item.classifier_id else None,
+                   parent_revision=data.get('revision'))
+
+
+def refinement_definition(source, definitions, space, pipeline_name, *, revision=None):
+    """A new local training dataset warm-started from a shared head."""
+    from dataclasses import replace
+    from src.ActiveLearningClassifierDefinition import ActiveLearningClassifierDefinition
+    item = ActiveLearningClassifierDefinition.create(unique_name(definitions, source.name + ' — refinement'))
+    return replace(item, pipeline_signature=source.pipeline_signature, embedding_space=space,
+                   pipeline_name=pipeline_name, classifier_parameters=source.classifier_parameters,
+                   active_learning_parameters=source.active_learning_parameters,
+                   author=source.author, description=source.description,
+                   parent_model=source.classifier_id, parent_revision=revision)
+
+
+def import_shared_model(source, store, definitions, *, context_signature=None,
+                        pipeline_definition=None, factory=None):
+    """Load and commit an inference head without touching GUI or runtime state.
+
+    Run as an exclusive job. The caller owns publication of the returned
+    definition on the GUI thread. Store generation checks protect the snapshot.
+    """
+    store.assert_current()
+    print("Classifier import: reading and validating weights", flush=True)
+    data, state = ModelLibrary.load(source)
+    print("Classifier import: checking pipeline compatibility", flush=True)
+    if data['version'] == 1:
+        if (not context_signature or pipeline_definition is None
+                or data['pipeline'] != pipeline_signature(pipeline_definition, factory, legacy=True)):
+            raise ValueError('Legacy model packages require the matching prepared pipeline')
+        data = dict(data, pipeline=json.loads(context_signature))
+    model_id, revision = data.get('model_id'), data.get('revision')
+    if revision:
+        for existing in definitions:
+            current = store.model_state_signature(existing.classifier_id)
+            if ((current == revision and existing.classifier_id == model_id)
+                    or (current and existing.embedding_space is None and existing.parent_model == model_id
+                        and existing.parent_revision == revision)):
+                store.assert_current()
+                return existing, False
+    item = imported_definition(data, definitions)
+    # Import another revision as a separate copy, not an overwrite.
+    if item.classifier_id != model_id:
+        revision = None
+    print("Classifier import: saving library revision", flush=True)
+    store.commit_model(definitions + (item,), item.classifier_id, state, revision=revision)
+    print("Classifier import: library revision saved", flush=True)
+    return item, True

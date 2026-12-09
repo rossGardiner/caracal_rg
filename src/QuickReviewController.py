@@ -3,6 +3,7 @@
 from functools import partial
 
 from PySide6.QtCore import QObject, Slot
+from PySide6.QtWidgets import QMessageBox
 
 from src.LatestJobRunner import LatestJobRunner
 from src.LearningActions import review_start_index
@@ -10,7 +11,7 @@ from src.QuickReviewAudio import ReviewChunk
 
 
 class QuickReviewController(QObject):
-    """Use ActiveLearningController's existing label/skip actions as-is.
+    """Present one persistent review batch or a read-only audio preview.
 
     Audio is fetched from a shared recording context. Selection changes invalidate old
     worker results, so late reads cannot show/label a different candidate.
@@ -35,6 +36,7 @@ class QuickReviewController(QObject):
         self.view.closed.connect(self._window_closed)
         self.view.finish_requested.connect(self.view.close)
         self.active_learning.workspace_state_changed.connect(self.refresh)
+        self.active_learning.review_changed.connect(self.refresh)
 
     def set_recording_context(self, context):
         if self.context is context:
@@ -46,13 +48,12 @@ class QuickReviewController(QObject):
     @Slot()
     def show(self):
         model = self.active_learning.model
-        if not model.is_ready or model.round_running or not model.review_queue:
+        if self.active_learning.is_busy or not model.review_queue:
             return
         self._detection = None
         index = review_start_index(model)
         if model.review_index != index:
-            model.review_index = index
-            self.active_learning.refresh_view()
+            self.active_learning.move_review(index)
         self.view.set_detection_mode(False)
         self.view.finish_button.setText("Close review")
         self.view.finish_button.show()
@@ -82,20 +83,20 @@ class QuickReviewController(QObject):
             self._refresh_detection(force=force)
             return
         model = self.active_learning.model
-        self.view.set_review_progress(len(model.review_queue), model.review_positive_count,
-                                      model.review_negative_count, model.review_skipped_count)
+        counts = model.review_summary
+        self.view.set_review_progress(counts.total, counts.positive, counts.negative, counts.skipped)
         self.view.set_back_enabled(
-            model.is_ready and not model.round_running
+            not self.active_learning.is_busy
             and model.can_go_previous_candidate
         )
         candidate = model.current_candidate
-        if candidate is None or model.round_running or not model.is_ready:
+        if candidate is None or self.active_learning.is_busy:
             self._reset_selection()
             if model.round_running:
                 status = "Learning round running…"
             elif model.review_queue and candidate is None:
-                status = ("Review queue complete." if self.view.finish_button.isVisible()
-                          else "End of review queue. Return to Active Learning for another round.")
+                status = (f"End of batch — {counts.remaining} unreviewed. Close and resume to revisit them."
+                          if counts.remaining else "Review queue complete.")
             else:
                 status = "Prepare a classifier and run a learning round to review candidates."
             self.view.set_candidate_summary("Quick Review")
@@ -115,8 +116,8 @@ class QuickReviewController(QObject):
             f"{candidate.ref.recording_id}  ·  chunk {candidate.ref.chunk_index}  ·  "
             f"score {candidate.probability:.3f}  ·  {disposition}"
         )
-        self._request_chunk(model.embedding_space, candidate.ref,
-                            (model.selected_classifier_id, id(model.last_round_result)),
+        self._request_chunk(model.bound_embedding_space, candidate.ref,
+                            model.review_session.identity,
                             can_skip=True, force=force)
 
     def _refresh_detection(self, *, force=False):
@@ -151,7 +152,7 @@ class QuickReviewController(QObject):
         candidate = self.active_learning.model.current_candidate
         if (not isinstance(chunk, ReviewChunk) or candidate is None
                 or candidate.ref != chunk.ref or self.context is None
-                or self.context.space != self.active_learning.model.embedding_space):
+                or self.context.space != self.active_learning.model.bound_embedding_space):
             return
         self.view.set_chunk(chunk)
 
@@ -170,33 +171,35 @@ class QuickReviewController(QObject):
         model = self.active_learning.model
         candidate = model.current_candidate
         return (
-            self.view.isVisible() and model.is_ready
-            and not model.round_running and candidate is not None
-            and self.context is not None and self.context.space == model.embedding_space
+            self.view.isVisible() and not self.active_learning.is_busy and candidate is not None
+            and self.context is not None and self.context.space == model.bound_embedding_space
             and self.view.loaded_ref == candidate.ref
         )
 
     @Slot()
     def label_positive(self):
         if self._can_label_loaded():
-            self.active_learning.label_current_candidate_positive()
+            self._report_edit(self.active_learning.label_current_candidate_positive())
 
     @Slot()
     def label_negative(self):
         if self._can_label_loaded():
-            self.active_learning.label_current_candidate_negative()
+            self._report_edit(self.active_learning.label_current_candidate_negative())
 
     @Slot()
     def skip(self):
         if self._detection is None and self.view.isVisible():
             # Skipping never deletes a previously saved training label.
-            self.active_learning.skip_current_candidate()
+            self._report_edit(self.active_learning.skip_current_candidate())
+
+    def _report_edit(self, result):
+        if result is not None and not result[0]:
+            QMessageBox.warning(self.view, 'Could not save review', result[1])
 
     @Slot()
     def back(self):
         model = self.active_learning.model
-        if (self._detection is None and self.view.isVisible() and model.is_ready
-                and not model.round_running and model.can_go_previous_candidate):
+        if (self._detection is None and self.view.isVisible() and not self.active_learning.is_busy and model.can_go_previous_candidate):
             # Do not clear a label just because the user revisits an example.
             self.active_learning.previous_candidate()
 

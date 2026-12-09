@@ -17,7 +17,6 @@ from src.ErrorDialogs import show_error
 from src.LatestJobRunner import LatestJobRunner
 from src.ProjectFile import ProjectFile
 from src.ProjectSaveState import ProjectSaveState
-from src.ActiveLearner import ReviewCandidate, ReviewReason
 from src.EmbeddingCorpus import EmbeddingRef
 
 
@@ -129,9 +128,7 @@ class ProjectSession(QObject):
             tuple(builtin_pipeline_definitions)
             + user_pipeline_definitions
         )
-        self.classifier_store = ActiveLearningClassifierStore(
-            Path(self.directory.name) / "classifiers.json"
-        )
+        self.classifier_store = ActiveLearningClassifierStore()
         classifier_definitions = self.classifier_store.load()
 
         pipeline_run_model = PipelineRunModel(
@@ -159,6 +156,9 @@ class ProjectSession(QObject):
             ),
             classifier_definitions=classifier_definitions,
         )
+        # Restore all batches before recording the saved-state baseline. A
+        # batch contains references only and needs no prepared runtime learner.
+        self.learning_model.restore_review_sessions(self.snapshot.get("review_sessions", ()), skip_missing=True)
         self.learning = ActiveLearningController(
             model=self.learning_model,
             dialog_parent=self.window,
@@ -187,6 +187,7 @@ class ProjectSession(QObject):
             grouping_preference=self.snapshot.get("grouping_enabled", True),
             grouping_gap=self.snapshot.get("grouping_gap_s"),
             scan_corpus_job=self.learning.scan_corpus_job,
+            scan_compatible=self.learning.can_infer_here,
         )
         self.own_controller(self.detections)
         self.connect_external(self.learning.workspace_state_changed,
@@ -225,6 +226,11 @@ class ProjectSession(QObject):
         self.detections.label_detection_requested.connect(self.label_detection)
         self.detections.label_detections_requested.connect(self.label_detections)
         self.saved_state = self.capture_save_state()
+        if project_payload is not None:
+            from dataclasses import replace
+            chosen = self.snapshot.get('classifier_selected')
+            if any(item.classifier_id == chosen for item in classifier_definitions):
+                self.saved_state = replace(self.saved_state, selected_classifier=chosen)
         self.window.install_project_view(self.workspace)
         self._constructed = True
         self.window.setWindowTitle(f"{self.project_path.stem if self.project_path else 'Untitled Project'} — {APP_NAME}")
@@ -240,6 +246,7 @@ class ProjectSession(QObject):
     def apply_recording_context(self, context):
         if not self.alive:
             return
+        self.learning.set_recording_context(context)
         self.review.set_recording_context(context)
         self.detections.set_recording_context(context)
 
@@ -252,8 +259,8 @@ class ProjectSession(QObject):
     def label_detection(self, classifier_id, ref, embedding_space, label):
         if not self.alive:
             return
-        _success, message = self.learning.apply_detection_label(
-            classifier_id, ref, embedding_space, label,
+        _success, message = self.learning.set_labels(
+            classifier_id, (ref,), embedding_space, label,
         )
         # Active Learning emits workspace_state_changed after a successful
         # save, so the Detections human-label column is refreshed immediately.
@@ -262,7 +269,7 @@ class ProjectSession(QObject):
     def label_detections(self, classifier_id, refs, embedding_space, label):
         if not self.alive:
             return
-        _success, message = self.learning.apply_detection_labels(
+        _success, message = self.learning.set_labels(
             classifier_id, refs, embedding_space, label,
         )
         self.detections_view.show_status(message)
@@ -274,19 +281,7 @@ class ProjectSession(QObject):
             "guided_step": self.workspace.pages.currentIndex(),
             "classifier_selected": active.selected_classifier_id,
             "classifier_pipeline": active.selected_pipeline_name,
-            "classifier_prepared": active.is_ready,
-            "review_queue": [
-                {"recording_id": item.ref.recording_id,
-                 "chunk_index": item.ref.chunk_index,
-                 "probability": item.probability,
-                 "reason": item.reason.value}
-                for item in active.review_queue
-            ],
-            "review_index": active.review_index,
-            "review_skipped_refs": [
-                {"recording_id": item.recording_id, "chunk_index": item.chunk_index}
-                for item in sorted(active.review_skipped_refs)
-            ],
+            "review_sessions": active.review_snapshot(),
             "detections": {
                 "classifier_id": detections.classifier_id,
                 "run_id": detections.run.run_id if detections.run is not None else None,
@@ -319,14 +314,12 @@ class ProjectSession(QObject):
     def user_pipelines(self):
         return self.pipeline.user_pipeline_snapshot()
 
-    def capture_save_state(self, pipelines=None, classifiers=None):
+    def capture_save_state(self, pipelines=None):
         return ProjectSaveState.capture(
             pipelines=self.user_pipelines() if pipelines is None else pipelines,
-            classifiers=(self.learning_model.classifier_definitions
-                         if classifiers is None else classifiers),
-            classifier_store=self.classifier_store,
+            selected_classifier=self.learning_model.selected_classifier_id,
             detection_store=self.detections_store,
-            review_edits=self.learning_model.review_edit_revision,
+            review_sessions=self.learning_model.review_snapshot(),
         )
 
     def needs_save(self):
@@ -367,8 +360,7 @@ class ProjectSession(QObject):
                 return False
             snapshot = self.collect_snapshot()
             pipelines = self.user_pipelines()
-            classifiers = tuple(self.learning_model.classifier_definitions)
-            self.pending_save_state = self.capture_save_state(pipelines, classifiers)
+            self.pending_save_state = self.capture_save_state(pipelines)
         except Exception as exc:
             show_error(self.window, "Save failed", str(exc))
             return False
@@ -386,7 +378,6 @@ class ProjectSession(QObject):
         self.window.close_project_action.setEnabled(False)
         self.save_jobs.submit(number, partial(
             ProjectFile.save, destination, pipelines=pipelines,
-            classifiers=classifiers, classifier_store=self.classifier_store,
             detection_store=self.detections_store, session=snapshot,
         ))
         return True
@@ -458,7 +449,8 @@ class ProjectSession(QObject):
         detection_state = self.snapshot.get("detections", {})
         if isinstance(detection_state, dict):
             cls_id = detection_state.get("classifier_id")
-            if any(item.classifier_id == cls_id for item in self.learning_model.classifier_definitions):
+            if (any(item.classifier_id == cls_id for item in self.learning_model.classifier_definitions)
+                    or cls_id in self.detections_store.classifier_ids()):
                 self.detections.select_classifier(cls_id)
                 run_id = detection_state.get("run_id")
                 if run_id and self.detections_store.get_run(run_id) is not None:
@@ -487,46 +479,8 @@ class ProjectSession(QObject):
             except (ValueError, TypeError):
                 pass
 
-        # Only restore the review queue after its matching embedding space
-        # has been prepared. Cached vectors and media stay external.
-        review_state = self.snapshot.get("review_queue", [])
-        review_pending = bool(review_state) and bool(self.snapshot.get("classifier_prepared"))
-
-        def restore_review():
-            nonlocal review_pending
-            if not self.alive or not review_pending:
-                return
-            if (self.learning_model.selected_classifier_id != self.snapshot.get("classifier_selected")
-                    or self.learning_model.selected_pipeline_name != self.snapshot.get("classifier_pipeline")):
-                review_pending = False
-                return
-            if not self.learning_model.is_ready:
-                return
-            review_pending = False
-            try:
-                queue = tuple(
-                    ReviewCandidate(
-                        ref=EmbeddingRef(item["recording_id"], item["chunk_index"]),
-                        probability=item["probability"],
-                        reason=ReviewReason(item["reason"]),
-                    ) for item in review_state
-                )
-                self.learning_model.review_queue = queue
-                self.learning_model.review_index = min(
-                    max(0, int(self.snapshot.get("review_index", 0))), max(0, len(queue) - 1)
-                )
-                self.learning_model.review_skipped_refs = {
-                    EmbeddingRef(item["recording_id"], item["chunk_index"])
-                    for item in self.snapshot.get("review_skipped_refs", [])
-                }
-                self.learning.refresh_view()
-            except (ValueError, KeyError, TypeError) as exc:
-                print(f"Could not restore review queue: {exc}", file=sys.stderr)
-
-        self.connect_external(self.learning.workspace_state_changed, restore_review)
-        if (self.snapshot.get("classifier_prepared") and self.learning_model.selected_pipeline_name
-                and self.learning_model.selected_classifier_id == chosen_classifier):
-            self.learning.prepare_selected_pipeline()
+        # Review batches are already available without preparing a classifier.
+        # Training and inference prepare the runtime only when requested.
 
     def after_save(self, callback, *, on_failure=None):
         self.pending_after_save = callback

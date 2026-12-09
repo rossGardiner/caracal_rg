@@ -13,7 +13,8 @@ class LearningActions:
 
 
 def learning_actions(model, *, busy=False, can_prepare=False, saved=False,
-                     scan_blocker=None, review_available=True):
+                     scan_blocker=None, review_available=True, compatible=True, inference_compatible=None):
+    inference_compatible = compatible if inference_compatible is None else inference_compatible
     definition = model.selected_classifier
     idle = (not busy and not model.round_running
             and model.status.name != 'PREPARING' and definition is not None)
@@ -25,13 +26,13 @@ def learning_actions(model, *, busy=False, can_prepare=False, saved=False,
     can_find = fitted and (not getattr(definition, 'weights_stale', False) or not positive)
     remaining = model.review_unreviewed_count if model.review_queue else 0
     return LearningActions(
-        train=bool(idle and (ready or can_prepare) and positive),
-        find=bool(idle and (ready or can_prepare) and can_find),
-        review=bool(idle and ready and model.review_queue and review_available),
-        scan=bool(idle and scan_blocker is None and fitted
+        train=bool(idle and compatible and (ready or can_prepare) and positive),
+        find=bool(idle and compatible and (ready or can_prepare) and can_find),
+        review=bool(idle and compatible and model.review_queue and review_available),
+        scan=bool(idle and inference_compatible and scan_blocker is None and fitted
                   and not getattr(definition, 'weights_stale', False)),
         remaining=remaining,
-        scan_reason=scan_blocker or ('Wait for the current operation.' if not idle else
+        scan_reason=('Classifier does not match the prepared recordings.' if not inference_compatible else scan_blocker) or ('Wait for the current operation.' if not idle else
                                     'Scan saved embeddings and open detection results.'),
     )
 
@@ -43,7 +44,7 @@ def review_start_index(model):
     if model.current_candidate is not None:
         return model.review_index
     for index, candidate in enumerate(model.review_queue):
-        if (model.learner.label_for(candidate.ref) is None
+        if (model.selected_classifier.label_for(candidate.ref) is None
                 and candidate.ref not in model.review_skipped_refs):
             return index
     return 0  # A completed batch can be reopened to correct earlier decisions.
