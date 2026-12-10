@@ -71,7 +71,7 @@ class ActiveLearningClassifierDefinition:
     learning_history: tuple[LearningRound, ...] = ()
     learning_probes: ProbeRefs = ProbeRefs()
     learning_label_edits: int = 0
-    # Portable input identity is distinct from the local cache hash.
+    # Canonical processing description underlying the embedding-space hash.
     pipeline_signature: str | None = None
     description: str = ""
     author: str = ""
@@ -80,7 +80,7 @@ class ActiveLearningClassifierDefinition:
 
     def __post_init__(self):
         if self.pipeline_signature is not None:
-            from src.ModelLibrary import signature_key
+            from src.ProcessingIdentity import signature_key
             import json
             if signature_key(json.loads(self.pipeline_signature)) != self.pipeline_signature:
                 raise ValueError("Invalid portable pipeline signature")
@@ -139,7 +139,13 @@ class ActiveLearningClassifierDefinition:
         object.__setattr__(self, "classifier_id", classifier_id)
         object.__setattr__(self, "name", name)
         object.__setattr__(self, "pipeline_name", pipeline_name)
-        object.__setattr__(self, "labels", tuple(sorted(labels)))
+        labels = tuple(sorted(labels))
+        object.__setattr__(self, "labels", labels)
+        # Derived indexes, not a second persisted label store. Build once with
+        # the definition (normally in a worker) rather than scan on every paint.
+        object.__setattr__(self, "_label_index", {item.ref: item.label for item in labels})
+        object.__setattr__(self, "_positive_labels", tuple(item for item in labels if item.label is BinaryLabel.POSITIVE))
+        object.__setattr__(self, "_negative_labels", tuple(item for item in labels if item.label is BinaryLabel.NEGATIVE))
 
     @classmethod
     def create(cls, name: str):
@@ -150,7 +156,7 @@ class ActiveLearningClassifierDefinition:
 
     @property
     def human_positive_count(self):
-        return sum(item.label is BinaryLabel.POSITIVE for item in self.labels)
+        return len(self._positive_labels)
 
     @property
     def imported_count(self):
@@ -167,10 +173,17 @@ class ActiveLearningClassifierDefinition:
     def label_for(self, ref: EmbeddingRef):
         if not isinstance(ref, EmbeddingRef):
             raise TypeError("ref must be an EmbeddingRef")
-        for item in self.labels:
-            if item.ref == ref:
-                return item.label
-        return None
+        return self._label_index.get(ref)
+
+    def labels_for(self, label):
+        """Return an immutable view of the requested category."""
+        if label is None:
+            return self.labels
+        if label is BinaryLabel.POSITIVE:
+            return self._positive_labels
+        if label is BinaryLabel.NEGATIVE:
+            return self._negative_labels
+        raise ValueError("Unknown label category")
 
     def with_binding(
         self,

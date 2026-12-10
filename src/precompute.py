@@ -2,6 +2,8 @@
 
 from src.PipelineDefinitions import get_pipeline_definitions
 from src.PipelineFactory import PipelineFactory
+from src.EmbeddingWorkPlanner import IncrementalWork
+from src.PreparationProgress import PreparationReporter
 
 
 def main():
@@ -14,7 +16,14 @@ def main():
         pipeline.get_config_json()
     )
 
-    pipeline.run()
+    work = IncrementalWork(pipeline, lambda: None)
+    work.loader.incremental_work = work
+    reporter = PreparationReporter(lambda state: print(state.status, flush=True))
+    try:
+        packets, _ = work.prepare(pipeline, reporter=reporter)
+        pipeline.head.stream(packets)
+    finally:
+        pipeline.flush()
 
 
 if __name__ == "__main__":

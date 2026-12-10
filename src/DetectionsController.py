@@ -19,6 +19,7 @@ from src.DetectionStore import DetectionStore
 from src.DetectionsModel import DetectionsModel, PAGE_SIZE
 from src.DetectionsView import DetectionsView
 from src.LatestJobRunner import LatestJobRunner
+from src.PreparationProgress import PreparationProgress, PreparationReporter
 from src.ApplicationIdentity import ORGANIZATION_NAME, SETTINGS_NAME, LEGACY_SETTINGS_IDENTITIES
 
 
@@ -28,8 +29,7 @@ class DetectionsController(QObject):
     # The composition root validates the embedding space before navigating.
     scan_availability_changed = Signal()
     open_detection_requested = Signal(object, object, bool)  # space, ref, explicit open
-    label_detection_requested = Signal(str, object, object, object)
-    label_detections_requested = Signal(str, object, object, object)
+    training_examples_requested = Signal(str, object, object, object)
 
     def __init__(
         self, *, model: DetectionsModel, view: DetectionsView,
@@ -48,8 +48,9 @@ class DetectionsController(QObject):
         self.metadata = DetectionMetadata()
         self._available_classifiers = ()
         self._classifier_choices = ()
-        self._historical_classifier_ids = self.store.classifier_ids()
-        self._labels_version = None
+        self._historical_classifier_ids = self.store.cached_classifier_ids()
+        self._verification_request_id = 0
+        self._verifying = False
         self._scan_request_id = 0
         self._scan_cancel_event = None
         self._export_request_id = 0
@@ -86,9 +87,14 @@ class DetectionsController(QObject):
         self.view.set_grouping_state(self._grouping_preferred, message="")
         self._selection_request_id = 0
         self._selection_cancel_event = None
+        self._page_request_id = 0
+        self.page_jobs = LatestJobRunner(name="detection-page", parent=self)
+        self.page_jobs.ready.connect(self._page_ready)
+        self.page_jobs.failed.connect(self._page_failed)
         self.selection_jobs = LatestJobRunner(name="detection-selection", parent=self)
         self.selection_jobs.ready.connect(self._selection_ready)
         self.selection_jobs.failed.connect(self._selection_failed)
+        self.selection_jobs.progress.connect(self._selection_progress)
         self.grouping_jobs = LatestJobRunner(name="detection-temporal-groups", parent=self)
         self.grouping_jobs.ready.connect(self._grouping_ready)
         self.grouping_jobs.failed.connect(self._grouping_failed)
@@ -119,21 +125,26 @@ class DetectionsController(QObject):
         self.export_jobs.progress.connect(self._export_progress)
         view.export_requested.connect(self.export_csv)
         view.cancel_export_requested.connect(self.cancel_export)
-        view.context_menu_requested.connect(self.show_label_context_menu)
-        view.human_label_requested.connect(self.request_human_label)
-        view.human_labels_requested.connect(self.request_human_labels)
+        view.context_menu_requested.connect(self.show_detection_context_menu)
+        self.verification_jobs = LatestJobRunner(name="detection-verification", parent=self, exclusive=True)
+        self.verification_jobs.ready.connect(self._verification_ready)
+        self.verification_jobs.failed.connect(self._verification_failed)
+        self.verification_jobs.progress.connect(self._verification_progress)
+        view.verification_requested.connect(self.request_verification)
+        view.training_examples_requested.connect(self.request_training_examples)
         view.grouping_requested.connect(self.configure_grouping)
         view.selected_page_refs_changed.connect(self.set_visible_selection)
         view.clear_selection_requested.connect(self.clear_selection)
         view.select_all_matching_requested.connect(self.select_all_matching)
         view.select_group_requested.connect(self.select_group)
-        view.label_selected_requested.connect(self.label_selected)
+        view.verify_selected_requested.connect(self.verify_selected)
+        view.training_selected_requested.connect(self.training_selected)
         self.refresh_from_active_learning()
 
     @Slot()
     def refresh_from_active_learning(self):
         """Update classifier names and scan readiness without resetting pages."""
-        if self.active_learning_model.library_import_running:
+        if self.active_learning_model.library_operation_running:
             # The library may be waiting for a SQLite writer. Do not read it
             # synchronously just to refresh an inactive detection workspace.
             self._update_scan_enabled()
@@ -158,49 +169,19 @@ class DetectionsController(QObject):
                 self.refresh_runs()
             else:
                 self.view.set_classifiers(choices, self.model.classifier_id)
-        self._refresh_labels()
         self._refresh_model_provenance()
         self._update_scan_enabled()
         self._update_export_enabled()
 
-    def _refresh_labels(self):
-        definition = next(
-            (item for item in self._available_classifiers
-             if item.classifier_id == self.model.classifier_id), None
-        )
-        version = (self.model.classifier_id, id(definition))
-        if version == self._labels_version:
-            return
-        self._labels_version = version
-        self.metadata.set_labels(
-            {item.ref: item.label.name.title() for item in definition.labels}
-            if definition is not None else {}
-        )
-        if self.model.run is not None and self.model.rows:
-            selected = self.model.selected_index
-            self._load_page(
-                self.model.page,
-                select_local=(selected % PAGE_SIZE if selected is not None else 0),
-            )
-
     def _refresh_model_provenance(self):
-        """Rehash saved weights off the GUI thread only when their file changes."""
+        """Hash saved weights in a worker only when their library revision changes."""
         definition = next(
             (item for item in self._available_classifiers
              if item.classifier_id == self.model.classifier_id), None
         )
         classifier_id = self.model.classifier_id
-        try:
-            if classifier_id is None or getattr(definition, "weights_stale", False):
-                signature = None
-            elif hasattr(self.classifier_store, "model_state_signature"):
-                signature = self.classifier_store.model_state_signature(classifier_id)
-            else:
-                # Allow simple classifier-store stubs in GUI tests. In the
-                # application the real store always supplies a file token.
-                signature = (0, 0) if self.classifier_store.has_model_state(classifier_id) else None
-        except OSError:
-            signature = None
+        signature = (None if classifier_id is None or getattr(definition, "weights_stale", False)
+                     else self.classifier_store.cached_model_revision(classifier_id))
         # Include the parameters because they contribute to the model hash.
         parameters = getattr(definition, "classifier_parameters", None)
         key = (classifier_id, signature, repr(parameters))
@@ -240,13 +221,9 @@ class DetectionsController(QObject):
     def _provenance_ready(self, request_id, model_id):
         if request_id != self._provenance_request_id:
             return
-        # The saved file can be replaced while a background hash runs.
+        # The revision can change while a background hash runs.
         classifier_id, signature, _ = self._provenance_key
-        current_signature = (
-            self.classifier_store.model_state_signature(classifier_id)
-            if hasattr(self.classifier_store, "model_state_signature") else
-            (0, 0) if self.classifier_store.has_model_state(classifier_id) else None
-        )
+        current_signature = self.classifier_store.cached_model_revision(classifier_id)
         if current_signature != signature:
             self._refresh_model_provenance()
             return
@@ -274,16 +251,16 @@ class DetectionsController(QObject):
         active = self.active_learning_model
         definition = next((item for item in active.classifier_definitions
                            if item.classifier_id == classifier_id), None)
-        if self.model.scanning or self._exporting:
+        if self.model.scanning or self._exporting or self._verifying:
             return "Wait for the current operation to finish."
-        if active.library_import_running:
-            return "Wait for classifier import to finish."
+        if active.library_operation_running:
+            return "Wait for the classifier operation to finish."
         if active.round_running or active.status is ActiveLearningStatus.PREPARING:
             return "Wait for classifier preparation or training to finish."
         if definition is None:
             return "Select a classifier."
         if (definition.weights_stale or
-                not self.classifier_store.has_model_state(definition.classifier_id)):
+                not self.classifier_store.cached_model_revision(definition.classifier_id)):
             return "Train this classifier before scanning."
         if self.scan_corpus_job is not None and self.scan_compatible is not None and self.scan_compatible(definition):
             return None
@@ -301,11 +278,12 @@ class DetectionsController(QObject):
             and not self._scan_cancel_event.is_set()
         )
 
+        self._show_selection_count()
         self.scan_availability_changed.emit()
 
     def _update_export_enabled(self):
         self.view.set_export_state(
-            available=self.model.run is not None and not self.model.scanning,
+            available=self.model.run is not None and not self.model.scanning and not self._verifying,
             running=self._exporting,
             cancelling=(
                 self._export_cancel_event is not None
@@ -319,7 +297,6 @@ class DetectionsController(QObject):
             return
         self.model.classifier_id = classifier_id or None
         self.view.set_classifiers(self._classifier_choices, self.model.classifier_id)
-        self._refresh_labels()
         self._refresh_model_provenance()
         self.refresh_runs()
         self._update_scan_enabled()
@@ -340,7 +317,7 @@ class DetectionsController(QObject):
             return
         self._refresh_model_provenance()
         try:
-            runs = self.store.list_runs(classifier_id=self.model.classifier_id, limit=100)
+            runs = self.store.cached_runs(self.model.classifier_id)
         except Exception as exc:
             self._runs = ()
             self._show_empty(f"Could not load detection scans: {exc}")
@@ -361,7 +338,7 @@ class DetectionsController(QObject):
         if self.model.run is not None and self.model.run.run_id == run_id:
             return
         try:
-            run = self.store.get_run(run_id) if run_id else None
+            run = self.store.cached_run(run_id) if run_id else None
             if run is not None and run.classifier_id != self.model.classifier_id:
                 raise ValueError("Detection scan belongs to a different classifier")
         except Exception as exc:
@@ -377,14 +354,17 @@ class DetectionsController(QObject):
         self._cancel_selection_request()
         if old_run_id != new_run_id:
             self.model.clear_selection()
-        self._show_selection_count()
         self._cancel_grouping_request()
         self.model.clear_grouping()
         self._page_groups = ()
         self.view.set_sort_indicator(self.model.sort_by, self.model.descending)
         self.view.set_grouping_available(run is not None)
         self.view.set_grouping_state(self._grouping_preferred, message="")
+        self._page_request_id += 1
+        self.view.set_page_loading(False)
         self.model.run = run
+        self._show_selection_count()
+        self.model.set_page(0, (), 0)
         self._update_export_enabled()
         self.model.min_score = run.threshold if run else None
         self.model.recording_id = None
@@ -460,9 +440,7 @@ class DetectionsController(QObject):
     def _grouping_progress(self, request_id, counts):
         if request_id == self._group_request_id and self._group_cancel_event is not None:
             assigned, total = counts
-            self.view.group_status.setText(
-                f"Grouping: {assigned:,} / {total:,} detections…"
-            )
+            self.view.update_grouping_progress(assigned, total)
 
     @Slot(int, object)
     def _grouping_ready(self, request_id, grouping):
@@ -528,35 +506,46 @@ class DetectionsController(QObject):
         run = self.model.run
         if run is None:
             return
-        try:
-            total = self.store.count_detections(
-                run.run_id, min_score=self.model.min_score,
-                recording_id=self.model.recording_id,
-            )
-            page = min(int(page), max(0, (total - 1) // PAGE_SIZE))
-            rows = self.store.list_detections(
-                run.run_id, min_score=self.model.min_score,
-                recording_id=self.model.recording_id,
-                sort_by=self.model.sort_by, descending=self.model.descending,
-                limit=PAGE_SIZE, offset=page * PAGE_SIZE,
-                sort_value=self._sort_value(run),
-                grouping_id=(self.model.grouping.grouping_id
-                             if self.model.grouping is not None else None),
-            )
-        except Exception as exc:
-            self._show_empty(f"Could not load detections: {exc}")
+        self._page_request_id += 1
+        request_id = self._page_request_id
+        min_score, recording_id = self.model.min_score, self.model.recording_id
+        sort_by, descending = self.model.sort_by, self.model.descending
+        grouping_id = self.model.grouping.grouping_id if self.model.grouping is not None else None
+        metadata_source = self.metadata.snapshot()
+        store = self.store
+        sort_value = self._sort_value(run, metadata=metadata_source)
+        page = max(0, int(page))
+        self.model.set_page(page, (), self.model.total)
+        self._page_groups = ()
+        self.view.show_page((), ())
+        self.view.show_details(None, None, None)
+        self.view.set_navigation(0, 0, 0, 0)
+        self.view.show_status("Loading detections…")
+        self.view.set_page_loading(True)
+
+        def job():
+            total = store.count_detections(run.run_id, min_score=min_score, recording_id=recording_id)
+            actual_page = min(page, max(0, (total - 1) // PAGE_SIZE))
+            rows = store.list_detections(run.run_id, min_score=min_score, recording_id=recording_id,
+                sort_by=sort_by, descending=descending, limit=PAGE_SIZE, offset=actual_page * PAGE_SIZE,
+                sort_value=sort_value, grouping_id=grouping_id)
+            metadata = tuple(metadata_source.resolve(run, detection) for detection in rows)
+            membership = (store.temporal_groups_for_page(grouping_id, (row.ref for row in rows))
+                          if grouping_id is not None else {})
+            return run.run_id, actual_page, rows, total, metadata, membership, select_local
+
+        self.page_jobs.submit(request_id, job)
+
+    @Slot(int, object)
+    def _page_ready(self, request_id, result):
+        if request_id != self._page_request_id or self.model.run is None:
             return
+        run_id, page, rows, total, metadata, membership, select_local = result
+        if run_id != self.model.run.run_id:
+            return
+        self.view.set_page_loading(False)
         self.model.set_page(page, rows, total)
-        metadata = tuple(self.metadata.resolve(run, detection) for detection in rows)
-        try:
-            membership = (
-                self.store.temporal_groups_for_page(
-                    self.model.grouping.grouping_id, (row.ref for row in rows)
-                ) if self.model.grouping is not None else {}
-            )
-        except Exception as exc:
-            self._show_empty(f"Could not load temporal group membership: {exc}")
-            return
+        select_local = min(max(0, select_local), max(0, len(rows) - 1))
         self._page_groups = tuple(membership.get(row.ref) for row in rows)
         self.view.show_page(
             rows, metadata, selected_row=select_local if rows else None,
@@ -584,7 +573,14 @@ class DetectionsController(QObject):
             run, sort_by, recording_id, chunk_index,
         )
 
+    @Slot(int, str)
+    def _page_failed(self, request_id, message):
+        if request_id == self._page_request_id:
+            self._show_empty(f"Could not load detections: {message}")
+
     def _show_empty(self, message):
+        self.view.set_page_loading(False)
+        self._page_request_id += 1
         self._page_groups = ()
         self.model.set_page(0, (), 0)
         self._update_export_enabled()
@@ -617,93 +613,124 @@ class DetectionsController(QObject):
             status = (status + " " if status else "") + "Selected source: " + str(source_status) + "."
         self.view.show_status(status)
     @Slot(int, object)
-    def show_label_context_menu(self, local_row, global_position):
+    def show_detection_context_menu(self, local_row, global_position):
         run = self.model.run
         if run is None or not 0 <= local_row < len(self.model.rows):
             return
         detection = self.model.rows[local_row]
         # Right-click changes the inspector selection but never starts playback.
         self._select_row(local_row)
-        compatible = tuple(
-            (definition.classifier_id, definition.name,
-             definition.label_for(detection.ref))
-            for definition in self.active_learning_model.classifier_definitions
-            if getattr(definition, "embedding_space", None) == run.embedding_space
-        )
-        # Put the scan's classifier first, followed by other compatible models.
-        compatible = tuple(sorted(
-            compatible, key=lambda item: (item[0] != run.classifier_id, item[1].lower())
-        ))
         self.view.set_context_group(
             self._page_groups[local_row]
             if 0 <= local_row < len(self._page_groups) else None
         )
-        self.view.set_context_label_refs(
-            self.model.label_targets_for(detection.ref),
+        self.view.set_context_action_refs(
+            self.model.action_targets_for(detection.ref),
             outside_selection=(
                 self.model.selection_count > 0
                 and detection.ref not in self.model.selected_refs
             ),
         )
-        self.view.show_human_label_menu(global_position, detection, run, compatible)
+        self.view.show_verification_menu(global_position, detection, run,
+            can_train=self._can_add_training(run), can_verify=self._can_verify())
+
+    def _can_verify(self):
+        return (not self.is_busy and self._selection_cancel_event is None
+                and self.model.run is not None)
+
+    def _can_add_training(self, run):
+        active = self.active_learning_model
+        return (run is not None and self._can_verify()
+                and not active.library_operation_running and not active.round_running
+                and active.status is not ActiveLearningStatus.PREPARING
+                and any(item.classifier_id == run.classifier_id
+                        and item.embedding_space == run.embedding_space
+                        for item in active.classifier_definitions))
+
+    def _valid_action_refs(self, run_id, refs):
+        run = self.model.run
+        if run is None or run.run_id != run_id or not refs:
+            return False
+        # A right-click outside the selection targets only that visible row.
+        return (refs == self.model.selected_refs or
+                len(refs) == 1 and any(row.ref in refs for row in self.model.rows))
 
     @Slot()
-    def label_selected(self):
-        """Show label actions for the explicit bulk selection, not the inspector row."""
-        run = self.model.run
-        if run is None or self._selection_cancel_event is not None:
-            return
-        refs = frozenset(self.model.selected_refs)
-        if not refs:
-            self.view.show_status("Select detections before labelling.")
-            return
-        compatible = tuple(sorted(
-            (
-                (definition.classifier_id, definition.name)
-                for definition in self.active_learning_model.classifier_definitions
-                if getattr(definition, "embedding_space", None) == run.embedding_space
-            ), key=lambda item: (item[0] != run.classifier_id, item[1].lower())
-        ))
-        self.view.show_selection_label_menu(run, refs, compatible)
+    def verify_selected(self):
+        if self._can_verify() and self.model.selected_refs:
+            self.view.show_selection_verification_menu(self.model.run, frozenset(self.model.selected_refs))
 
-    @Slot(object, object, str, object)
-    def request_human_label(self, ref, embedding_space, classifier_id, label):
-        # A menu may outlive the active page/run if a modal event loop runs.
-        # The AL controller enforces compatibility and the current round state.
-        if not any(
-            definition.classifier_id == classifier_id
-            and getattr(definition, "embedding_space", None) == embedding_space
-            for definition in self.active_learning_model.classifier_definitions
-        ):
-            self.view.show_status("Classifier is missing or uses a different embedding space.")
-            return
-        self.label_detection_requested.emit(classifier_id, ref, embedding_space, label)
+    @Slot()
+    def training_selected(self):
+        if self._can_add_training(self.model.run) and self.model.selected_refs:
+            self.view.show_training_menu(self.model.run, frozenset(self.model.selected_refs))
 
-    @Slot(object, str, object, str, object)
-    def request_human_labels(self, refs, run_id, embedding_space, classifier_id, label):
-        """Send a selected batch through Active Learning's existing label store."""
-        run = self.model.run
+    @Slot(object, str, str)
+    def request_verification(self, refs, run_id, decision):
         refs = frozenset(refs)
-        if (run is None or run.run_id != run_id
-                or run.embedding_space != embedding_space):
-            self.view.show_status("Saved scan changed; labels were not applied.")
+        if not self._can_verify() or not self._valid_action_refs(run_id, refs):
+            self.view.show_status("Scan or selection changed; verification was not applied.")
             return
-        if self._selection_cancel_event is not None:
-            self.view.show_status("Wait for selection to finish before labelling.")
+        self._verification_request_id += 1
+        request_id = self._verification_request_id
+        self._verifying = True
+        self._update_scan_enabled()
+        self._update_export_enabled()
+        self.view.show_status("Saving verification…")
+        self.view.set_action_progress(PreparationProgress("Saving verification"))
+        store = self.store
+
+        def job():
+            return run_id, store.set_verifications(run_id, refs, decision,
+                progress=partial(self.verification_jobs.report_progress, request_id))
+
+        try:
+            if not self.verification_jobs.submit(request_id, job):
+                raise RuntimeError("Verification worker is closed")
+        except Exception as exc:
+            self._verification_failed(request_id, str(exc))
+
+    @Slot(int, object)
+    def _verification_progress(self, request_id, state):
+        if request_id == self._verification_request_id and self._verifying:
+            self.view.set_action_progress(state)
+
+    @Slot(int, object)
+    def _verification_ready(self, request_id, result):
+        if request_id != self._verification_request_id:
             return
-        if (not refs or refs != self.model.selected_refs):
-            self.view.show_status("Selection changed; labels were not applied.")
+        self._verifying = False
+        self.view.set_action_progress(None)
+        run_id, changed = result
+        self._update_scan_enabled()
+        self._update_export_enabled()
+        if self.model.run is not None and self.model.run.run_id == run_id:
+            selected = self.model.selected_index
+            self._load_page(self.model.page, select_local=selected % PAGE_SIZE if selected is not None else 0)
+        self.view.show_status(f"Saved verification for {changed:,} changed detections.")
+
+    @Slot(int, str)
+    def _verification_failed(self, request_id, message):
+        if request_id != self._verification_request_id:
             return
-        if not any(
-            definition.classifier_id == classifier_id
-            and definition.embedding_space == embedding_space
-            for definition in self.active_learning_model.classifier_definitions
-        ):
-            self.view.show_status("Classifier is missing or uses a different embedding space.")
+        self._verifying = False
+        self.view.set_action_progress(None)
+        self._update_scan_enabled()
+        self._update_export_enabled()
+        self.view.show_status(f"Could not save verification: {message}")
+
+    @Slot(object, str, object)
+    def request_training_examples(self, refs, run_id, label):
+        """Only this explicit action can change training data."""
+        refs = frozenset(refs)
+        run = self.model.run
+        if not self._can_add_training(run) or not self._valid_action_refs(run_id, refs):
+            self.view.show_status("Selection changed or classifier cannot train on these embeddings.")
             return
-        self.label_detections_requested.emit(
-            classifier_id, tuple(refs), embedding_space, label
-        )
+        from src.ActiveLearner import BinaryLabel
+        if not isinstance(label, BinaryLabel):
+            return
+        self.training_examples_requested.emit(run.classifier_id, tuple(refs), run.embedding_space, label)
 
     @Slot(object)
     def set_visible_selection(self, refs):
@@ -718,14 +745,17 @@ class DetectionsController(QObject):
     def _show_selection_count(self):
         self.view.set_selection_state(
             self.model.selection_count,
-            available=self.model.run is not None,
+            available=self.model.run is not None and not self.is_busy,
             busy=self._selection_cancel_event is not None,
+            can_train=self._can_add_training(self.model.run),
+            saving=self._verifying,
         )
 
     def _cancel_selection_request(self):
         self._selection_request_id += 1
         if self._selection_cancel_event is not None:
             self._selection_cancel_event.set()
+            self.view.set_action_progress(None)
         self._selection_cancel_event = None
 
     @Slot()
@@ -765,6 +795,8 @@ class DetectionsController(QObject):
 
     def _begin_selection(self, *, grouping_id, group_id, respect_filters, description):
         """Resolve potentially thousands of refs off-thread, without GUI stalls."""
+        if self.is_busy:
+            return
         self._cancel_selection_request()
         request_id = self._selection_request_id
         cancel = Event()
@@ -773,9 +805,17 @@ class DetectionsController(QObject):
         min_score = self.model.min_score if respect_filters else None
         recording_id = self.model.recording_id if respect_filters else None
         self._show_selection_count()
-        self.view.show_status(f"Selecting {description}…")
+        stage = f'Selecting {description}'
+        self.view.show_status(stage + '…')
+        self.view.set_action_progress(PreparationProgress(stage))
 
         def job():
+            reporter = PreparationReporter(partial(self.selection_jobs.report_progress, request_id))
+            total = (self.store.count_detections(run_id, min_score=min_score, recording_id=recording_id)
+                     if grouping_id is None else None)
+            if cancel.is_set():
+                return (run_id, None, description)
+            reporter.update(stage, 0, total)
             result = set()
             for ref in self.store.iter_selection_refs(
                 run_id, min_score=min_score, recording_id=recording_id,
@@ -784,11 +824,17 @@ class DetectionsController(QObject):
                 if cancel.is_set():
                     return (run_id, None, description)
                 result.add(ref)
+                reporter.update(stage, len(result), total)
             if cancel.is_set():
                 return (run_id, None, description)
             return (run_id, result, description)
 
         self.selection_jobs.submit(request_id, job)
+
+    @Slot(int, object)
+    def _selection_progress(self, request_id, state):
+        if request_id == self._selection_request_id and self._selection_cancel_event is not None:
+            self.view.set_action_progress(state)
 
     @Slot(int, object)
     def _selection_ready(self, request_id, payload):
@@ -798,6 +844,7 @@ class DetectionsController(QObject):
         if self.model.run is None or self.model.run.run_id != run_id:
             return
         self._selection_cancel_event = None
+        self.view.set_action_progress(None)
         if refs is None:
             self._show_selection_count()
             return
@@ -814,6 +861,7 @@ class DetectionsController(QObject):
         if request_id != self._selection_request_id:
             return
         self._selection_cancel_event = None
+        self.view.set_action_progress(None)
         self._show_selection_count()
         self.view.show_status(f"Selection failed: {message}")
 
@@ -826,7 +874,7 @@ class DetectionsController(QObject):
         self._move(1)
 
     def _move(self, amount):
-        if self.model.total == 0:
+        if not self.model.rows:
             return
         current = self.model.selected_index
         target = (0 if current is None else current + amount)
@@ -911,7 +959,7 @@ class DetectionsController(QObject):
         parameters = definition.classifier_parameters
         try:
             # Always resolve the current project pipeline, not the training
-            # directory attached to the global classifier.
+            # directory used to train the classifier.
             corpus_job = self.scan_corpus_job(definition)
         except Exception as exc:
             self.view.show_status(f"Could not prepare scan: {exc}")
@@ -985,7 +1033,7 @@ class DetectionsController(QObject):
         self._scan_cancel_event = None
         self._update_scan_enabled()
         self._update_export_enabled()
-        self._historical_classifier_ids = self.store.classifier_ids()
+        self._historical_classifier_ids = tuple(sorted(set(self._historical_classifier_ids) | {run.classifier_id}))
         if run.classifier_id == self.model.classifier_id:
             self.refresh_runs(preferred_id=run.run_id)
         else:
@@ -1011,7 +1059,7 @@ class DetectionsController(QObject):
     @Slot()
     def export_csv(self):
         """Export from SQLite (not from the visible 200-row table page)."""
-        if self.model.run is None or self._exporting or self.model.scanning:
+        if self.model.run is None or self.is_busy:
             return
         run = self.model.run
         chosen = self.view.choose_csv_export(
@@ -1035,8 +1083,9 @@ class DetectionsController(QObject):
         filtered = scope is True or scope == "filtered"
         selected_refs = (frozenset(self.model.selected_refs)
                          if scope == "selected" else None)
-        # Snapshot active context and labels before entering the worker thread;
-        # switching classifier/pipeline while exporting must not affect CSV rows.
+        # Snapshot active context before entering the worker thread; switching
+        # pipeline while exporting must not affect CSV rows. Verification writes
+        # are excluded for the duration of an export.
         metadata = self.metadata.snapshot()
         filters = dict(
             min_score=self.model.min_score if filtered else None,
@@ -1084,9 +1133,7 @@ class DetectionsController(QObject):
                 or self._export_cancel_event is None
                 or self._export_cancel_event.is_set()):
             return
-        self.view.show_export_status(
-            f"Exporting CSV: {progress.written:,} / {progress.total:,} detections"
-        )
+        self.view.update_export_progress(progress.written, progress.total)
 
     @Slot(int, object)
     def _export_ready(self, request_id, result):
@@ -1116,7 +1163,7 @@ class DetectionsController(QObject):
 
     @property
     def is_busy(self):
-        return self.model.scanning or self._exporting
+        return self.model.scanning or self._exporting or self._verifying
 
     @property
     def grouping_preferred(self):
@@ -1125,18 +1172,22 @@ class DetectionsController(QObject):
     @property
     def background_jobs(self):
         return (self.selection_jobs, self.grouping_jobs, self.provenance_jobs,
-                self.scan_jobs, self.export_jobs)
+                self.scan_jobs, self.export_jobs, self.page_jobs, self.verification_jobs)
 
     def restore_selection(self, refs, page):
         self.model.selected_refs = set(refs)
         self._show_selection_count()
-        if page:
+        if self.model.run is not None:
             self._load_page(page)
 
     def shutdown(self):
         self._scan_request_id += 1
         self._export_request_id += 1
         self._provenance_request_id += 1
+        self._page_request_id += 1
+        self._verification_request_id += 1
+        self.verification_jobs.shutdown()
+        self.page_jobs.shutdown()
         self.blockSignals(True)
         self._cancel_selection_request()
         self.selection_jobs.shutdown()

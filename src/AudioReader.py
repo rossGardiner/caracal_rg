@@ -1,5 +1,8 @@
 import math
 from bisect import bisect_right
+from concurrent.futures import ThreadPoolExecutor, wait
+from contextlib import contextmanager
+from time import perf_counter
 import os
 from dataclasses import dataclass
 
@@ -7,6 +10,7 @@ import numpy as np
 import soundfile as sf
 
 from src.AudioBuffer import AudioBuffer
+from src.AudioContentIdentity import verify_audio_file
 
 try:
     from caracal.datagetter import DataGetter
@@ -63,10 +67,15 @@ class AudioReader:
         self._cached_path = None
         self._cached_audio = None
         self._cached_sample_rate = None
+        self._cached_stamp = None
         # Opt-in for incremental batch reads of immutable recording packets.
         self.cache_recording_metadata = False
         self._metadata_packet = None
         self._metadata = None
+        self.timings = None
+        self._prefetch_enabled = False
+        self._prefetch_executor = None
+        self._prefetch = None  # (path, expected stamp, future); one slot only
 
     # ======================================================
     # Recording information
@@ -347,6 +356,8 @@ class AudioReader:
         start_sample: int,
         sample_count: int,
         metadata: AudioMetadata | None = None,
+        *,
+        validate_source=False,
     ):
         """
         Seek into the physical WAV files and read only one range.
@@ -420,6 +431,9 @@ class AudioReader:
                 - overlap_start
             )
 
+            stamp = self._expected_stamp(packet, file_index) if validate_source else None
+            if stamp is not None:
+                verify_audio_file(audio_path, stamp)
             if self.is_caracal:
                 audio, loaded_sample_rate = (
                     self._read_caracal_range(
@@ -437,6 +451,9 @@ class AudioReader:
                         sample_count=frames_to_read,
                     )
                 )
+
+            if stamp is not None:
+                verify_audio_file(audio_path, stamp)
 
             if loaded_sample_rate != metadata.sample_rate:
                 raise ValueError(
@@ -622,7 +639,8 @@ class AudioReader:
 
         metadata = self.get_metadata(packet)
         if self._generic_mono(packet):
-            return self._read_samples_direct(packet, start_sample, sample_count, metadata)
+            return self._read_samples_direct(packet, start_sample, sample_count, metadata,
+                                             validate_source=True)
         sample_rate = metadata.sample_rate
         total_samples = metadata.total_samples
 
@@ -678,7 +696,7 @@ class AudioReader:
 
             audio, loaded_sample_rate = (
                 self._load_file(
-                    audio_path
+                    audio_path, expected_stamp=self._expected_stamp(packet, file_index)
                 )
             )
 
@@ -726,31 +744,99 @@ class AudioReader:
     # Physical file loading
     # ======================================================
 
-    def _load_file(
-        self,
-        audio_path,
-    ):
+    @staticmethod
+    def _expected_stamp(packet, file_index):
+        # The fingerprint manifest and physical paths have the same order.
+        # O(1) lookup, including for chunks spanning two or more files.
+        if packet.audio_content_id is None:
+            return None
+        if len(packet.audio_file_stamps) != len(packet.audio_paths):
+            raise ValueError('Identified recording has incomplete file stamps')
+        path, stamp = packet.audio_file_stamps[file_index]
+        if path != os.path.abspath(packet.audio_paths[file_index]):
+            raise ValueError('Recording paths changed. Refresh recordings.')
+        return stamp
+
+    @contextmanager
+    def read_ahead(self, packet):
+        """Scope one optional whole-file read-ahead worker to a recording.
+
+        Generic mono WAVs already use range reads; do not decode entire files
+        for that path. Never leave a speculative read running after this scope.
+        The pipeline worker (not the GUI) waits for an in-flight decoder on exit.
         """
-        Load one physical WAV.
+        self._prefetch_enabled = not self._generic_mono(packet)
+        previous_metadata_policy = self.cache_recording_metadata
+        self.cache_recording_metadata = True
+        try:
+            yield self._prefetch_enabled
+        finally:
+            self._prefetch_enabled = False
+            self.cache_recording_metadata = previous_metadata_policy
+            if not previous_metadata_policy:
+                self._metadata_packet = self._metadata = None
+            try:
+                if self._prefetch_executor is not None:
+                    self._prefetch_executor.shutdown(wait=True, cancel_futures=True)
+            finally:
+                self._prefetch_executor = None
+                self._prefetch = None
 
-        The most recently accessed WAV is cached because
-        sequential 5-second reads will usually hit the same
-        physical file many times.
+    def prefetch_file(self, packet, file_index):
+        """Schedule one required physical file without mutating the read cache."""
+        if not self._prefetch_enabled or self._prefetch is not None:
+            return
+        path = packet.audio_paths[file_index]
+        stamp = self._expected_stamp(packet, file_index)
+        if (path, stamp) == (self._cached_path, self._cached_stamp):
+            return
+        if self._prefetch_executor is None:
+            self._prefetch_executor = ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="audio-prefetch")
+        future = self._prefetch_executor.submit(self._decode_file, path, stamp)
+        self._prefetch = (path, stamp, future)
 
-        This legacy whole-file path is retained for
-        AudioBufferLoader. Explorer window reads use direct seeks
-        instead.
-        """
+    def _load_file(self, audio_path, *, expected_stamp=None):
+        """Return a validated decoded snapshot, consuming read-ahead if present."""
+        key = (audio_path, expected_stamp)
+        if key == (self._cached_path, self._cached_stamp):
+            return self._cached_audio, self._cached_sample_rate
 
-        if (
-            audio_path
-            == self._cached_path
-        ):
-            return (
-                self._cached_audio,
-                self._cached_sample_rate,
-            )
+        prefetched = self._prefetch
+        if prefetched is not None:
+            self._prefetch = None
+            future = prefetched[2]
+            if key == prefetched[:2]:
+                start = perf_counter()
+                audio, sample_rate, elapsed = future.result()
+                if self.timings is not None:
+                    self.timings.record('prefetch_wait', perf_counter() - start)
+                    self.timings.record('prefetched_wav_decode', elapsed)
+            else:
+                # An unexpected access pattern must not leave another whole
+                # WAV decoding concurrently with a synchronous fallback.
+                future.cancel()
+                if not future.cancelled():
+                    wait((future,))
+                audio, sample_rate, elapsed = self._decode_file(*key)
+                if self.timings is not None:
+                    self.timings.record('sync_wav_decode', elapsed)
+        else:
+            audio, sample_rate, elapsed = self._decode_file(*key)
+            if self.timings is not None:
+                self.timings.record('sync_wav_decode', elapsed)
 
+        self._cached_path, self._cached_stamp = key
+        self._cached_audio, self._cached_sample_rate = audio, sample_rate
+        return audio, sample_rate
+
+    def _decode_file(self, audio_path, expected_stamp):
+        """Decode and validate a WAV; safe to call from the read-ahead worker."""
+        started = perf_counter()
+        # A decoded whole-file snapshot can be reused without touching disk.
+        # Check before and after the actual read, not every chunk or write.
+        if expected_stamp is not None:
+            verify_audio_file(audio_path, expected_stamp)
         file_info = sf.info(
             audio_path
         )
@@ -805,19 +891,6 @@ class AudioReader:
                 f"{audio.shape}"
             )
 
-        self._cached_path = (
-            audio_path
-        )
-
-        self._cached_audio = (
-            audio
-        )
-
-        self._cached_sample_rate = int(
-            sample_rate
-        )
-
-        return (
-            self._cached_audio,
-            self._cached_sample_rate,
-        )
+        if expected_stamp is not None:
+            verify_audio_file(audio_path, expected_stamp)
+        return audio, int(sample_rate), perf_counter() - started

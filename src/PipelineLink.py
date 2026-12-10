@@ -2,27 +2,30 @@
 # This class simply extends AudioCallback to allow the registration of a further callback in the chain. 
 # A PipelineLink instance can therefore both recieve and transmit AudioPackets
 
-import json
+from contextlib import nullcontext
 from abc import abstractmethod
-from hashlib import sha256
+from src.ProcessingIdentity import canonical_json, identity
 
 
 from src.AudioCallback import AudioCallback
-from src.AudioPacket import AudioPacket
-from src.AudioBuffer import AudioBuffer
 
 class PipelineLink(AudioCallback):
     """Base class for pipeline links that can both receive and forward audio.
 
     Extends AudioCallback and provides registration for a downstream callback
-    as well as methods to emit and compute a stable configuration representation.
+    as well as recursive graph inspection. Factory-built embedding creators
+    override the configuration with the portable processing signature.
     """
     INCLUDE_IN_PIPELINE_CONFIG = True
     CONFIG_VERSION = 1  
     def __init__(self):
         self.callback = None	
         self.previous = None
+        self.timings = None  # Optional, runtime-only preparation telemetry.
         
+    def measure_stage(self, name):
+        return self.timings.measure(name) if self.timings is not None else nullcontext()
+
     def register_callback(
         self,
         callback,
@@ -71,21 +74,14 @@ class PipelineLink(AudioCallback):
 
         The JSON is stable (sorted keys, compact separators).
         """
-        return json.dumps(
-            self.configuration(),
-            sort_keys=True,
-            separators=(",", ":"),
-            allow_nan=False,
-        )
+        return canonical_json(self.configuration())
 
     def configuration_hash(self) -> str:
         """Return SHA256 hash of this link's configuration JSON.
 
         Useful to identify link versions deterministically.
         """
-        return sha256(
-            self.configuration_json().encode("utf-8")
-        ).hexdigest()
+        return identity(self.configuration())
         
     def get_config_links(self):
         """Collect configuration dicts for this link and its upstream chain.
@@ -108,21 +104,18 @@ class PipelineLink(AudioCallback):
         return links
     
     def get_config(self):
+        if not self.INCLUDE_IN_PIPELINE_CONFIG and self.previous is not None:
+            return self.previous.get_config()
         return {
             "schema_version": 1,
             "links": self.get_config_links(),
         }
         
     def get_config_json(self):
-        return json.dumps(
-            self.get_config(),
-            sort_keys=True,
-            separators=(",", ":"),
-            allow_nan=False,
-        )
+        return canonical_json(self.get_config())
     
     def get_config_hash(self):
-        return sha256(
-            self.get_config_json().encode("utf-8")
-        ).hexdigest()
+        if not self.INCLUDE_IN_PIPELINE_CONFIG and self.previous is not None:
+            return self.previous.get_config_hash()
+        return identity(self.get_config())
 

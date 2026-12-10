@@ -1,4 +1,4 @@
-"""Customer-approved copy for Guided Analysis (batches A and B)."""
+"""User-facing copy for the project workflow."""
 
 # Batch A — navigation.
 WORKFLOW = "Analysis workflow"

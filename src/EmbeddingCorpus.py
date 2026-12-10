@@ -128,7 +128,7 @@ class EmbeddingSource(Protocol):
 
     A source enumerates identities without loading all vectors, then loads only
     explicitly requested refs.  The current implementation is backed by
-    ``EmbeddingCache``; a future packed/memory-mapped store can implement the
+    ``EmbeddingStore``; a future packed/memory-mapped store can implement the
     same two operations without changing classifiers or active learning.
     """
 

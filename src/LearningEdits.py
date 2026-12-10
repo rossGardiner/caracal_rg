@@ -35,7 +35,7 @@ def set_labels(model, store, classifier_id, refs, embedding_space, label, *, adv
                        if item.classifier_id == classifier_id), None)
     if definition is None or definition.embedding_space != embedding_space:
         return False, False, 'Classifier is missing or uses a different embedding space.'
-    if (model.library_import_running or model.round_running or model.status.name == "PREPARING"):
+    if (model.library_operation_running or model.round_running or model.status.name == "PREPARING"):
         return False, False, 'Wait for the current learning operation to finish.'
     session = model.review_sessions.get(classifier_id)
     if session is not None and not session.matches(definition):
@@ -74,7 +74,7 @@ def set_labels(model, store, classifier_id, refs, embedding_space, label, *, adv
 
 
 def skip_candidate(model, store):
-    if model.library_import_running or model.round_running or model.status.name == "PREPARING":
+    if model.library_operation_running or model.round_running or model.status.name == "PREPARING":
         return False, "Wait for the current learning operation to finish."
     session = model.review_session
     candidate = model.current_candidate

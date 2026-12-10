@@ -1,26 +1,25 @@
-"""Application-wide classifier library: definitions and model revisions in SQLite.
+"""Project-owned working classifiers and fitted model revisions in SQLite.
 
-A model revision and its definition are committed together. Project archives
-reference classifier IDs; no project can overwrite the library on open.
+A revision and its definition are committed together. Published inference
+packages are separate files and are never modified by this store.
 """
 from contextlib import contextmanager
 from io import BytesIO
 import json
-import os
 from pathlib import Path
 import sqlite3
 from uuid import uuid4
 
-from src.ApplicationIdentity import STORAGE_DIRECTORY
 from src.ActiveLearningClassifierDefinition import ActiveLearningClassifierDefinition
 
 
 class ActiveLearningClassifierStore:
-    def __init__(self, path=None):
-        self.path = Path(path or self.default_path()).expanduser()
+    def __init__(self, path):
+        self.path = Path(path).expanduser()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._generation = None
         self._definitions = ()
+        self._revisions = {}
         with self._database() as db:
             db.executescript('''
                 CREATE TABLE IF NOT EXISTS library_state (id INTEGER PRIMARY KEY CHECK(id=1), generation INTEGER NOT NULL);
@@ -32,10 +31,10 @@ class ActiveLearningClassifierStore:
                     weights BLOB NOT NULL, metadata TEXT NOT NULL);
             ''')
 
-    @staticmethod
-    def default_path():
-        root = Path(os.environ.get('XDG_DATA_HOME') or Path.home() / '.local' / 'share')
-        return root / STORAGE_DIRECTORY / 'classifier-library.sqlite3'
+    @property
+    def generation(self):
+        """In-memory durable-change token for project dirty-state checks."""
+        return self._generation
 
     @contextmanager
     def _database(self):
@@ -45,7 +44,7 @@ class ActiveLearningClassifierStore:
             with db:
                 yield db
         except sqlite3.Error as exc:
-            raise OSError(f'Classifier library: {exc}') from exc
+            raise OSError(f'Project classifier store: {exc}') from exc
         finally:
             db.close()
 
@@ -57,18 +56,20 @@ class ActiveLearningClassifierStore:
         with self._database() as db:
             db.execute('BEGIN')
             generation = self._version(db)
-            definitions = tuple(ActiveLearningClassifierDefinition.from_dict(json.loads(row[0]))
-                                for row in db.execute('SELECT definition FROM classifiers ORDER BY rowid'))
+            rows = tuple(db.execute('SELECT id, definition, revision FROM classifiers ORDER BY rowid'))
+            definitions = tuple(ActiveLearningClassifierDefinition.from_dict(json.loads(row[1])) for row in rows)
+            revisions = {row[0]: row[2] for row in rows}
         self._validate_unique(definitions)
         self._generation = generation
         self._definitions = definitions
+        self._revisions = revisions
         return definitions
 
     def assert_current(self):
         """Reject stale sessions instead of overwriting another instance's work."""
         with self._database() as db:
             if self._generation != self._version(db):
-                raise OSError('The classifier library changed in another session. Reopen this project to refresh it.')
+                raise OSError('The project classifier store changed in another session. Reopen this project to refresh it.')
 
     def save(self, definitions, *, clear_model_id=None):
         self._commit(definitions, clear_model_id=clear_model_id)
@@ -105,7 +106,7 @@ class ActiveLearningClassifierStore:
             db.execute('BEGIN IMMEDIATE')
             version = self._version(db)
             if self._generation != version and not (self._generation is None and version == 0):
-                raise OSError('The classifier library changed in another session. Reopen this project to refresh it.')
+                raise OSError('The project classifier store changed in another session. Reopen this project to refresh it.')
             for old_id in previous.keys() - ids:
                 db.execute('DELETE FROM classifiers WHERE id=?', (old_id,))
             db.executemany('''INSERT INTO classifiers(id, definition) VALUES (?, ?)
@@ -119,6 +120,17 @@ class ActiveLearningClassifierStore:
             db.execute('UPDATE library_state SET generation=generation+1 WHERE id=1')
         self._generation = version + 1
         self._definitions = definitions
+        revisions = {cid: self._revisions.get(cid) for cid in ids}
+        if clear_model_id is not None and clear_model_id in revisions:
+            revisions[clear_model_id] = None
+        if new_model is not None:
+            revisions[new_model[0]] = new_model[1]
+        # Publish one immutable-by-convention mapping after a successful commit.
+        self._revisions = revisions
+
+    def cached_model_revision(self, classifier_id):
+        """Last loaded/committed revision; no disk access. For rendering only."""
+        return self._revisions.get(classifier_id)
 
     def model_state_signature(self, classifier_id):
         with self._database() as db:
@@ -137,7 +149,7 @@ class ActiveLearningClassifierStore:
         with self._database() as db:
             db.execute('BEGIN')
             if self._generation != self._version(db):
-                raise OSError('The classifier library changed. Reopen the project to refresh it.')
+                raise OSError('The project classifier store changed. Reopen the project to refresh it.')
             row = db.execute('''SELECT weights FROM revisions JOIN classifiers
                 ON revisions.id=classifiers.revision WHERE classifiers.id=?''', (classifier_id,)).fetchone()
         return torch.load(BytesIO(row[0]), map_location='cpu', weights_only=True) if row else None

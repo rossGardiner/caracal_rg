@@ -10,7 +10,6 @@ class DetectionMetadata:
 
     def __init__(self):
         self._context = None
-        self._labels = {}
 
     @property
     def space(self):
@@ -26,20 +25,10 @@ class DetectionMetadata:
     def _packet(self, recording_id):
         return self._context.packets.get(recording_id) if self._context is not None else None
 
-    def set_labels(self, labels):
-        """Human labels for the currently viewed classifier (not predictions)."""
-        self._labels = dict(labels)
-
     def snapshot(self):
-        """Freeze the current context for a background sort/page/export job.
-
-        The project can activate a different pipeline or labels can be edited
-        before a query completes. Each request must use one consistent view
-        of the recording lookup and human-label mapping.
-        """
+        """Capture the recording context for a background sort/page/export."""
         copy = DetectionMetadata()
         copy._context = self._context
-        copy._labels = self._labels.copy()
         return copy
 
     def sort_value(self, run, field, recording_id, chunk_index):
@@ -55,10 +44,8 @@ class DetectionMetadata:
                 if self.space == run.embedding_space else None
             )
             return (packet.display_name or recording_id) if packet else recording_id
-        if field == "human_label":
-            from src.EmbeddingCorpus import EmbeddingRef
-            return self._labels.get(EmbeddingRef(recording_id, chunk_index), "Unlabelled")
-        if field not in ("start_s", "end_s", "duration_s", "device_id", "capture_start"):
+        if field not in ("start_s", "end_s", "duration_s", "device_id", "capture_start",
+                         "location", "latitude", "longitude"):
             raise ValueError(f"Unsupported metadata sort column: {field}")
         from src.Detection import Detection
         from src.EmbeddingCorpus import EmbeddingRef
@@ -72,7 +59,8 @@ class DetectionMetadata:
             "recording_id": detection.ref.recording_id,
             "chunk": detection.ref.chunk_index,
             "score": detection.score,
-            "human_label": self._labels.get(detection.ref, "Unlabelled"),
+            "verification": detection.verification,
+            "location": None,
             "start_s": None,
             "end_s": None,
             "duration_s": None,
@@ -111,14 +99,22 @@ class DetectionMetadata:
         for target, keys in (
             ("device_id", ("device_id", "device", "Device ID")),
             ("card_id", ("card_id", "card", "Card ID")),
+            ("location", ("location", "site", "site_name")),
         ):
             for key in keys:
                 value = misc.get(key)
                 if isinstance(value, (str, int, float, bool)):
                     result[target] = str(value)
                     break
-        result["latitude"] = packet.lat
-        result["longitude"] = packet.lon
+        # Unknown/non-finite GPS coordinates stay blank, not invented sites.
+        from math import isfinite
+        for field, value, limit in (("latitude", packet.lat, 90), ("longitude", packet.lon, 180)):
+            try:
+                coordinate = float(value)
+                if isfinite(coordinate) and abs(coordinate) <= limit:
+                    result[field] = coordinate
+            except (TypeError, ValueError):
+                pass
         if packet.capture_start_time is not None:
             try:
                 result["capture_start"] = datetime.fromtimestamp(

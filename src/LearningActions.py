@@ -16,7 +16,7 @@ def learning_actions(model, *, busy=False, can_prepare=False, saved=False,
                      scan_blocker=None, review_available=True, compatible=True, inference_compatible=None):
     inference_compatible = compatible if inference_compatible is None else inference_compatible
     definition = model.selected_classifier
-    idle = (not busy and not model.round_running
+    idle = (not busy and not model.library_operation_running and not model.round_running
             and model.status.name != 'PREPARING' and definition is not None)
     ready = model.is_ready
     fitted = (model.learner.classifier.is_fitted if ready else saved)

@@ -1,7 +1,7 @@
 """Caracal application entry point.
 
 A single QMainWindow hosts Getting Started and successive project sessions.
-Projects own their workers and detections; classifiers are application-wide.
+Projects own their workers, working classifiers and detections.
 """
 
 import argparse
@@ -9,10 +9,11 @@ import os
 from pathlib import Path
 import sys
 
-from PySide6.QtCore import QTimer, Qt
-from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox, QProgressDialog
+from PySide6.QtCore import QTimer
+from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
 
 from src.ErrorDialogs import show_error
+from src.ArchiveProgress import ArchiveProgress
 
 from src.ApplicationTheme import apply_application_theme
 from src.MainWindow import MainWindow
@@ -94,6 +95,7 @@ def main():
             if progress is not None:
                 session.archive_ready.disconnect(install)
                 session.archive_failed.disconnect(failed)
+                session.archive_progress.disconnect(update_progress)
                 progress.close()
                 progress.deleteLater()
             transition_pending = False
@@ -116,16 +118,15 @@ def main():
                 return
             finish_open()
 
-        if project_path is None:
-            install()
-            return
-        progress = QProgressDialog("Opening project…", "", 0, 0, window)
-        progress.setCancelButton(None)
-        progress.setWindowModality(Qt.WindowModality.ApplicationModal)
-        progress.setMinimumDuration(0)
+        progress = ArchiveProgress(window, "Opening project…" if project_path is not None
+                                   else "Starting new project…")
+
+        def update_progress(state):
+            progress.update(state)
+
         session.archive_ready.connect(install)
         session.archive_failed.connect(failed)
-        progress.show()
+        session.archive_progress.connect(update_progress)
         try:
             session.prepare_open()
         except Exception as exc:
@@ -167,7 +168,7 @@ def main():
         dialog = QMessageBox(window)
         dialog.setWindowTitle(title)
         dialog.setText("Save the current project before continuing?")
-        dialog.setInformativeText("Discard loses unsaved project changes. Classifier changes are saved in the library immediately.")
+        dialog.setInformativeText("Discard loses unsaved project work, including classifier changes. Models already saved to the model library are unaffected.")
         dialog.setStandardButtons(
             QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Discard |
             QMessageBox.StandardButton.Cancel

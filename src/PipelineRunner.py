@@ -117,6 +117,7 @@ class PipelineRunner(QObject):
     started = Signal()
     workload_ready = Signal(float, int)  # estimated audio seconds, recordings
     coverage_ready = Signal(object)
+    preparation_progress = Signal(object)
     progress = Signal(int, float, float, float, float)
     finished = Signal()
     stopped = Signal()
@@ -283,7 +284,9 @@ class PipelineRunner(QObject):
 
             try:
                 if incremental:
-                    packets, coverage = work.prepare(pipeline)
+                    from src.PreparationProgress import PreparationReporter
+                    packets, coverage = work.prepare(
+                        pipeline, reporter=PreparationReporter(self.preparation_progress.emit))
                     self.coverage_ready.emit(coverage)
                     work.check()
                     pipeline.head.stream(packets)
@@ -310,17 +313,14 @@ class PipelineRunner(QObject):
             terminal = self.failed
             terminal_args = (traceback.format_exc().rstrip(),)
         finally:
-            # A stopped/failed run can still have successfully saved chunks.
-            # Keep the runner active until the worker has synchronised them.
-            # The NPZ files remain authoritative if indexing fails.
+            # Commit the last bounded batch before publishing terminal status.
+            # A failed flush is a run failure, not a successful preparation.
             if run_started:
-                for link in pipeline.links:
-                    synchronise = getattr(link, "synchronise_embedding_index", None)
-                    if callable(synchronise):
-                        try:
-                            synchronise()
-                        except Exception:
-                            _LOG.exception("Could not update embedding index; NPZ cache retained")
+                try:
+                    pipeline.flush()
+                except Exception:
+                    terminal = self.failed
+                    terminal_args = (traceback.format_exc().rstrip(),)
             with self._lock:
                 self._gate = None
                 # Retain the thread reference until the next start. Session

@@ -64,13 +64,15 @@ class TrainingExamplesDialog(QDialog):
         actions.addWidget(close)
         layout.addLayout(actions)
         self.rows = []
+        self.controller.label_edit_finished.connect(self._edit_finished)
+        self.finished.connect(self._disconnect_edit)
         self._refresh()
 
     def _definition(self):
         model = self.controller.model
         definition = model.selected_classifier
         if (definition is None or definition.classifier_id != self.classifier_id
-                or model.round_running or model.status.name == 'PREPARING'):
+                or self.controller.is_busy):
             return None
         return definition
 
@@ -85,7 +87,7 @@ class TrainingExamplesDialog(QDialog):
     def _refresh(self):
         definition = self._definition()
         wanted = self.filter.currentData()
-        matches = [item for item in definition.labels if wanted is None or item.label == wanted] if definition else []
+        matches = definition.labels_for(wanted) if definition else ()
         self.page = min(max(0, self.page), max(0, (len(matches) - 1) // self.PAGE_SIZE))
         start = self.page * self.PAGE_SIZE
         self.rows = matches[start:start + self.PAGE_SIZE]
@@ -130,4 +132,17 @@ class TrainingExamplesDialog(QDialog):
             self.classifier_id, (item.ref,), definition.embedding_space, label)
         if not ok:
             QMessageBox.warning(self, 'Could not update label', message)
-        self._refresh()
+            return
+        self.count.setText(message)
+        self._update_buttons()
+        self.previous.setEnabled(False)
+        self.next.setEnabled(False)
+        self.filter.setEnabled(False)
+
+    def _disconnect_edit(self, _result):
+        self.controller.label_edit_finished.disconnect(self._edit_finished)
+
+    def _edit_finished(self, _success, _message):
+        if self.isVisible():
+            self.filter.setEnabled(True)
+            self._refresh()

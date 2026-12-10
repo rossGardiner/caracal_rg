@@ -22,7 +22,7 @@ class EmbeddingCacheLoader(PipelineLink):
         """Create an EmbeddingCacheLoader.
 
         Args:
-            cache (EmbeddingCache): Cache to read from.
+            cache (EmbeddingStore): Cache to read from.
             embeddings_creator (EmbeddingsCreator): Used to compute pipeline hash
                 and resolve the embedding name.
 

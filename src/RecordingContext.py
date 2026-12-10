@@ -26,5 +26,8 @@ class RecordingContext:
         packet = self.packets.get(ref.recording_id)
         if packet is None:
             raise ValueError("This recording is not present in the prepared dataset.")
+        if packet.audio_content_id is not None:
+            from src.AudioContentIdentity import verify_recording
+            verify_recording(packet)
         return load_review_chunk(ref=ref, packet=packet, chunk_grid=self.grid,
                                  audio_reader=AudioReader(is_caracal=self.is_caracal))

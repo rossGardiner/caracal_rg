@@ -46,8 +46,7 @@ class ReviewSession:
                 and definition.learning_history[self.round_number - 1].timestamp == self.round_timestamp)
 
     def counts(self, definition):
-        labels = {item.ref: item.label for item in definition.labels}
-        return review_counts(self.queue, labels.get, self.skipped)
+        return review_counts(self.queue, definition.label_for, self.skipped)
 
     def with_outcomes(self, definition):
         """Update exactly the originating history row, not whichever is latest."""

@@ -8,6 +8,14 @@ from uuid import uuid4
 from src.EmbeddingCorpus import EmbeddingRef, EmbeddingSpaceKey
 
 
+VERIFICATION_STATES = ("Unreviewed", "Confirmed", "Rejected", "Uncertain")
+
+def validate_verification(value):
+    if value not in VERIFICATION_STATES:
+        raise ValueError("Invalid detection verification")
+    return value
+
+
 def _score(value, name):
     value = float(value)
     if not isfinite(value) or not 0.0 <= value <= 1.0:
@@ -29,12 +37,14 @@ class Detection:
     run_id: str
     ref: EmbeddingRef
     score: float
+    verification: str = "Unreviewed"
 
     def __post_init__(self):
         object.__setattr__(self, "run_id", _identity(self.run_id, "run_id"))
         if not isinstance(self.ref, EmbeddingRef):
             raise TypeError("ref must be an EmbeddingRef")
         object.__setattr__(self, "score", _score(self.score, "score"))
+        validate_verification(self.verification)
 
 
 @dataclass(frozen=True)

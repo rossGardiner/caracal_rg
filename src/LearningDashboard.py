@@ -227,9 +227,14 @@ class LearningDashboard(QGroupBox):
         self.setVisible(definition is not None)
         if definition is None:
             self._last_key = None
+            self._last_definition = None
             return
+        if definition is getattr(self, "_last_definition", None):
+            return
+        self._last_definition = definition
         history = definition.learning_history
-        if definition.classifier_id != self._classifier_id:
+        classifier_changed = definition.classifier_id != self._classifier_id
+        if classifier_changed:
             self._classifier_id = definition.classifier_id
             self._selected_round = None
             self._history_snapshot = ()
@@ -248,6 +253,8 @@ class LearningDashboard(QGroupBox):
                                              sum(row.epochs > 0 for row in history),
                                              sum(row.epochs for row in history), definition.learning_label_edits)):
             label.setText(f'{value:,}')
+        if not classifier_changed and history is self._history_snapshot:
+            return
         for curve, attribute in ((self.global_curve, 'innovation'), (self.target_curve, 'target_innovation')):
             _update_curve(curve, [getattr(row, attribute) for row in history])
         high = min(100., max(5., *(value * 1.08 for row in history for value in

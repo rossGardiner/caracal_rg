@@ -6,9 +6,9 @@ from src.PipelineLink import PipelineLink
 
 
 class EmbeddingCacheSaver(PipelineLink):
-    """Pipeline link that persists newly-created embeddings to an EmbeddingCache.
+    """Pipeline link that persists newly-created embeddings to an EmbeddingStore.
 
-    Works with an EmbeddingsCreator instance and an EmbeddingCache. When
+    Works with an EmbeddingsCreator instance and an EmbeddingStore. When
     an AudioBuffer reaches this link, its named embedding is written to the
     cache if it was not already loaded from cache.
     """
@@ -22,7 +22,7 @@ class EmbeddingCacheSaver(PipelineLink):
         """Create an EmbeddingCacheSaver.
 
         Args:
-            cache (EmbeddingCache): Cache object to write embeddings into.
+            cache (EmbeddingStore): Cache object to write embeddings into.
             embeddings_creator (EmbeddingsCreator): Source of embedding metadata
                 (used to resolve embedding_name).
 
@@ -42,6 +42,9 @@ class EmbeddingCacheSaver(PipelineLink):
 
         self.cache = cache
         self.embeddings_creator = embeddings_creator
+        self._pending = []
+        self._packet = None
+        self._bytes = 0
 
     def configuration_parameters(self):
         """Return configuration parameters for this link.
@@ -51,15 +54,15 @@ class EmbeddingCacheSaver(PipelineLink):
         """
         return {}
 
-    def synchronise_embedding_index(self):
-        """Populate the reference index on the pipeline worker at run end."""
-        path = self.cache.index.path
-        print(f"Updating embedding index: {path}", flush=True)
-        count = self.cache.index.count(
-            self.embeddings_creator.get_config_hash(),
-            self.embeddings_creator.embedding_name,
-        )
-        print(f"Embedding index ready: {count:,} references ({path})", flush=True)
+    def flush(self):
+        """Commit completed chunks; failed batches are never retried silently."""
+        if not self._pending:
+            return
+        rows, self._pending = self._pending, []
+        self._bytes = 0
+        # Source reads are validated by AudioBufferLoader / AudioReader.
+        with self.measure_stage('sqlite_commit'):
+            self.cache.save_batch(rows)
 
     def next_audio(self, audio):
         """Receive an AudioBuffer and save its embedding to cache if needed.
@@ -107,17 +110,16 @@ class EmbeddingCacheSaver(PipelineLink):
                     "AudioBuffer without chunk_index"
                 )
 
-            self.cache.save(
-                recording_id=audio.recording_id,
-                chunk_index=audio.chunk_index,
-                pipeline_hash=embedding["pipeline_hash"],
-                embedding_name=embedding_name,
-                values=embedding["values"],
-                metadata=embedding.get(
-                    "metadata",
-                    {},
-                ),
-            )
+            if self._packet is not audio.packet:
+                self.flush()
+                self._packet = audio.packet
+            values = embedding['values'].copy()
+            self._pending.append((audio.recording_id, audio.chunk_index,
+                                  embedding['pipeline_hash'], embedding_name,
+                                  values, embedding.get('metadata', {})))
+            self._bytes += values.nbytes
+            if len(self._pending) >= 64 or self._bytes >= 8 * 1024 * 1024:
+                self.flush()
 
         if self.callback is not None:
             self.callback.next_audio(audio)

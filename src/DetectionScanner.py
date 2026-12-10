@@ -10,6 +10,7 @@ from src.BinaryEmbeddingClassifier import BinaryEmbeddingClassifier
 from src.Detection import Detection, DetectionRun
 from src.DetectionStore import DetectionStore
 from src.EmbeddingCorpus import EmbeddingCorpus
+from src.LearningMetrics import bounded_batch_size, MAX_SCORING_BATCH_BYTES
 
 
 @dataclass(frozen=True)
@@ -123,7 +124,7 @@ class DetectionScanner:
                     ))
 
             for batch in self.corpus.iter_batches(
-                batch_size=self.batch_size,
+                batch_size=bounded_batch_size(self.batch_size, self.classifier.embedding_dimension, MAX_SCORING_BATCH_BYTES),
                 progress_callback=report_loaded if (progress_callback is not None
                                                     or cancel_event is not None) else None,
             ):

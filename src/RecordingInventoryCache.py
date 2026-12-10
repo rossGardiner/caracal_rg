@@ -47,7 +47,7 @@ def _encode(packets):
     for packet in packets:
         row = {field.name: _scalar(getattr(packet, field.name))
                for field in fields(AudioPacket)
-               if field.name not in ("audio_paths", "misc_metadata")}
+               if field.name not in ("audio_paths", "misc_metadata", "recording_event_id", "audio_content_id", "audio_manifest", "audio_file_stamps")}
         row["audio_paths"] = [str(Path(path).absolute()) for path in packet.audio_paths]
         row["misc_metadata"] = {key: _scalar(value) for key, value in packet.misc_metadata.items()}
         rows.append(row)

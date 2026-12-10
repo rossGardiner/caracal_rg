@@ -1,4 +1,4 @@
-"""SQLite-backed detection results; embedding vectors remain in EmbeddingCache."""
+"""SQLite-backed detection results; embedding vectors remain in EmbeddingStore."""
 
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
@@ -6,8 +6,9 @@ import os
 from pathlib import Path
 from src.ApplicationIdentity import existing_or_default_path
 import sqlite3
+from threading import Lock
 
-from src.Detection import Detection, DetectionRun, _identity, _score
+from src.Detection import Detection, DetectionRun, _identity, _score, validate_verification
 from src.EmbeddingCorpus import EmbeddingRef, EmbeddingSpaceKey
 from src.CanonicalChunkGrid import CanonicalChunkGrid
 from src.DetectionTemporalGrouper import (
@@ -43,6 +44,8 @@ class _DetectionRunWriter:
                     raise ValueError("detection belongs to a different run")
                 if detection.score < self.run.threshold:
                     raise ValueError("detection score is below the scan threshold")
+                if detection.verification != "Unreviewed":
+                    raise ValueError("New scan detections must be unreviewed")
                 yield (
                     detection.run_id,
                     detection.ref.recording_id,
@@ -66,11 +69,14 @@ class DetectionStore:
     """Query completed detection runs in bounded pages using indexed SQL.
 
     Each operation uses its own connection; one writer can scan on a background
-    thread while readers browse previously completed runs in the GUI thread.
+    thread while background readers browse previously completed runs.
     SQLite WAL mode permits those operations to overlap.
+    Cached headers are for the single project-owned store instance. External
+    writers must not edit a live project database; reopen to see external edits.
     """
 
     def __init__(self, path=None):
+        self._run_write_lock = Lock()
         self.path = Path(path or self.default_path()).expanduser()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as connection:
@@ -86,7 +92,8 @@ class DetectionStore:
                     threshold REAL NOT NULL,
                     created_at TEXT NOT NULL,
                     scored_count INTEGER NOT NULL,
-                    detection_count INTEGER NOT NULL
+                    detection_count INTEGER NOT NULL,
+                    verification_revision INTEGER NOT NULL DEFAULT 0
                 );
                 CREATE INDEX IF NOT EXISTS idx_detection_runs_classifier
                     ON detection_runs(classifier_id, created_at DESC, run_id DESC);
@@ -97,6 +104,8 @@ class DetectionStore:
                     recording_id TEXT NOT NULL,
                     chunk_index INTEGER NOT NULL,
                     score REAL NOT NULL,
+                    verification TEXT NOT NULL DEFAULT 'Unreviewed'
+                        CHECK (verification IN ('Unreviewed', 'Confirmed', 'Rejected', 'Uncertain')),
                     PRIMARY KEY (run_id, recording_id, chunk_index)
                 );
                 CREATE INDEX IF NOT EXISTS idx_detections_score
@@ -152,6 +161,37 @@ class DetectionStore:
                     );
                 """
             )
+            # Existing v3 project databases have no independent verification.
+            # Never infer it from old classifier training labels.
+            with connection:
+                if 'verification' not in {row[1] for row in connection.execute('PRAGMA table_info(detections)')}:
+                    connection.execute("ALTER TABLE detections ADD COLUMN verification TEXT NOT NULL DEFAULT 'Unreviewed' CHECK (verification IN ('Unreviewed', 'Confirmed', 'Rejected', 'Uncertain'))")
+                if 'verification_revision' not in {row[1] for row in connection.execute('PRAGMA table_info(detection_runs)')}:
+                    connection.execute('ALTER TABLE detection_runs ADD COLUMN verification_revision INTEGER NOT NULL DEFAULT 0')
+
+            self._run_snapshot = self._read_run_snapshot(connection)
+
+    def _read_run_snapshot(self, connection):
+        rows = connection.execute("SELECT * FROM detection_runs ORDER BY run_id").fetchall()
+        return (tuple(tuple(row) for row in rows),
+                tuple(sorted((self._run_from_row(row) for row in rows),
+                             key=lambda run: (run.created_at, run.run_id), reverse=True)))
+
+    @property
+    def cached_run_signature(self):
+        """Committed headers for the project-owned store; no SQLite access."""
+        return self._run_snapshot[0]
+
+    def cached_runs(self, classifier_id=None):
+        runs = self._run_snapshot[1]
+        return runs if classifier_id is None else tuple(
+            run for run in runs if run.classifier_id == classifier_id)
+
+    def cached_run(self, run_id):
+        return next((run for run in self._run_snapshot[1] if run.run_id == run_id), None)
+
+    def cached_classifier_ids(self):
+        return tuple(sorted({run.classifier_id for run in self._run_snapshot[1]}))
 
     @staticmethod
     def default_path():
@@ -182,10 +222,10 @@ class DetectionStore:
             raise TypeError("run must be a DetectionRun")
         if run.scored_count or run.detection_count:
             raise ValueError("new runs must have zero counts")
-        with self._connect() as connection:
+        with self._run_write_lock, self._connect() as connection:
             with connection:
                 connection.execute(
-                    "INSERT INTO detection_runs VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0)",
+                    "INSERT INTO detection_runs (run_id, classifier_id, model_id, pipeline_hash, embedding_name, threshold, created_at, scored_count, detection_count) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0)",
                     (
                         run.run_id,
                         run.classifier_id,
@@ -203,9 +243,51 @@ class DetectionStore:
                     "detection_count = ? WHERE run_id = ?",
                     (writer.scored_count, writer.detection_count, run.run_id),
                 )
+                snapshot = self._read_run_snapshot(connection)
+            self._run_snapshot = snapshot
+
+    def set_verifications(self, run_id, refs, verification, *, progress=None):
+        """Atomically verify existing rows, scoped to one saved run.
+
+        No classifier store is involved. Invalid references roll back the
+        whole batch, and identical decisions do not dirty the project.
+        """
+        run_id = _identity(run_id, "run_id")
+        verification = validate_verification(verification)
+        refs = frozenset(refs)
+        if not refs or any(not isinstance(ref, EmbeddingRef) for ref in refs):
+            raise ValueError("Select valid detections")
+        from src.PreparationProgress import PreparationReporter
+        reporter = PreparationReporter(progress)
+        reporter.update('Saving verification', 0, len(refs))
+        with self._run_write_lock, self._connect() as connection:
+            with connection:
+                connection.execute("BEGIN IMMEDIATE")
+                changed = 0
+                for completed, ref in enumerate(refs, 1):
+                    key = (run_id, ref.recording_id, ref.chunk_index)
+                    row = connection.execute(
+                        "SELECT verification FROM detections WHERE run_id=? AND recording_id=? AND chunk_index=?", key
+                    ).fetchone()
+                    if row is None:
+                        raise ValueError("Detection does not belong to the saved scan")
+                    if row[0] != verification:
+                        connection.execute(
+                            "UPDATE detections SET verification=? WHERE run_id=? AND recording_id=? AND chunk_index=?",
+                            (verification, *key),
+                        )
+                        changed += 1
+                    reporter.update('Saving verification', completed, len(refs))
+                reporter.update('Committing verification')
+                if changed:
+                    connection.execute("UPDATE detection_runs SET verification_revision=verification_revision+1 WHERE run_id=?", (run_id,))
+                    snapshot = self._read_run_snapshot(connection)
+            if changed:
+                self._run_snapshot = snapshot
+        return changed
 
     def project_run_signature(self):
-        """Cheap snapshot of immutable completed runs, including empty results.
+        """Compact snapshot of completed runs and their verification revisions.
 
         Groupings are derived browsing data and do not require a project save.
         No detection rows or embedding vectors are read here.
@@ -266,7 +348,7 @@ class DetectionStore:
             where = where.replace(" AND recording_id =", " AND d.recording_id =")
             direction = "DESC" if descending else "ASC"
             query = (
-                "SELECT d.run_id, d.recording_id, d.chunk_index, d.score "
+                "SELECT d.run_id, d.recording_id, d.chunk_index, d.score, d.verification "
                 "FROM detections AS d JOIN temporal_group_members AS gm "
                 "ON gm.grouping_id = ? AND gm.run_id = d.run_id "
                 "AND gm.recording_id = d.recording_id "
@@ -281,7 +363,7 @@ class DetectionStore:
             sort_by, descending, with_metadata=sort_value is not None,
         )
         query = (
-            "SELECT run_id, recording_id, chunk_index, score FROM detections"
+            "SELECT run_id, recording_id, chunk_index, score, verification FROM detections"
             + where + " ORDER BY " + order
         )
         return query, parameters, needs_function
@@ -600,7 +682,7 @@ class DetectionStore:
         limit, offset = self._page(limit, offset)
         with self._connect() as connection:
             rows = connection.execute(
-                "SELECT d.run_id, d.recording_id, d.chunk_index, d.score "
+                "SELECT d.run_id, d.recording_id, d.chunk_index, d.score, d.verification "
                 "FROM temporal_group_members AS m "
                 "JOIN detections AS d ON d.run_id = m.run_id "
                 "AND d.recording_id = m.recording_id "
@@ -643,6 +725,7 @@ class DetectionStore:
             run_id=row["run_id"],
             ref=EmbeddingRef(row["recording_id"], row["chunk_index"]),
             score=row["score"],
+            verification=row["verification"],
         )
 
     # Only these identifiers can appear in ORDER BY. Never interpolate user
@@ -651,10 +734,13 @@ class DetectionStore:
         "score": ("score", False),
         "recording_id": ("recording_id", True),
         "chunk": ("chunk_index", False),
+        "verification": ("verification", True),
     }
     _METADATA_SORTS = {
         "recording": True,
-        "human_label": True,
+        "location": True,
+        "latitude": False,
+        "longitude": False,
         "start_s": False,
         "end_s": False,
         "duration_s": False,

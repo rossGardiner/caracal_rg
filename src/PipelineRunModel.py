@@ -43,6 +43,7 @@ class PipelineRunModel:
     error: str | None = None
     incremental: bool = False
     initial_coverage: object | None = None
+    preparation_progress: object | None = None
     # Estimated from source metadata, not a preflight scan of WAV files.
     total_audio_seconds: float | None = None
     total_recordings: int | None = None

@@ -52,7 +52,8 @@ class ActiveLearningModel:
     learner: ActiveLearner | None = None
     error: str | None = None
 
-    library_import_running: bool = False
+    library_operation_running: bool = False  # any exclusive library operation
+    library_operation: str = ""
     round_running: bool = False
     round_progress: ActiveLearningProgress | None = None
     round_error: str | None = None

@@ -6,7 +6,6 @@ import sys
 from PySide6.QtCore import QObject, Signal, Slot
 
 from src.PipelineDefinition import PipelineDefinition, StageDefinition
-from src.PipelineDefinitionStore import PipelineDefinitionStore
 from src.PipelineFactory import PipelineFactory
 from src.PipelineRunner import PipelineRunner
 from src.PipelineRunModel import PipelineRunModel, PipelineRunStatus
@@ -26,7 +25,6 @@ class PipelineController(QObject):
         pipeline_factory: PipelineFactory,
         builtin_pipeline_definitions: tuple[PipelineDefinition, ...],
         user_pipeline_definitions: tuple[PipelineDefinition, ...],
-        definition_store: PipelineDefinitionStore,
         parent=None,
     ):
         super().__init__(parent)
@@ -35,7 +33,6 @@ class PipelineController(QObject):
         self.view = None
         self.runner = runner
         self.pipeline_factory = pipeline_factory
-        self.definition_store = definition_store
         if not builtin_pipeline_definitions:
             raise ValueError("At least one built-in pipeline definition is required")
 
@@ -51,7 +48,7 @@ class PipelineController(QObject):
             definition.name
             for definition in builtin_pipeline_definitions
         }
-        self._persisted_user_definitions = {
+        self._accepted_user_definitions = {
             definition.name: definition.copy()
             for definition in user_pipeline_definitions
         }
@@ -69,6 +66,7 @@ class PipelineController(QObject):
         self.runner.started.connect(self._on_started)
         self.runner.workload_ready.connect(self._on_workload_ready)
         self.runner.coverage_ready.connect(self._on_coverage_ready)
+        self.runner.preparation_progress.connect(self._on_preparation_progress)
         self.runner.progress.connect(self._on_progress)
         self.runner.finished.connect(self._on_finished)
         self.runner.stopped.connect(self._on_stopped)
@@ -108,7 +106,7 @@ class PipelineController(QObject):
             # unfinished experimental graph must never become project state.
             definitions = {name: value for name, value in self.pipeline_definitions.items()
                            if name in self._builtin_pipeline_names}
-            definitions.update({name: value.copy() for name, value in self._persisted_user_definitions.items()})
+            definitions.update({name: value.copy() for name, value in self._accepted_user_definitions.items()})
             changed = definitions != self.pipeline_definitions
             self.pipeline_definitions = definitions
             self.model.set_available_pipelines(tuple(definitions))
@@ -120,7 +118,6 @@ class PipelineController(QObject):
     @Slot()
     def use_for_project(self):
         """Activate a saved compatible template without changing the audio source."""
-        from src.EmbeddingWorkPlanner import canonical_links
         from PySide6.QtWidgets import QMessageBox
         template = self._selected_definition()
         current = self.pipeline_definitions.get(self.GUIDED_PIPELINE_NAME)
@@ -134,14 +131,18 @@ class PipelineController(QObject):
         try:
             replacement = project_pipeline_from_template(template, current)
             self.pipeline_factory.validate_definition(replacement)
-            canonical_links(self.pipeline_factory.build(replacement, metadata_only=True))
+            cache_paths = [stage.parameters.get('cache_directory', 'cache/embeddings')
+                           for stage in replacement.stages if stage.stage_type in
+                           ('embedding_cache_loader', 'embedding_cache_saver')]
+            if len(set(cache_paths)) != 1:
+                raise ValueError('Embedding database locations must match')
             if replacement != current and QMessageBox.question(
                     self.view, "Change project pipeline?",
                     "Changing preprocessing or the embedding model may require preparing audio again and may make classifiers incompatible. Continue?",
                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                     QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
                 return
-            self._persist_definition(replacement)
+            self._accept_definition(replacement)
         except (OSError, RuntimeError, TypeError, ValueError) as exc:
             self._show_model_error(f"Cannot use pipeline for this project: {exc}")
             return
@@ -166,8 +167,28 @@ class PipelineController(QObject):
 
     GUIDED_PIPELINE_NAME = "Guided embedding pipeline"
 
+    def set_embedding_database(self, location):
+        """Change only the storage locator, never the processing identity."""
+        if self.is_busy:
+            raise RuntimeError('Wait for the current pipeline operation to finish')
+        current = self.pipeline_definitions.get(self.GUIDED_PIPELINE_NAME)
+        if current is None:
+            raise ValueError('Select recordings first')
+        replacement = current.copy()
+        for stage in replacement.stages:
+            if stage.stage_type in ('embedding_cache_loader', 'embedding_cache_saver'):
+                stage.parameters['cache_directory'] = str(location)
+        self.pipeline_factory.validate_definition(replacement)
+        self._accept_definition(replacement)
+        self.pipeline_definitions[replacement.name] = replacement
+        self._reset_run_state()
+        self.model.status = PipelineRunStatus.IDLE
+        self.model.error = None
+        self.select_pipeline(replacement.name)
+        self._emit_pipeline_definitions_changed()
+
     def configure_guided_pipeline(self, data_root: str, model_path: str) -> str:
-        """Persist a conventional embedding pipeline for the project.
+        """Accept a conventional embedding pipeline for the project.
 
         The definition is a project-owned copy of the built-in template.  No
         alternative runtime, worker, cache, or stage implementation is created.
@@ -208,7 +229,7 @@ class PipelineController(QObject):
             stages=tuple(stages),
         )
         self.pipeline_factory.validate_definition(definition)
-        self._persist_definition(definition)
+        self._accept_definition(definition)
         # A completed run of a previous pipeline/configuration is not evidence
         # that embeddings for this new configuration have been generated.
         if self.model.selected_pipeline != definition.name or existing != definition:
@@ -271,7 +292,7 @@ class PipelineController(QObject):
 
     @Slot()
     def save_pipeline(self):
-        """Persist the currently selected user pipeline definition."""
+        """Accept the currently selected user pipeline definition."""
 
         if self.is_busy or not self._selected_pipeline_is_editable():
             return
@@ -284,7 +305,7 @@ class PipelineController(QObject):
             return
 
         try:
-            self._persist_definition(definition)
+            self._accept_definition(definition)
         except (OSError, TypeError, ValueError) as exc:
             self._show_model_error(f"Could not save pipeline: {exc}")
             return
@@ -293,16 +314,15 @@ class PipelineController(QObject):
         self._apply_selected_definition()
         self.refresh_view()
 
-    def _persist_definition(self, definition):
-        """Persist templates and the active project pipeline atomically."""
-        persisted = dict(self._persisted_user_definitions)
-        persisted[definition.name] = definition.copy()
-        self.definition_store.save(tuple(persisted.values()))
-        self._persisted_user_definitions = persisted
+    def _accept_definition(self, definition):
+        """Accept a detached project edit; the archive is the durable copy."""
+        accepted = dict(self._accepted_user_definitions)
+        accepted[definition.name] = definition.copy()
+        self._accepted_user_definitions = accepted
 
     @Slot()
     def delete_pipeline(self):
-        """Delete the selected user pipeline from memory and persistence."""
+        """Delete the selected user pipeline from project state."""
 
         if self.is_busy or not self._selected_pipeline_is_editable():
             return
@@ -311,17 +331,10 @@ class PipelineController(QObject):
         if not self.view.confirm_delete_pipeline(name):
             return
 
-        persisted = dict(self._persisted_user_definitions)
-        was_persisted = persisted.pop(name, None) is not None
+        accepted = dict(self._accepted_user_definitions)
+        accepted.pop(name, None)
 
-        if was_persisted:
-            try:
-                self.definition_store.save(tuple(persisted.values()))
-            except (OSError, TypeError, ValueError) as exc:
-                self._show_model_error(f"Could not delete pipeline: {exc}")
-                return
-
-        self._persisted_user_definitions = persisted
+        self._accepted_user_definitions = accepted
         del self.pipeline_definitions[name]
         self.model.set_available_pipelines(tuple(self.pipeline_definitions))
         self._emit_pipeline_definitions_changed()
@@ -484,8 +497,7 @@ class PipelineController(QObject):
         return (self.runner,)
 
     def user_pipeline_snapshot(self):
-        return tuple(definition.copy() for name, definition in self.pipeline_definitions.items()
-                     if name not in self._builtin_pipeline_names)
+        return tuple(definition.copy() for definition in self._accepted_user_definitions.values())
 
     def shutdown(self):
         self.runner.shutdown()
@@ -516,8 +528,14 @@ class PipelineController(QObject):
         self.refresh_view()
 
     @Slot(object)
+    def _on_preparation_progress(self, state):
+        self.model.preparation_progress = state
+        self.progress_changed.emit()
+
+    @Slot(object)
     def _on_coverage_ready(self, coverage):
         self.model.initial_coverage = coverage
+        self.model.preparation_progress = None
         self.refresh_view()
 
     @Slot(int, float, float, float, float)
@@ -642,11 +660,11 @@ class PipelineController(QObject):
             return False
 
         name = self.model.selected_pipeline
-        persisted = self._persisted_user_definitions.get(name)
-        if persisted is None:
+        accepted = self._accepted_user_definitions.get(name)
+        if accepted is None:
             return True
 
-        return self._selected_definition().to_dict() != persisted.to_dict()
+        return self._selected_definition().to_dict() != accepted.to_dict()
 
     def _unique_name(self, base: str) -> str:
         if base not in self.pipeline_definitions:
@@ -675,6 +693,7 @@ class PipelineController(QObject):
         self.model.pipeline_hash = None
         self.model.incremental = False
         self.model.initial_coverage = None
+        self.model.preparation_progress = None
         self.model.chunks_processed = 0
         self.model.audio_seconds_processed = 0.0
         self.model.total_audio_seconds = None

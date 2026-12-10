@@ -3,7 +3,7 @@ from time import monotonic
 
 import pyqtgraph as pg
 
-from src import GuidedModeText as Text
+from src import WorkspaceText as Text
 from src.PreparationProgressHistory import PreparationProgressHistory
 
 

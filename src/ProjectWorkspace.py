@@ -2,24 +2,25 @@
 
 from pathlib import Path
 from functools import partial
-from time import perf_counter, sleep
+from time import perf_counter
 from threading import Event
 
 from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, QTimer, Signal, Slot
 from PySide6.QtWidgets import (
-    QComboBox, QFileDialog, QFormLayout,
-    QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QMenu,
+    QFileDialog, QFormLayout,
+    QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QMenu, QInputDialog, QDialog,
     QProgressBar, QPushButton, QScrollArea, QStackedWidget, QVBoxLayout, QWidget,
 )
 
 from src.PipelineController import PipelineController
 from src.PipelineDefinitions import DEFAULT_MODEL_PATH
-from src import GuidedModeText as Text
-from src.GuidedModeStyle import GUIDED_STYLE
-from src.GuidedWorkflowState import SetupCheck, check_setup
+from src import WorkspaceText as Text
+from src.WorkspaceStyle import WORKSPACE_STYLE
+from src.RecordingSetup import SetupCheck, check_setup
 from src.PipelineRunModel import PipelineRunStatus
 from src.ActiveLearningModel import ActiveLearningStatus
-from src.EmbeddingWorkPlanner import Coverage, canonical_links, inventory
+from src.EmbeddingWorkPlanner import Coverage, canonical_links, inventory, discover_packets
+from src.PreparationProgress import PreparationProgress, PreparationReporter
 from src.PreparationProgressPlot import PreparationProgressPlot
 from src.TrainingProgress import StageClock, format_duration
 from src.LearningSession import LearningSession
@@ -27,7 +28,7 @@ from src.LearningDashboard import LearningDashboard
 from src.LearningControls import LearningControls
 from src.LearningActions import learning_actions
 from src.RecordingContext import RecordingContext
-from src.ModelLibrary import pipeline_signature, signature_key
+from src.ProcessingIdentity import signature_key
 
 
 _ACTIVE_RUN = {
@@ -75,35 +76,65 @@ class _CoverageWorker(QRunnable):
         if self.cancelled.is_set():
             raise InterruptedError("Preparation inventory superseded")
 
-    def _inventory_progress(self, counts):
-        self._check()
-        self.signals.progress.emit(self.generation, counts)
-        sleep(0)  # Yield between syslogs, including on Python-heavy parsers.
-
     def run(self):
         try:
             self._check()
             started = perf_counter()
+            reporter = PreparationReporter(lambda state: self.signals.progress.emit(self.generation, state))
+            reporter.update('Loading processing configuration')
             pipeline = self.factory.build(self.definition, metadata_only=True)
             links = canonical_links(pipeline)
             print(f"Preparation metadata graph: {perf_counter() - started:.3f}s", flush=True)
             started = perf_counter()
-            packets = links[0].get_audio_packets(progress_callback=self._inventory_progress,
-                                                  refresh=self.refresh_inventory)
+            packets = discover_packets(links[0], self._check, reporter, refresh=self.refresh_inventory)
             self._check()
             print(f"Preparation recording inventory: {perf_counter() - started:.3f}s "
                   f"({len(packets)} recordings)", flush=True)
             started = perf_counter()
-            self.signals.progress.emit(self.generation, "cache")
-            result = inventory(pipeline, check=self._check, links=links, packets=packets)
+            result = inventory(pipeline, check=self._check, links=links, packets=packets,
+                               refresh=self.refresh_inventory, reporter=reporter)
+            reporter.update('Loading recording context')
             context = RecordingContext.from_pipeline(links[1], links[6], packets,
-                signature=signature_key(pipeline_signature(self.definition, self.factory)))
+                signature=signature_key(links[6].processing_signature))
             result = (result, context)
             print(f"Preparation embedding coverage: {perf_counter() - started:.3f}s", flush=True)
         except Exception:
             import traceback
             result = traceback.format_exc()
         self.signals.finished.emit(self.generation, result)
+
+
+class _EmbeddingTransferWorker(QRunnable):
+    """A durable database copy/merge on the existing workspace worker pool."""
+    def __init__(self, cache_location, operation, filename):
+        super().__init__()
+        self.cache_location = cache_location
+        self.operation = operation
+        self.filename = filename
+        self.signals = _SetupSignals()
+        self.cancelled = Event()
+
+    def _check(self):
+        if self.cancelled.is_set():
+            raise InterruptedError('Embedding transfer cancelled')
+
+    def run(self):
+        from src.EmbeddingStore import EmbeddingStore
+        try:
+            cache = EmbeddingStore(self.cache_location)
+            progress = lambda state: self.signals.progress.emit(0, state)
+            if self.operation == 'merge':
+                inserted, duplicates = cache.merge(self.filename, check=self._check, progress=progress)
+                message = f'Imported {inserted:,} embeddings. {duplicates:,} already present.'
+            else:
+                cache.export_snapshot(self.filename, check=self._check, progress=progress)
+                message = 'Embedding database exported.'
+            result = (True, message)
+        except InterruptedError:
+            result = (None, 'Embedding transfer cancelled; completed data was preserved.')
+        except Exception as exc:
+            result = (False, f'{type(exc).__name__}: {exc}')
+        self.signals.finished.emit(0, result)
 
 
 def _explainer(text, parent):
@@ -160,13 +191,15 @@ class ProjectWorkspace(QWidget):
         self._coverage_pending = False
         self._coverage_error = None
         self._coverage_worker = None
+        self._embedding_transfer = None
+        self._transfer_progress = None
         self._coverage_progress = None
         self._previous_run_status = None
         self._stop_and_train = False
         self._graph_definition = None
         self._training_prepare_clock = StageClock()
         self._training_round_clock = StageClock()
-        self.setStyleSheet(GUIDED_STYLE)
+        self.setStyleSheet(WORKSPACE_STYLE)
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(24, 22, 24, 22)
@@ -205,6 +238,13 @@ class ProjectWorkspace(QWidget):
         content = QVBoxLayout()
         self.step_progress = QLabel(self)
         content.addWidget(self.step_progress)
+        self.library_activity_label = QLabel(self)
+        self.library_activity_bar = QProgressBar(self)
+        self.library_activity_bar.setRange(0, 0)
+        self.library_activity_label.hide()
+        self.library_activity_bar.hide()
+        content.addWidget(self.library_activity_label)
+        content.addWidget(self.library_activity_bar)
         self.pages = QStackedWidget(self)
         self.pages.setObjectName("guided_pages")
         self.pages.addWidget(self._setup_page())
@@ -245,8 +285,9 @@ class ProjectWorkspace(QWidget):
         self.active_learning.progress_changed.connect(self.schedule_progress_refresh)
         self.pipeline.operation_state_changed.connect(self.schedule_refresh)
         self.active_learning.workspace_state_changed.connect(self.schedule_refresh)
-        self.active_learning.import_finished.connect(self._classifier_import_finished)
+        self.active_learning.classifier_added.connect(self._classifier_added)
         self.active_learning.import_failed.connect(self._classifier_import_failed)
+        self.active_learning.model_library_ready.connect(self._show_new_classifier, Qt.ConnectionType.QueuedConnection)
         self.active_learning.review_changed.connect(self.schedule_refresh)
         self.detections.scan_availability_changed.connect(self.schedule_refresh)
         self._load_configuration()
@@ -265,7 +306,10 @@ class ProjectWorkspace(QWidget):
             self._progress_timer.stop()
             self._setup_timer.stop()
             self._setup_pending = False
+            self.setup_activity.hide()
             self._setup_generation += 1
+            if self._embedding_transfer is not None:
+                self._embedding_transfer.cancelled.set()
             self._worker_pool.clear()
             self._invalidate_coverage()
 
@@ -327,6 +371,10 @@ class ProjectWorkspace(QWidget):
         self.setup_status = _value(Text.NO_SELECTION)
         self.setup_status.setTextFormat(Qt.TextFormat.PlainText)
         layout.addWidget(self.setup_status)
+        self.setup_activity = QProgressBar()
+        self.setup_activity.setRange(0, 0)
+        self.setup_activity.hide()
+        layout.addWidget(self.setup_activity)
         self.setup_model_status = _value("")
         layout.addWidget(self.setup_model_status)
         layout.addWidget(_explainer(Text.ORIGINALS, page))
@@ -365,7 +413,7 @@ class ProjectWorkspace(QWidget):
         self.embedding_progress.setRange(0, 1000)
         layout.addWidget(self.embedding_progress)
         self.embedding_progress_note = _explainer(
-            "Estimated from syslog durations, without scanning WAV files. "
+            "Estimated from recording durations and prepared chunks. "
             "Missing or skipped recordings may prevent reaching 100%.", page,
         )
         layout.addWidget(self.embedding_progress_note)
@@ -386,8 +434,21 @@ class ProjectWorkspace(QWidget):
         controls.addWidget(self.embedding_start)
         controls.addWidget(self.embedding_stop)
         self.refresh_inventory_button = _button("Refresh recording inventory", self._refresh_inventory)
-        self.refresh_inventory_button.setToolTip("Re-read recording logs and rebuild cached metadata.")
+        self.refresh_inventory_button.setToolTip("Re-read recording logs and verify audio contents again.")
         controls.addWidget(self.refresh_inventory_button)
+        self.embedding_database_button = QPushButton('Embedding database…')
+        menu = QMenu(self.embedding_database_button)
+        menu.addAction('Use existing database…', self._choose_embedding_database)
+        menu.addAction('Create database…', self._create_embedding_database)
+        menu.addAction('Use default database', lambda: self._change_embedding_database('cache/embeddings'))
+        menu.addSeparator()
+        menu.addAction('Import embeddings…', lambda: self._transfer_embeddings('merge'))
+        menu.addAction('Export database…', lambda: self._transfer_embeddings('export'))
+        self.embedding_database_button.setMenu(menu)
+        controls.addWidget(self.embedding_database_button)
+        self.cancel_transfer_button = _button('Cancel transfer', self._cancel_embedding_transfer)
+        self.cancel_transfer_button.hide()
+        controls.addWidget(self.cancel_transfer_button)
         controls.addStretch()
         layout.addLayout(controls)
         self.embedding_graph = PreparationProgressPlot(page)
@@ -423,29 +484,20 @@ class ProjectWorkspace(QWidget):
         layout.setContentsMargins(12, 8, 12, 12)
         layout.setSpacing(12)
         classifier_row = QHBoxLayout()
-        classifier_row.addWidget(QLabel("Classifier library"))
-        self.training_classifier = QComboBox()
-        self.training_classifier.setObjectName("guided_training_classifier")
-        self.training_classifier.currentIndexChanged.connect(self._select_training_classifier)
-        classifier_row.addWidget(self.training_classifier, 1)
-        self.new_classifier_button = _button("New classifier", self._new_classifier)
+        self.classifier_name = _value('No classifier selected')
+        self.classifier_name.setTextFormat(Qt.TextFormat.PlainText)
+        self.classifier_name.setStyleSheet('font-size: 19px; font-weight: 600;')
+        classifier_row.addWidget(self.classifier_name, 1)
+        self.new_classifier_button = _button('New classifier…', self._new_classifier)
         classifier_row.addWidget(self.new_classifier_button)
-        self.import_classifier_button = QPushButton('Import…')
-        import_menu = QMenu(self.import_classifier_button)
-        import_menu.addAction('Classifier package…', self._import_classifier)
-        import_menu.addAction('Legacy model folder…', lambda: self._import_classifier(folder=True))
-        from src.ResourcePaths import resource_path
-        bundled = resource_path('assets/models/lion')
-        if bundled.is_dir():
-            import_menu.addAction('Bundled Lion classifier', lambda: self._import_classifier(source=bundled))
-        self.import_classifier_button.setMenu(import_menu)
-        classifier_row.addWidget(self.import_classifier_button)
+        self.resume_classifier_button = _button('Switch classifier…', self._resume_classifier)
+        classifier_row.addWidget(self.resume_classifier_button)
+        self.publish_classifier_button = _button('Save to model library…', self._publish_classifier)
+        classifier_row.addWidget(self.publish_classifier_button)
         self.classifier_settings_button = QPushButton("Settings")
         classifier_menu = QMenu(self.classifier_settings_button)
         self.configure_classifier_action = classifier_menu.addAction("Classifier settings…", lambda: self._configure_classifier(False))
-        self.export_classifier_action = classifier_menu.addAction("Export classifier…", self._export_classifier)
-        self.refine_classifier_action = classifier_menu.addAction("Create training copy here…", self._refine_classifier)
-        classifier_menu.addAction("Delete from library…", self._delete_classifier)
+        classifier_menu.addAction("Delete from project…", self._delete_classifier)
         self.classifier_settings_button.setMenu(classifier_menu)
         classifier_row.addWidget(self.classifier_settings_button)
         layout.addLayout(classifier_row)
@@ -453,6 +505,7 @@ class ProjectWorkspace(QWidget):
         self.refine_classifier_button = _button('Create training copy here', self._refine_classifier)
         self.refine_classifier_button.hide()
         self.training_status.setStyleSheet("font-weight: 600;")
+        layout.addWidget(self.training_status)
         self.learning_dashboard = LearningDashboard(browse=self._browse_examples,
                                                     imports=lambda: self._configure_classifier(True))
         self.training_prepare_progress = QProgressBar()
@@ -480,7 +533,7 @@ class ProjectWorkspace(QWidget):
         )
         self.train_button = self.learning_controls.train_button
         layout.addWidget(self.learning_controls)
-        for widget in (self.training_status, self.refine_classifier_button, self.training_prepare_progress, self.training_prepare_timing,
+        for widget in (self.refine_classifier_button, self.training_prepare_progress, self.training_prepare_timing,
                        self.training_round, self.training_round_progress, self.training_round_timing):
             self.learning_controls.layout().addWidget(widget)
         layout.addWidget(self.learning_dashboard, 1)
@@ -529,6 +582,7 @@ class ProjectWorkspace(QWidget):
         self._setup_pending = True
         root, _ = self._setup_inputs()
         self.setup_status.setText(Text.CHECKING if root else Text.NO_SELECTION)
+        self.setup_activity.setVisible(bool(root) and self._coverage_enabled)
         self.setup_model_status.clear()
         if self._coverage_enabled:
             self._setup_timer.start()
@@ -551,6 +605,7 @@ class ProjectWorkspace(QWidget):
         if not self._coverage_enabled:
             return
         if generation == self._setup_generation:
+            self.setup_activity.hide()
             self._setup_result = result
             if not result.root:
                 message = Text.NO_SELECTION
@@ -593,6 +648,91 @@ class ProjectWorkspace(QWidget):
         if self.recording_context is not None:
             self.recording_context = None
             self.recording_context_changed.emit(None)
+
+    def _embedding_database_idle(self):
+        return (self._setup_committed() and not self.pipeline.is_busy
+                and not self._analysis_busy() and self._learning is None
+                and not self._coverage_pending)
+
+    def _choose_embedding_database(self):
+        if not self._embedding_database_idle():
+            return
+        filename, _ = QFileDialog.getOpenFileName(self, 'Use embedding database', '',
+                                                 'Embedding databases (*.sqlite3 *.sqlite *.db)')
+        if filename:
+            self._change_embedding_database(filename)
+
+    def _create_embedding_database(self):
+        if not self._embedding_database_idle():
+            return
+        filename, _ = QFileDialog.getSaveFileName(self, 'Create embedding database',
+                                                 'embeddings.sqlite3', 'Embedding databases (*.sqlite3)')
+        if filename:
+            if not filename.lower().endswith('.sqlite3'):
+                filename += '.sqlite3'
+            # Selecting a location never truncates an existing database.
+            self._change_embedding_database(filename)
+
+    def _change_embedding_database(self, location):
+        if not self._embedding_database_idle():
+            return
+        try:
+            self.pipeline.set_embedding_database(location)
+        except (OSError, RuntimeError, ValueError) as exc:
+            QMessageBox.warning(self, 'Could not select embedding database', str(exc))
+        self.refresh()
+
+    def _transfer_embeddings(self, operation):
+        if not self._embedding_database_idle():
+            return
+        if operation == 'merge':
+            filename, _ = QFileDialog.getOpenFileName(self, 'Import embeddings', '',
+                                                     'Embedding databases (*.sqlite3 *.sqlite *.db)')
+        else:
+            filename, _ = QFileDialog.getSaveFileName(self, 'Export embedding database',
+                                                     'embeddings.sqlite3', 'Embedding databases (*.sqlite3)')
+            if filename and not filename.lower().endswith('.sqlite3'):
+                filename += '.sqlite3'
+        if not filename or not self._embedding_database_idle():
+            return
+        definition = self.pipeline.pipeline_definitions[PipelineController.GUIDED_PIPELINE_NAME]
+        location = next(stage.parameters.get('cache_directory', 'cache/embeddings')
+                        for stage in definition.stages if stage.stage_type == 'embedding_cache_loader')
+        worker = _EmbeddingTransferWorker(location, operation, filename)
+        worker.signals.finished.connect(self._embedding_transfer_finished, Qt.ConnectionType.QueuedConnection)
+        worker.signals.progress.connect(self._embedding_transfer_advanced, Qt.ConnectionType.QueuedConnection)
+        self._transfer_progress = PreparationProgress('Starting embedding transfer')
+        self._embedding_transfer = worker
+        self._worker_pool.start(worker)
+        self.refresh()
+
+    @Slot()
+    def _cancel_embedding_transfer(self):
+        if self._embedding_transfer is not None:
+            self._embedding_transfer.cancelled.set()
+            self._transfer_progress = PreparationProgress('Cancelling embedding transfer')
+            self.refresh()
+
+    @Slot(int, object)
+    def _embedding_transfer_advanced(self, _number, state):
+        if self._embedding_transfer is not None and not self._embedding_transfer.cancelled.is_set():
+            self._transfer_progress = state
+            self.schedule_progress_refresh()
+
+    @Slot(int, object)
+    def _embedding_transfer_finished(self, _number, result):
+        worker, self._embedding_transfer = self._embedding_transfer, None
+        self._transfer_progress = None
+        if not self._coverage_enabled:
+            return
+        ok, message = result
+        if ok and worker is not None and worker.operation == 'merge':
+            self._invalidate_coverage()
+        self.refresh()
+        if ok is not False:
+            QMessageBox.information(self, 'Embedding database', message)
+        else:
+            QMessageBox.warning(self, 'Embedding database', message)
 
     def _refresh_inventory(self):
         if (not self._setup_committed() or self._analysis_busy() or not self._can_configure()
@@ -657,7 +797,8 @@ class ProjectWorkspace(QWidget):
         print(f"Preparation UI: snapshot applied in {perf_counter() - started:.3f}s", flush=True)
 
     def _analysis_busy(self):
-        return self.active_learning.is_busy or self.detections.is_busy
+        return (self.active_learning.is_busy or self.detections.is_busy
+                or self._embedding_transfer is not None)
 
     def _refresh_navigation(self):
         index = self.pages.currentIndex()
@@ -851,37 +992,45 @@ class ProjectWorkspace(QWidget):
         self.pipeline.start(incremental=True)
         self.refresh()
 
-    def _sync_classifier_options(self):
+    def _resume_classifier(self):
+        if not self._library_idle():
+            return
         definitions = self.active_learning.model.classifier_definitions
-        signature = tuple((d.classifier_id, d.name) for d in definitions)
-        if getattr(self, "_classifier_signature", None) != signature:
-            self._classifier_signature = signature
-            combo = self.training_classifier
-            current = combo.currentData()
-            combo.blockSignals(True)
-            combo.clear()
-            for definition in definitions:
-                combo.addItem(definition.name, definition.classifier_id)
-            index = combo.findData(current) if current else -1
-            combo.setCurrentIndex(index)
-            combo.blockSignals(False)
-        active_id = self.active_learning.model.selected_classifier_id
-        training_index = self.training_classifier.findData(active_id)
-        if self.training_classifier.currentIndex() != training_index:
-            self.training_classifier.blockSignals(True)
-            self.training_classifier.setCurrentIndex(training_index)
-            self.training_classifier.blockSignals(False)
-
-    def _select_training_classifier(self, index):
-        classifier_id = self.training_classifier.itemData(index) if index >= 0 else None
-        if classifier_id and self._learning is None:
+        if not definitions:
+            return
+        dialog = QInputDialog(self)
+        dialog.setWindowTitle('Switch project classifier')
+        dialog.setLabelText('Classifier in this project')
+        dialog.setOption(QInputDialog.InputDialogOption.UseListViewForComboBoxItems)
+        dialog.setComboBoxItems([item.name for item in definitions])
+        dialog.setComboBoxEditable(False)
+        selected = self.active_learning.model.selected_classifier
+        if selected is not None:
+            dialog.setTextValue(selected.name)
+        if dialog.exec() != QDialog.DialogCode.Accepted or not self._library_idle():
+            return
+        item = next((item for item in definitions if item.name == dialog.textValue()), None)
+        if item is not None and item in self.active_learning.model.classifier_definitions:
             if self._review_view is not None:
                 self._review_view.close()
             self._learning_message = ''
-            self.active_learning.select_classifier(classifier_id)
+            self.active_learning.select_classifier(item.classifier_id)
             self.refresh()
 
     def _new_classifier(self):
+        _, available, _, _ = self._learning_action_state()
+        if not available or not self._library_idle() or self.recording_context is None:
+            return
+        try:
+            self.active_learning.browse_model_library()
+        except Exception as exc:
+            QMessageBox.warning(self, 'Could not read model library', str(exc))
+        self.refresh()
+
+    @Slot(object)
+    def _show_new_classifier(self, entries):
+        if not self._coverage_enabled or self.pages.currentIndex() != 2:
+            return
         if (self._learning is not None or self._analysis_busy() or not self._setup_committed()
                 or self.pipeline.model.status in _ACTIVE_RUN):
             return
@@ -892,19 +1041,27 @@ class ProjectWorkspace(QWidget):
         if definition is None or self.recording_context is None:
             return
         controller = self.active_learning
+        context = self.recording_context
         try:
             existing = controller.model.classifier_definitions
             dialog = NewClassifierDialog(
                 importer=partial(import_audio, controller.pipeline_factory, definition.copy(), None),
-                budget=MAX_CLASSIFIER_BYTES, existing_names=tuple(item.name for item in existing), parent=self,
+                budget=MAX_CLASSIFIER_BYTES, existing_names=tuple(item.name for item in existing),
+                library_entries=entries, parent=self,
             )
             if not dialog.exec():
                 return
-            if (self._analysis_busy() or definition != self.pipeline.pipeline_definitions.get(name)
+            if (not self._coverage_enabled or not self._library_idle()
+                    or self.recording_context is not context
+                    or definition != self.pipeline.pipeline_definitions.get(name)
                     or existing != controller.model.classifier_definitions):
                 raise ValueError('The project changed while creating the classifier. Please try again.')
-            item = controller.create_classifier_from_audio(dialog.result_name, name, dialog.imported_examples)
-            self.detections.select_classifier(item.classifier_id)
+            if self._review_view is not None:
+                self._review_view.close()
+            if dialog.model_source is not None:
+                controller.add_shared_model(dialog.model_source, working_name=dialog.result_name)
+            else:
+                controller.create_classifier_from_audio(dialog.result_name, name, dialog.imported_examples)
             self._learning_message = ''
         except Exception as exc:
             QMessageBox.warning(self, 'Could not create classifier', str(exc))
@@ -913,31 +1070,26 @@ class ProjectWorkspace(QWidget):
     def _library_idle(self):
         return self._learning is None and not self._analysis_busy() and not self.pipeline.is_busy
 
-    def _import_classifier(self, *, folder=False, source=None):
-        from src.ModelLibrary import FILTER
+    def _publish_classifier(self):
         if not self._library_idle():
             return
-        if source is None:
-            if folder:
-                source = QFileDialog.getExistingDirectory(self, 'Select legacy classifier folder')
-            else:
-                source, _ = QFileDialog.getOpenFileName(self, 'Import classifier', '', FILTER)
-        if not source:
+        selected = self.active_learning.model.selected_classifier
+        if selected is None:
             return
-        # Recheck after a file dialog's nested event loop.
-        if not self._library_idle():
+        name, accepted = QInputDialog.getText(self, 'Save to model library',
+                                              'Model name', text=selected.name)
+        if not accepted or not name.strip():
             return
-        if self._review_view is not None:
-            self._review_view.close()
+        if not self._library_idle() or self.active_learning.model.selected_classifier != selected:
+            return
         try:
-            self.active_learning.add_shared_model(source)
-            self._learning_message = ''
+            self.active_learning.publish_selected_classifier(name.strip())
         except Exception as exc:
-            QMessageBox.warning(self, 'Could not import classifier', str(exc))
+            QMessageBox.warning(self, 'Could not save to model library', str(exc))
         self.refresh()
 
     @Slot(str)
-    def _classifier_import_finished(self, classifier_id):
+    def _classifier_added(self, classifier_id):
         self.detections.select_classifier(classifier_id)
         self._learning_message = ''
         self.schedule_refresh()
@@ -951,8 +1103,7 @@ class ProjectWorkspace(QWidget):
         if not self._library_idle():
             return
         try:
-            item = self.active_learning.create_refinement()
-            self.detections.select_classifier(item.classifier_id)
+            self.active_learning.create_refinement()
             self._learning_message = ''
         except Exception as exc:
             QMessageBox.warning(self, 'Could not create training copy', str(exc))
@@ -964,8 +1115,8 @@ class ProjectWorkspace(QWidget):
         coverage = self._coverage_now() if self._setup_committed() else None
         available = bool(coverage is not None and coverage.chunks and not self.pipeline.is_busy
                          and not self._analysis_busy() and self._learning is None)
-        saved = bool(selected and not model.library_import_running
-                     and self.active_learning.classifier_store.has_model_state(selected.classifier_id))
+        saved = bool(selected and not model.library_operation_running
+                     and self.active_learning.classifier_store.cached_model_revision(selected.classifier_id))
         matching = self.active_learning.can_train_here(selected)
         inference_matching = self.active_learning.can_infer_here(selected)
         name = model.bound_pipeline_name or PipelineController.GUIDED_PIPELINE_NAME
@@ -1026,10 +1177,6 @@ class ProjectWorkspace(QWidget):
 
     def _can_manage_examples(self):
         return self._library_idle() and self.active_learning.can_train_here(self.active_learning.model.selected_classifier)
-
-    def _export_classifier(self):
-        if self._library_idle():
-            self.active_learning.export_shared_classifier()
 
     def _delete_classifier(self):
         if self._library_idle():
@@ -1117,7 +1264,6 @@ class ProjectWorkspace(QWidget):
         """Render state and schedule coverage checks only when inputs change."""
         if self.pipeline is None or not self._coverage_enabled:
             return
-        self._sync_classifier_options()
         guided = self.pipeline.pipeline_definitions.get(PipelineController.GUIDED_PIPELINE_NAME)
         if guided != self._last_definition:
             self._load_configuration()
@@ -1149,20 +1295,29 @@ class ProjectWorkspace(QWidget):
         self.refresh_inventory_button.setEnabled(
             not busy and self._setup_committed() and not self._analysis_busy()
             and not self._coverage_pending)
+        self.embedding_database_button.setEnabled(self._embedding_database_idle())
+        self.cancel_transfer_button.setVisible(self._embedding_transfer is not None)
+        self.cancel_transfer_button.setEnabled(self._embedding_transfer is not None
+                                              and not self._embedding_transfer.cancelled.is_set())
+        if guided is not None:
+            location = next((stage.parameters.get('cache_directory', 'cache/embeddings')
+                             for stage in guided.stages if stage.stage_type == 'embedding_cache_loader'), '')
+            self.embedding_database_button.setToolTip('Default embedding database' if location == 'cache/embeddings' else location)
         self.embedding_start.setText(Text.RESUME_PROCESSING if has_audio else Text.START_PROCESSING)
         self.embedding_start.setVisible(not busy and not complete)
         self.embedding_stop.setVisible(busy and guided_run)
         self.embedding_stop.setEnabled(run.status in {PipelineRunStatus.STARTING,
                                                       PipelineRunStatus.RUNNING, PipelineRunStatus.PAUSED})
         error = self._coverage_error or (run.error if guided_run else None)
-        if self._coverage_pending:
-            counts = self._coverage_progress
-            if counts == "cache":
-                status = Text.CHECKING_EMBEDDINGS
-            elif counts is None:
-                status = "Checking recording inventory…"
-            else:
-                status = f"Checking recording inventory… {counts[0]:,}/{counts[1]:,}"
+        preflight = None
+        if self._embedding_transfer is not None:
+            preflight = self._transfer_progress or PreparationProgress('Starting embedding transfer')
+        elif self._coverage_pending:
+            preflight = self._coverage_progress or PreparationProgress('Checking recording inventory')
+        elif busy and guided_run and run.incremental and run.initial_coverage is None:
+            preflight = run.preparation_progress or PreparationProgress('Loading processing configuration')
+        if preflight is not None:
+            status = preflight.status
         elif busy and guided_run:
             status = {PipelineRunStatus.STARTING: Text.STARTING_PROCESSING,
                       PipelineRunStatus.STOPPING: Text.STOPPING_PROCESSING}.get(run.status, Text.PROCESSING)
@@ -1182,15 +1337,18 @@ class ProjectWorkspace(QWidget):
         self.embedding_error.setText(error or "")
         if not error:
             self.embedding_error.hide()
+        if preflight is None:
+            self.sidebar_progress.setRange(0, 1000)
         if coverage is not None and coverage.total > 0:
             remaining = max(0., coverage.total - coverage.prepared)
             percentage = min(1000, round(1000 * coverage.prepared / coverage.total))
-            self.embedding_progress.setRange(0, 1000)
-            self.embedding_progress.setValue(percentage)
-            self.embedding_progress.setFormat("%p%")
-            self.sidebar_progress.setValue(percentage)
-            self.sidebar_coverage.setText(Text.COVERAGE_FORMAT.format(
-                prepared=f"{coverage.prepared / 3600:.2f}", total=f"{coverage.total / 3600:.2f}"))
+            if preflight is None:
+                self.embedding_progress.setRange(0, 1000)
+                self.embedding_progress.setValue(percentage)
+                self.embedding_progress.setFormat("%p%")
+                self.sidebar_progress.setValue(percentage)
+                self.sidebar_coverage.setText(Text.COVERAGE_FORMAT.format(
+                    prepared=f"{coverage.prepared / 3600:.2f}", total=f"{coverage.total / 3600:.2f}"))
             self.embedding_total.setText(f"{coverage.total / 3600:.2f} h")
             self.embedding_audio.setText(f"{coverage.prepared / 3600:.2f} h")
             self.embedding_remaining.setText(f"{remaining / 3600:.2f} h")
@@ -1198,39 +1356,65 @@ class ProjectWorkspace(QWidget):
                                       if busy and guided_run and run.realtime_factor > 0
                                       else Text.CALCULATING if busy and guided_run else "—")
         else:
-            self.embedding_progress.setRange(0, 0 if busy or self._coverage_pending else 1000)
-            self.embedding_progress.setValue(0)
-            self.sidebar_progress.setValue(0)
-            self.sidebar_coverage.setText(status if self._coverage_pending else "—")
+            if preflight is None:
+                self.embedding_progress.setRange(0, 0 if busy else 1000)
+                self.embedding_progress.setValue(0)
+                self.sidebar_progress.setValue(0)
+                self.sidebar_coverage.setText("—")
             for label in (self.embedding_total, self.embedding_audio, self.embedding_remaining, self.embedding_eta):
                 label.setText("—")
+        # During preflight the existing bars show the current operation, not
+        # the stale percentage of audio prepared by an earlier run.
+        if preflight is not None:
+            self.embedding_progress_note.setText('Progress for the current preparation operation.')
+            self.sidebar_coverage.setText(status)
+            for bar in (self.embedding_progress, self.sidebar_progress):
+                if preflight.total is None or preflight.total == 0:
+                    bar.setRange(0, 0)
+                else:
+                    bar.setRange(0, 1000)
+                    bar.setValue(round(1000 * preflight.completed / preflight.total))
+                    bar.setFormat('%p%')
+            self.embedding_eta.setText(format_duration(preflight.remaining)
+                                       if preflight.remaining is not None else Text.CALCULATING)
+        else:
+            self.embedding_progress_note.setText(
+                'Estimated from recording durations and prepared chunks. '
+                'Missing or skipped recordings may prevent reaching 100%.')
         self.embedding_speed.setText(f"{run.realtime_factor:.2f}×" if guided_run else "—")
-        self.embedding_elapsed.setText(f"{run.elapsed_seconds:.1f} s" if guided_run else "—")
+        self.embedding_elapsed.setText(format_duration(preflight.elapsed) if preflight is not None
+                                       else f"{run.elapsed_seconds:.1f} s" if guided_run else "—")
 
         active = self.active_learning.model
+        self.library_activity_label.setText(active.library_operation + '…')
+        self.library_activity_label.setVisible(active.library_operation_running)
+        self.library_activity_bar.setVisible(active.library_operation_running)
         selected = active.selected_classifier
         actions, available, saved, matching = self._learning_action_state()
         fitted = saved and not selected.weights_stale
         learning = self._learning is not None
-        self.new_classifier_button.setEnabled(available)
-        self.training_classifier.setEnabled(self._library_idle())
-        self.import_classifier_button.setEnabled(self._library_idle())
-        self.import_classifier_button.setText("Importing…" if active.library_import_running else "Import…")
+        self.new_classifier_button.setEnabled(available and self.recording_context is not None)
+        self.classifier_name.setText(selected.name if selected is not None else 'No classifier selected')
+        self.resume_classifier_button.setVisible(any(item.classifier_id != active.selected_classifier_id
+                                                     for item in active.classifier_definitions))
+        self.resume_classifier_button.setEnabled(self._library_idle())
+        self.publish_classifier_button.setVisible(selected is not None)
+        self.publish_classifier_button.setEnabled(bool(fitted and selected.pipeline_signature and self._library_idle()))
+        self.learning_controls.setVisible(selected is not None)
+        self.learning_dashboard.setVisible(selected is not None)
+        self.classifier_settings_button.setVisible(selected is not None)
         has_seed = selected is not None and (selected.positive_count > 0 or saved)
         self.learning_controls.render(actions, stale=bool(selected and selected.weights_stale),
                                       fitted=bool(saved), can_navigate=available)
         self.classifier_settings_button.setEnabled(bool(selected and self._library_idle()))
         self.configure_classifier_action.setEnabled(self._can_manage_examples())
-        self.export_classifier_action.setEnabled(bool(fitted and selected.pipeline_signature))
         can_refine = bool(fitted and self.active_learning.can_infer_here(selected) and self._library_idle())
         self.refine_classifier_button.setVisible(can_refine and not matching)
-        self.refine_classifier_action.setVisible(not (can_refine and not matching))
-        self.refine_classifier_action.setEnabled(can_refine)
         self.learning_dashboard.set_management_enabled(self._can_manage_examples())
         preparing = active.status is ActiveLearningStatus.PREPARING
         status_text = active.status.value
-        if active.library_import_running:
-            status_text = "Importing classifier…"
+        if active.library_operation_running:
+            status_text = active.library_operation + "…"
         elif learning:
             status_text = ('Preparing classifier…' if preparing else
                            'Training / finding examples…' if self._learning.train else 'Finding examples…')
@@ -1254,7 +1438,7 @@ class ProjectWorkspace(QWidget):
             self._training_prepare_clock,
             (active.selected_classifier_id, preparing) if preparing else None,
         )
-        if self.pages.currentIndex() == 2:
+        if self.pages.currentIndex() == 2 and selected is not None:
             self.learning_dashboard.render(active)
         if active.round_progress is not None and active.round_running:
             progress = active.round_progress

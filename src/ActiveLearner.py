@@ -243,6 +243,13 @@ class ActiveLearner:
         self._labels.pop(ref, None)
         self._last_result = None
 
+    def fork_for_edit(self):
+        """Share the read-only corpus/weights, but not the mutable label map."""
+        from copy import copy
+        learner = copy(self)
+        learner._labels = dict(self._labels)
+        return learner
+
     def run_round(self, progress_callback=None, *, find_examples=True, probe_refs=ProbeRefs(), train=True):
         """Train from current labels and produce a fresh review queue.
 

@@ -14,7 +14,8 @@ def confirm_delete_classifier(parent, name: str):
     result = QMessageBox.question(
         parent,
         "Delete classifier",
-        f"Permanently delete classifier {name!r} and its saved revisions from the shared library? This affects every project.",
+        f"Delete {name!r} and its training work from this project? "
+        "Models saved to the model library are unaffected.",
         QMessageBox.Yes | QMessageBox.No,
         QMessageBox.No,
     )

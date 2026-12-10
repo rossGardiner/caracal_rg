@@ -20,8 +20,7 @@ def _embedding_pipeline_definition(
         name="Default embedding pipeline",
         description=(
             "Canonical CARACAL audio-to-Perch embedding pipeline. "
-            "Compatible cached embeddings are identified by the runtime "
-            "pipeline's existing configuration hash."
+            "Embeddings are identified by processing configuration and audio content."
         ),
         stages=(
             StageDefinition(

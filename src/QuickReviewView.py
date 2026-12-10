@@ -6,7 +6,6 @@ from PySide6.QtMultimedia import QAudio, QAudioFormat, QAudioSink, QMediaDevices
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QProgressBar, QPushButton, QSlider, QVBoxLayout, QWidget
 
 from src.Spectrogram import Spectrogram
-from src.PlaybackAudio import prepare_playback
 
 
 class QuickReviewView(QWidget):
@@ -99,6 +98,10 @@ class QuickReviewView(QWidget):
         self.review_progress = QProgressBar()
         self.review_progress.hide()
         layout.addWidget(self.review_progress)
+        self.audio_activity = QProgressBar()
+        self.audio_activity.setRange(0, 0)
+        self.audio_activity.hide()
+        layout.addWidget(self.audio_activity)
         layout.addWidget(self.spectrogram, 1)
         layout.addWidget(self.status_label)
         volume_row = QHBoxLayout()
@@ -135,7 +138,8 @@ class QuickReviewView(QWidget):
     def set_candidate_summary(self, text: str):
         self.position_label.setText(text)
 
-    def clear_chunk(self, status: str, *, can_skip: bool):
+    def clear_chunk(self, status: str, *, can_skip: bool, busy=False):
+        self.audio_activity.setVisible(busy)
         self.stop_audio()
         self._audio_chunk = None
         self.loaded_ref = None
@@ -148,6 +152,7 @@ class QuickReviewView(QWidget):
         self._set_shortcut_enabled(can_play=False, can_label=False, can_skip=can_skip)
 
     def set_chunk(self, chunk):
+        self.audio_activity.hide()
         self.stop_audio()
         self._audio_chunk = chunk
         self.loaded_ref = chunk.ref
@@ -156,11 +161,14 @@ class QuickReviewView(QWidget):
             f"{chunk.start_s:.2f}–{chunk.end_s:.2f} s · "
             f"{chunk.audio_buffer.sample_rate:,} Hz · Space to play"
         )
-        self.play_button.setEnabled(True)
+        can_play = chunk.playback_pcm is not None
+        if not can_play:
+            self.status_label.setText(f"Cannot play audio: {chunk.playback_error}")
+        self.play_button.setEnabled(can_play)
         self.positive_button.setEnabled(not self._detection_mode)
         self.negative_button.setEnabled(not self._detection_mode)
         self.skip_button.setEnabled(not self._detection_mode)
-        self._set_shortcut_enabled(can_play=True, can_label=True, can_skip=True)
+        self._set_shortcut_enabled(can_play=can_play, can_label=True, can_skip=True)
 
     def set_back_enabled(self, enabled: bool):
         """Allow Back from the end-of-queue state, even with no audio loaded."""
@@ -187,18 +195,13 @@ class QuickReviewView(QWidget):
         if self._audio_chunk is None:
             return
 
-        buffer = self._audio_chunk.audio_buffer
-        try:
-            prepared = prepare_playback(
-                buffer.waveform,
-            )
-        except ValueError as exc:
-            self.status_label.setText(f"Cannot play audio: {exc}")
+        chunk = self._audio_chunk
+        if chunk.playback_pcm is None:
+            self.status_label.setText(f"Cannot play audio: {chunk.playback_error}")
             return
-        waveform = prepared.waveform
         audio_format = QAudioFormat()
-        audio_format.setSampleRate(int(buffer.sample_rate))
-        audio_format.setChannelCount(int(waveform.shape[1]))
+        audio_format.setSampleRate(int(chunk.audio_buffer.sample_rate))
+        audio_format.setChannelCount(2)
         audio_format.setSampleFormat(QAudioFormat.SampleFormat.Float)
         device = QMediaDevices.defaultAudioOutput()
         if not device.isFormatSupported(audio_format):
@@ -206,14 +209,14 @@ class QuickReviewView(QWidget):
             return
 
         self._audio_buffer = QBuffer(self)
-        self._audio_buffer.setData(QByteArray(waveform.tobytes()))
+        self._audio_buffer.setData(QByteArray(chunk.playback_pcm))
         self._audio_buffer.open(QIODevice.OpenModeFlag.ReadOnly)
         self._audio_sink = QAudioSink(device, audio_format, self)
         self._audio_sink.setVolume(self.volume_slider.value() / 100.0)
         self._audio_sink.stateChanged.connect(self._audio_state_changed)
         self._audio_sink.start(self._audio_buffer)
         self.play_button.setText("■ Stop  [Space]")
-        if prepared.peak_limited:
+        if chunk.playback_peak_limited:
             self.status_label.setText("Playing · listening gain reduced to prevent clipping")
 
     def _volume_changed(self, value: int):

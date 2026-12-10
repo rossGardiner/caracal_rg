@@ -92,7 +92,9 @@ class QuickReviewController(QObject):
         candidate = model.current_candidate
         if candidate is None or self.active_learning.is_busy:
             self._reset_selection()
-            if model.round_running:
+            if model.library_operation_running:
+                status = model.library_operation + "…"
+            elif model.round_running:
                 status = "Learning round running…"
             elif model.review_queue and candidate is None:
                 status = (f"End of batch — {counts.remaining} unreviewed. Close and resume to revisit them."
@@ -100,7 +102,7 @@ class QuickReviewController(QObject):
             else:
                 status = "Prepare a classifier and run a learning round to review candidates."
             self.view.set_candidate_summary("Quick Review")
-            self.view.clear_chunk(status, can_skip=False)
+            self.view.clear_chunk(status, can_skip=False, busy=self.active_learning.is_busy)
             return
 
         position = model.review_position
@@ -136,7 +138,7 @@ class QuickReviewController(QObject):
             self.view.clear_chunk("The matching recording inventory is unavailable.",
                                   can_skip=can_skip)
             return
-        self.view.clear_chunk("Loading spectrogram and audio…", can_skip=can_skip)
+        self.view.clear_chunk("Loading spectrogram and audio…", can_skip=can_skip, busy=True)
         self.jobs.submit(self._request_id, partial(context.load_chunk, ref))
 
     @Slot(int, object)

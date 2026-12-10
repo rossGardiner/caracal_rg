@@ -17,7 +17,7 @@ COLUMNS = (
     "pipeline_hash", "embedding_name", "recording_id", "recording_name",
     "chunk_index", "score", "start_s", "end_s", "duration_s",
     "device_id", "card_id", "recording_capture_time_utc", "latitude",
-    "longitude", "human_label", "source_status",
+    "longitude", "location", "verification", "source_status",
 )
 
 
@@ -61,7 +61,7 @@ class DetectionExporter:
 
         A temporary file in the output folder is atomically moved into place
         only on success. The metadata resolver is an optional snapshot of the
-        current Explorer context; unavailable recording data stays blank.
+        current recording context; unavailable recording data stays blank.
         """
         if not isinstance(run, DetectionRun):
             raise TypeError("run must be a DetectionRun")
@@ -142,7 +142,8 @@ class DetectionExporter:
                         "recording_capture_time_utc": fields["capture_start"],
                         "latitude": fields["latitude"],
                         "longitude": fields["longitude"],
-                        "human_label": fields["human_label"],
+                        "location": fields["location"],
+                        "verification": fields["verification"],
                         "source_status": fields["source_status"],
                     }
                     writer.writerow({key: _csv_text(value) for key, value in row.items()})

@@ -1,10 +1,12 @@
 """Runtime-only incremental work planning for the canonical embedding pipeline.
 
-The SQLite catalogue (when current) or cache filenames are the inventory.
-No existing embedding archives are opened
-here, and cached waveform ranges are not replayed.
+Coverage is queried from the authoritative embedding database.
+Cached waveform ranges are not replayed.
 """
 from dataclasses import dataclass
+from time import perf_counter, sleep
+
+from src.PreparationProgress import PreparationReporter
 
 
 @dataclass(frozen=True)
@@ -21,19 +23,9 @@ class Coverage:
 
 def cached_indices(cache, recording_id, pipeline_hash, embedding_name, index_reader=None):
     if index_reader is not None:
-        indices = index_reader(recording_id, pipeline_hash, embedding_name)
-        if indices is not None:
-            return indices
-    directory = cache._get_path(recording_id, 0, pipeline_hash, embedding_name).parent
-    if not directory.is_dir():
-        return set()
-    result = set()
-    for path in directory.iterdir():
-        if path.suffix == '.npz' and path.stem.isascii() and path.stem.isdecimal():
-            index = int(path.stem)
-            if path.name == f'{index:08d}.npz' and path.is_file():
-                result.add(index)
-    return result
+        return index_reader(recording_id, pipeline_hash, embedding_name)
+    with cache.coverage_index() as reader:
+        return reader(recording_id, pipeline_hash, embedding_name)
 
 
 def canonical_links(pipeline):
@@ -52,15 +44,57 @@ def canonical_links(pipeline):
     links = pipeline.links
     if tuple(type(link) for link in links) != expected:
         raise ValueError('Incremental processing requires the canonical embedding pipeline')
-    if links[5].cache.root_directory != links[7].cache.root_directory:
+    if links[5].cache.path != links[7].cache.path:
         raise ValueError('Incremental processing requires matching cache locations')
     return links
 
 
-def inventory(pipeline, check=lambda: None, *, links=None, packets=None, indices_by_recording=None):
-    source, loader, _, _, _, lookup, creator, _ = (canonical_links(pipeline) if links is None else links)
+def discover_packets(source, check, reporter, *, refresh=False):
+    reporter.update('Checking recording inventory')
+
+    def progress(counts):
+        check()
+        reporter.update('Checking recording inventory', *counts)
+        sleep(0)  # Yield between syslogs, including Python-heavy parsers.
+
+    return source.get_audio_packets(progress_callback=progress, refresh=refresh)
+
+
+def identify_and_bind(packets, source, stores_and_signatures, *, check=lambda: None,
+                      refresh=False, reporter=None):
+    """Identify a source inventory and bind its event references to each store."""
+    from src.AudioContentIdentity import identify_recordings
+    reporter = reporter or PreparationReporter()
+    packets = identify_recordings(
+        packets, check=check, refresh=refresh,
+        catalogue_path=getattr(getattr(source, '_inventory_cache', None), 'path', None),
+        progress=lambda done, total: reporter.update(
+            'Checking audio fingerprints (file references)', done, total))
+    from src.ProcessingIdentity import identity
+    bound, registered = set(), set()
+    for store, signature in stores_and_signatures:
+        if id(store) not in bound:
+            store.bind_recordings(packets)
+            bound.add(id(store))
+        key = (id(store), identity(signature))
+        if key not in registered:
+            store.register_pipeline(signature)
+            registered.add(key)
+    return packets
+
+
+def inventory(pipeline, check=lambda: None, *, links=None, packets=None, indices_by_recording=None, refresh=False,
+              reporter=None):
+    reporter = reporter or PreparationReporter()
+    links = canonical_links(pipeline) if links is None else links
+    source, loader, _, _, _, lookup, creator, saver = links
     if packets is None:
-        packets = source.get_audio_packets(progress_callback=lambda _: check())
+        packets = discover_packets(source, check, reporter, refresh=refresh)
+    stores = [(link.cache, creator.processing_signature) for link in (lookup, saver)]
+    packets = identify_and_bind(packets, source, stores, check=check,
+                                refresh=refresh, reporter=reporter)
+    reporter.update('Checking embedding coverage')
+    coverage_started = perf_counter()
     total = prepared = 0.0
     chunks = 0
     seen = set()
@@ -68,39 +102,61 @@ def inventory(pipeline, check=lambda: None, *, links=None, packets=None, indices
     # Coverage is an estimate, not a claim that cached files are readable.
     grid = loader.chunk_grid
     # The graph is fixed for this inventory. Resolve the hash once, not once
-    # for every recording; keep the canonical hash algorithm unchanged.
+    # for every recording.
     pipeline_hash = creator.get_config_hash()
     embedding_name = creator.embedding_name
-    with lookup.cache.coverage_index() as index_reader:
-        for packet in packets:
+    by_content = {}
+    total_packets = len(packets)
+    reporter.update('Checking embedding coverage (recordings)', 0, total_packets)
+    # Preparation needs exact missing indices; the display only needs counts.
+    need_indices = indices_by_recording is not None
+    reader = lookup.cache.coverage_index if need_indices else lookup.cache.coverage_counts
+    with reader() as read_coverage:
+        for number, packet in enumerate(packets, 1):
             check()
             if packet.recording_id in seen:
+                reporter.update('Checking embedding coverage (recordings)', number, total_packets)
                 continue
             seen.add(packet.recording_id)
             duration = float(packet.duration)
             total += duration
-            indices = cached_indices(lookup.cache, packet.recording_id,
-                                     pipeline_hash, embedding_name, index_reader)
-            if indices_by_recording is not None:
-                indices_by_recording[packet.recording_id] = indices
+            content = packet.audio_content_id
             count = grid.chunk_count(duration)
-            for index in indices:
-                if index < count:
-                    start, end = grid.chunk_bounds(index, duration)
+            if content is not None and content in by_content:
+                result = by_content[content]
+            else:
+                result = (read_coverage(packet.recording_id, pipeline_hash, embedding_name)
+                          if need_indices else
+                          read_coverage(packet.recording_id, pipeline_hash, embedding_name, count))
+                if content is not None:
+                    by_content[content] = result
+            if need_indices:
+                indices_by_recording[packet.recording_id] = result
+                for index in result:
+                    if index < count:
+                        start, end = grid.chunk_bounds(index, duration)
+                        prepared += end - start
+                        chunks += 1
+            else:
+                found, final_present = result
+                chunks += found
+                # All but the final chunk are full-length. Use the same grid
+                # clipping as the explicit index path for a partial final chunk.
+                prepared += (found - int(final_present)) * grid.chunk_duration_s
+                if final_present:
+                    start, end = grid.chunk_bounds(count - 1, duration)
                     prepared += end - start
-                    chunks += 1
+            reporter.update('Checking embedding coverage (recordings)', number, total_packets)
+    print(f"Embedding coverage lookup: {perf_counter() - coverage_started:.3f}s "
+          f"({len(seen)} recordings, {chunks:,} cached chunks)", flush=True)
     return Coverage(total, min(total, prepared), chunks, len(seen))
 
 
 class IncrementalWork:
-    """Generate only missing chunks, resetting the filter across skipped audio.
-
-    The cache is the resume state. Continuous new chunks retain normal causal
-    filtering; a resume or gap starts with a fresh filter, deliberately allowing
-    a small boundary transient instead of replaying previously processed audio.
-    """
+    """Generate only missing independently processed chunks."""
     def __init__(self, pipeline, check):
         self.links = canonical_links(pipeline)
+        pipeline.enable_preparation_timings()
         _, self.loader, self.filter, _, _, self.lookup, self.creator, _ = self.links
         self.check = check
         self.hash = self.creator.get_config_hash()
@@ -110,22 +166,22 @@ class IncrementalWork:
         self.loader.reader.cache_recording_metadata = True
         self.indices_by_recording = {}
         self.indices = set()
-        self.previous_index = None
 
-    def prepare(self, pipeline):
-        """Discover packets and cache filenames once for this computation run."""
-        packets = self.links[0].get_audio_packets(progress_callback=lambda _: self.check())
+    def prepare(self, pipeline, reporter=None):
+        """Discover and identify recordings once for this computation run."""
+        reporter = reporter or PreparationReporter()
+        packets = discover_packets(self.links[0], self.check, reporter)
         coverage = inventory(pipeline, self.check, links=self.links, packets=packets,
-                             indices_by_recording=self.indices_by_recording)
-        return packets, coverage
+                             indices_by_recording=self.indices_by_recording, reporter=reporter)
+        return [p for p in packets if p.audio_content_id is not None], coverage
 
     def begin(self, packet, buffer_samples, requested_samples, first_index):
         self.check()
+        self.links[-1].flush()
         if packet.recording_id not in self.indices_by_recording:
             self.indices_by_recording[packet.recording_id] = cached_indices(
                 self.cache, packet.recording_id, self.hash, self.name)
         self.indices = self.indices_by_recording[packet.recording_id]
-        self.previous_index = None
         count = (requested_samples + buffer_samples - 1) // buffer_samples
         first_missing = next((i for i in range(count)
                               if first_index + i not in self.indices), count)
@@ -140,9 +196,5 @@ class IncrementalWork:
         return chunk_index in self.indices
 
     def process(self, buffer):
-        # Never carry filter state over a discontinuity in the input waveform.
-        if self.previous_index is None or buffer.chunk_index != self.previous_index + 1:
-            self.filter.filter_state = None
         self.loader.callback.next_audio(buffer)
         self.indices.add(buffer.chunk_index)
-        self.previous_index = buffer.chunk_index
