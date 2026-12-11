@@ -9,20 +9,39 @@ import os
 from pathlib import Path
 import sys
 
-from PySide6.QtCore import QTimer
-from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
+def _initialise_training_runtime():
+    """Load Adam's lazy native dependencies before Qt and multimedia.
 
-from src.ErrorDialogs import show_error
-from src.ArchiveProgress import ArchiveProgress
+    A playback-then-train sequence can segfault during Triton's first
+    import on some installations. Use the real optimiser API on a tiny
+    CPU parameter to establish the tested startup order without training
+    a model, touching CUDA, or advancing the application's random state.
+    """
+    print("Initialising PyTorch training runtime…", flush=True)
+    import torch
 
-from src.ApplicationTheme import apply_application_theme
-from src.MainWindow import MainWindow
-from src.ProjectFile import ProjectFile
-from src.ApplicationIdentity import APP_NAME, ORGANIZATION_NAME, CI_SMOKE_TEST_ENV
-from src.QtSignalHandler import QtSignalHandler
+    parameter = torch.nn.Parameter(torch.zeros(1, dtype=torch.float32, device="cpu"))
+    optimizer = torch.optim.Adam([parameter])
+    del optimizer, parameter
+    print("PyTorch training runtime ready", flush=True)
 
 
 def main():
+    # Keep all Qt and application imports below this call. Importing the
+    # GUI modules at module scope defeats the required native load order.
+    _initialise_training_runtime()
+
+    from PySide6.QtCore import QTimer
+    from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
+
+    from src.ErrorDialogs import show_error
+    from src.ArchiveProgress import ArchiveProgress
+    from src.ApplicationTheme import apply_application_theme
+    from src.MainWindow import MainWindow
+    from src.ProjectFile import ProjectFile
+    from src.ApplicationIdentity import APP_NAME, ORGANIZATION_NAME, CI_SMOKE_TEST_ENV
+    from src.QtSignalHandler import QtSignalHandler
+
     parser = argparse.ArgumentParser(add_help=False)
     choices = parser.add_mutually_exclusive_group()
     choices.add_argument("--project", default=None)

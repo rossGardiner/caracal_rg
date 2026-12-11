@@ -1,10 +1,11 @@
 """Non-modal, keyboard-first pop-out for rapid active-learning review."""
 
-from PySide6.QtCore import QByteArray, QBuffer, QIODevice, Qt, Signal
+from PySide6.QtCore import QByteArray, QBuffer, QIODevice, Qt, QTimer, Signal
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtMultimedia import QAudio, QAudioFormat, QAudioSink, QMediaDevices
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QProgressBar, QPushButton, QSlider, QVBoxLayout, QWidget
 
+from src.PlaybackAudio import PLAYBACK_FRAME_BYTES, playback_frame_at
 from src.Spectrogram import Spectrogram
 
 
@@ -33,10 +34,20 @@ class QuickReviewView(QWidget):
         self._audio_sink = None
         self._audio_buffer = None
         self.loaded_ref = None
+        self._playback_frame = 0
+        self._playback_start_frame = 0
+        self._frame_count = 0
+        self._sample_rate = 0
+        self._playback_timer = QTimer(self)
+        self._playback_timer.setInterval(33)
+        self._playback_timer.timeout.connect(self._update_playhead)
 
         self.position_label = QLabel("No review queue")
         self.position_label.setWordWrap(True)
         self.spectrogram = Spectrogram(self)
+        self.spectrogram.seek_requested.connect(self.seek_playback)
+        self.playback_time = QLabel("0.00 / 0.00 s")
+        self.playback_time.hide()
         self.status_label = QLabel("Open a review queue to begin.")
         self.status_label.setWordWrap(True)
         self.volume_label = QLabel("Volume: 80%")
@@ -48,7 +59,7 @@ class QuickReviewView(QWidget):
         self.volume_slider.setToolTip("Adjust playback volume while listening; automatic levelling is always on")
         self.volume_slider.valueChanged.connect(self._volume_changed)
 
-        self.play_button = QPushButton("▶ Play / Stop  [Space]")
+        self.play_button = QPushButton("▶ Play  [Space]")
         self.positive_button = QPushButton("✓ Target  [P]")
         self.negative_button = QPushButton("✗ Other  [N]")
         self.skip_button = QPushButton("Skip  [S]")
@@ -103,6 +114,7 @@ class QuickReviewView(QWidget):
         self.audio_activity.hide()
         layout.addWidget(self.audio_activity)
         layout.addWidget(self.spectrogram, 1)
+        layout.addWidget(self.playback_time)
         layout.addWidget(self.status_label)
         volume_row = QHBoxLayout()
         volume_row.addWidget(self.volume_label)
@@ -143,6 +155,9 @@ class QuickReviewView(QWidget):
         self.stop_audio()
         self._audio_chunk = None
         self.loaded_ref = None
+        self._frame_count = 0
+        self._sample_rate = 0
+        self.playback_time.hide()
         self.spectrogram.clear()
         self.status_label.setText(status)
         self.play_button.setEnabled(False)
@@ -157,11 +172,18 @@ class QuickReviewView(QWidget):
         self._audio_chunk = chunk
         self.loaded_ref = chunk.ref
         self.spectrogram.set_result(chunk.spectrogram)
+        self._sample_rate = int(chunk.audio_buffer.sample_rate)
+        self._frame_count = len(chunk.playback_pcm or b"") // PLAYBACK_FRAME_BYTES
+        can_play = self._frame_count > 0 and self._sample_rate > 0
+        self.spectrogram.set_playback_duration(
+            self._frame_count / self._sample_rate if can_play else None
+        )
+        self.playback_time.setVisible(can_play)
+        self._set_playback_frame(0)
         self.status_label.setText(
             f"{chunk.start_s:.2f}–{chunk.end_s:.2f} s · "
-            f"{chunk.audio_buffer.sample_rate:,} Hz · Space to play"
+            f"{chunk.audio_buffer.sample_rate:,} Hz · Space to play/pause · Click or drag to seek"
         )
-        can_play = chunk.playback_pcm is not None
         if not can_play:
             self.status_label.setText(f"Cannot play audio: {chunk.playback_error}")
         self.play_button.setEnabled(can_play)
@@ -188,19 +210,50 @@ class QuickReviewView(QWidget):
         ):
             shortcut.setEnabled(enabled)
 
+    def _set_playback_frame(self, frame):
+        self._playback_frame = max(0, min(int(frame), self._frame_count))
+        if self._sample_rate > 0:
+            seconds = self._playback_frame / self._sample_rate
+            duration = self._frame_count / self._sample_rate
+            self.spectrogram.set_playback_position(seconds)
+            self.playback_time.setText(f"{seconds:.2f} / {duration:.2f} s")
+
+    def _update_playhead(self):
+        sink = self._audio_sink
+        if sink is not None:
+            # QBuffer.pos() is read-ahead, not the audible position. Use the
+            # output clock, measured from the most recent start/seek instead.
+            elapsed = max(0, sink.processedUSecs()) / 1_000_000
+            frames = playback_frame_at(elapsed, self._sample_rate, self._frame_count)
+            self._set_playback_frame(self._playback_start_frame + frames)
+
+    def seek_playback(self, seconds):
+        """Select a clip-relative position, restarting output only if playing."""
+        if not self._frame_count or not self._sample_rate:
+            return
+        was_playing = self._audio_sink is not None
+        self._release_audio()
+        self._set_playback_frame(
+            playback_frame_at(seconds, self._sample_rate, self._frame_count)
+        )
+        if was_playing and self._playback_frame < self._frame_count:
+            self._start_audio()
+
     def toggle_playback(self):
         if self._audio_sink is not None:
-            self.stop_audio()
+            self._update_playhead()
+            self._release_audio()
             return
-        if self._audio_chunk is None:
+        if not self._frame_count or not self._sample_rate:
             return
+        if self._playback_frame == self._frame_count:
+            self._set_playback_frame(0)
+        self._start_audio()
 
+    def _start_audio(self):
         chunk = self._audio_chunk
-        if chunk.playback_pcm is None:
-            self.status_label.setText(f"Cannot play audio: {chunk.playback_error}")
-            return
         audio_format = QAudioFormat()
-        audio_format.setSampleRate(int(chunk.audio_buffer.sample_rate))
+        audio_format.setSampleRate(self._sample_rate)
         audio_format.setChannelCount(2)
         audio_format.setSampleFormat(QAudioFormat.SampleFormat.Float)
         device = QMediaDevices.defaultAudioOutput()
@@ -208,14 +261,26 @@ class QuickReviewView(QWidget):
             self.status_label.setText("Audio output does not support this format")
             return
 
-        self._audio_buffer = QBuffer(self)
-        self._audio_buffer.setData(QByteArray(chunk.playback_pcm))
-        self._audio_buffer.open(QIODevice.OpenModeFlag.ReadOnly)
-        self._audio_sink = QAudioSink(device, audio_format, self)
-        self._audio_sink.setVolume(self.volume_slider.value() / 100.0)
-        self._audio_sink.stateChanged.connect(self._audio_state_changed)
-        self._audio_sink.start(self._audio_buffer)
-        self.play_button.setText("■ Stop  [Space]")
+        buffer = QBuffer(self)
+        self._audio_buffer = buffer
+        buffer.setData(QByteArray(chunk.playback_pcm))
+        if (not buffer.open(QIODevice.OpenModeFlag.ReadOnly)
+                or not buffer.seek(self._playback_frame * PLAYBACK_FRAME_BYTES)):
+            self._release_audio()
+            self.status_label.setText("Could not seek playback audio")
+            return
+        self._playback_start_frame = self._playback_frame
+        sink = QAudioSink(device, audio_format, self)
+        self._audio_sink = sink
+        sink.setVolume(self.volume_slider.value() / 100.0)
+        # A delayed state signal from an old sink must not stop a newer seek.
+        sink.stateChanged.connect(
+            lambda state, current=sink: self._audio_state_changed(current, state),
+            Qt.ConnectionType.QueuedConnection,
+        )
+        sink.start(buffer)
+        self._playback_timer.start()
+        self.play_button.setText("Ⅱ Pause  [Space]")
         if chunk.playback_peak_limited:
             self.status_label.setText("Playing · listening gain reduced to prevent clipping")
 
@@ -224,11 +289,19 @@ class QuickReviewView(QWidget):
         if self._audio_sink is not None:
             self._audio_sink.setVolume(value / 100.0)
 
-    def _audio_state_changed(self, state):
+    def _audio_state_changed(self, sink, state):
+        if sink is not self._audio_sink or sink.state() != state:
+            return
         if state == QAudio.State.IdleState:
-            self.stop_audio()
+            self._release_audio()
+            self._set_playback_frame(self._frame_count)
+        elif state == QAudio.State.StoppedState and sink.error() != QAudio.Error.NoError:
+            self._update_playhead()
+            self._release_audio()
+            self.status_label.setText("Audio playback failed")
 
-    def stop_audio(self):
+    def _release_audio(self):
+        self._playback_timer.stop()
         if self._audio_sink is not None:
             sink = self._audio_sink
             self._audio_sink = None
@@ -239,7 +312,12 @@ class QuickReviewView(QWidget):
             self._audio_buffer = None
             buffer.close()
             buffer.deleteLater()
-        self.play_button.setText("▶ Play / Stop  [Space]")
+        self.play_button.setText("▶ Play  [Space]")
+
+    def stop_audio(self):
+        """Stop and reset when switching candidate, mode or project."""
+        self._release_audio()
+        self._set_playback_frame(0)
 
     def closeEvent(self, event):
         self.stop_audio()

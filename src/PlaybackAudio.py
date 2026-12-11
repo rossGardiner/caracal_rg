@@ -15,6 +15,13 @@ import numpy as np
 
 AUTO_TARGET_PEAK_DBFS = -1.0
 MAX_AUTO_GAIN_DB = 48.0
+# QAudioSink consumes interleaved stereo float32 frames from prepared audio.
+PLAYBACK_FRAME_BYTES = 2 * np.dtype(np.float32).itemsize
+
+
+def playback_frame_at(seconds: float, sample_rate: int, frame_count: int) -> int:
+    """Convert a clip-relative time into a bounded, whole PCM frame offset."""
+    return max(0, min(frame_count, round(seconds * sample_rate)))
 
 
 @dataclass(frozen=True)

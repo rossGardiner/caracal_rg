@@ -1,7 +1,7 @@
 import numpy as np
 import pyqtgraph as pg
 
-from PySide6.QtCore import QRectF
+from PySide6.QtCore import QRectF, Qt, Signal
 
 from PySide6.QtWidgets import (
     QWidget,
@@ -22,6 +22,8 @@ class Spectrogram(QWidget):
     older callers, but it should not be used by latency-sensitive GUI
     paths because it performs the FFT in the calling thread.
     """
+
+    seek_requested = Signal(float)
 
     def __init__(
         self,
@@ -66,6 +68,21 @@ class Spectrogram(QWidget):
         self.plot.addItem(
             self.image
         )
+
+        # Playback is optional: the spectrogram still works without audio.
+        self._playback_duration = None
+        self._dragging_playhead = False
+        self.playhead = pg.InfiniteLine(
+            pos=0, angle=90, movable=True,
+            pen=pg.mkPen("#ff5555", width=2),
+            hoverPen=pg.mkPen("#ffffff", width=3),
+        )
+        self.playhead.setZValue(10)
+        self.plot.addItem(self.playhead, ignoreBounds=True)
+        self.playhead.hide()
+        self.playhead.sigDragged.connect(self._playhead_dragged)
+        self.playhead.sigPositionChangeFinished.connect(self._playhead_released)
+        self.plot.scene().sigMouseClicked.connect(self._plot_clicked)
 
         # ==================================================
         # Layout
@@ -128,6 +145,42 @@ class Spectrogram(QWidget):
             result.max_frequency_hz,
             padding=0,
         )
+
+    def set_playback_duration(self, duration_s):
+        """Enable seeking for a playable clip, or disable it with None."""
+        self._playback_duration = duration_s if duration_s and duration_s > 0 else None
+        self._dragging_playhead = False
+        if self._playback_duration is None:
+            self.playhead.hide()
+            return
+        self.playhead.setBounds((0, self._playback_duration))
+        self.playhead.setValue(0)
+        self.playhead.show()
+
+    def set_playback_position(self, seconds):
+        # Do not fight the user's mouse while they are dragging the cursor.
+        if self._playback_duration is not None and not self._dragging_playhead:
+            self.playhead.setValue(max(0, min(seconds, self._playback_duration)))
+
+    def _playhead_dragged(self, line):
+        if self._playback_duration is not None:
+            self._dragging_playhead = True
+
+    def _playhead_released(self, line):
+        self._dragging_playhead = False
+        if self._playback_duration is not None:
+            self.seek_requested.emit(float(line.value()))
+
+    def _plot_clicked(self, event):
+        if (self._playback_duration is None or event.isAccepted()
+                or event.button() != Qt.MouseButton.LeftButton):
+            return
+        view = self.plot.getViewBox()
+        if not view.sceneBoundingRect().contains(event.scenePos()):
+            return
+        seconds = view.mapSceneToView(event.scenePos()).x()
+        self.seek_requested.emit(max(0, min(seconds, self._playback_duration)))
+        event.accept()
 
     # ======================================================
     # Compatibility interface
@@ -203,4 +256,5 @@ class Spectrogram(QWidget):
     def clear(
         self,
     ):
+        self.set_playback_duration(None)
         self.image.clear()
