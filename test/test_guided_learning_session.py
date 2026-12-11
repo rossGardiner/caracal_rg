@@ -45,14 +45,13 @@ def test_explicit_train_prepares_runs_and_finishes_without_auto_retraining():
 
 
 @pytest.mark.parametrize("fitted", [True, False])
-def test_find_examples_needs_fitted_weights_not_positive_labels(fitted):
+def test_find_examples_before_first_positive_with_or_without_fitted_weights(fitted):
     model = workspace()
     model.positive_label_count = 0
     model.learner = SimpleNamespace(classifier=SimpleNamespace(is_fitted=fitted))
     session = LearningSession('id', train=False)
-    assert session.advance(model) == ('find' if fitted else 'finish')
-    if fitted:
-        assert session.advance(model) == 'finish'
+    assert session.advance(model) == 'find'
+    assert session.advance(model) == 'finish'
 
 
 def test_training_requires_confirmed_target():

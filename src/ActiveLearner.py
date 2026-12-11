@@ -12,7 +12,7 @@ from src.BinaryEmbeddingClassifier import (
     BinaryEmbeddingClassifier,
 )
 from src.EmbeddingCorpus import EmbeddingCorpus, EmbeddingRef
-from src.LearningMetrics import (CorpusMetrics, ProbeRefs, prepare_probe, prediction_change,
+from src.LearningMetrics import (ProbeRefs, select_probe_refs, evaluate_probe,
                                  bounded_batch_size, MAX_SCORING_BATCH_BYTES)
 
 
@@ -39,6 +39,9 @@ class ActiveLearningStage(Enum):
     SAMPLING_NEGATIVES = "Sampling bootstrap negatives"
     TRAINING = "Training classifier"
     SCORING = "Scoring corpus"
+    RANDOM_REVIEW = "Selecting random review examples"
+    REFERENCE_POOL = "Selecting reference samples"
+    METRICS = "Measuring prediction stability"
 
 
 @dataclass(frozen=True)
@@ -120,7 +123,7 @@ class ReviewCandidate:
     """One unlabeled example selected for human review."""
 
     ref: EmbeddingRef
-    probability: float
+    probability: Optional[float]
     reason: ReviewReason
 
     def __post_init__(self):
@@ -129,6 +132,10 @@ class ReviewCandidate:
         if not isinstance(self.reason, ReviewReason):
             raise TypeError("reason must be a ReviewReason")
 
+        if self.probability is None:
+            if self.reason is not ReviewReason.RANDOM:
+                raise ValueError("Only unscored random examples may omit a probability")
+            return
         probability = float(self.probability)
         if not 0.0 <= probability <= 1.0:
             raise ValueError("probability must be between 0 and 1")
@@ -144,9 +151,8 @@ class ActiveLearningRoundResult:
     review_queue: tuple[ReviewCandidate, ...]
     scored_unlabelled_count: int
     probe_refs: ProbeRefs = ProbeRefs()
-    innovation: Optional[float] = None
-    target_innovation: Optional[float] = None
-    histogram: tuple[int, ...] = ()
+    kappa: Optional[float] = None
+    entropy: Optional[float] = None
 
 
 class ActiveLearner:
@@ -255,7 +261,8 @@ class ActiveLearner:
 
         A fitted head can also produce a review queue without positive labels.
         Set find_examples=False to fit labels without rescoring the corpus.
-        Set train=False to find examples with the existing fitted weights.
+        Set train=False to find examples with existing weights, or sample at random
+        before the first positive label.
 
         ``progress_callback`` is optional and receives
         :class:`ActiveLearningProgress` values.  It is intentionally a plain
@@ -263,12 +270,12 @@ class ActiveLearner:
         outside the GUI.
         """
 
-        if not train and (not find_examples or not self.classifier.is_fitted):
-            raise RuntimeError("Finding examples without training requires fitted weights")
-        metrics = CorpusMetrics(collect_probes=not probe_refs.global_refs)
+        random_start = not train and find_examples and not self.classifier.is_fitted and not self.positive_count
+        if not train and (not find_examples or (not self.classifier.is_fitted and not random_start)):
+            raise RuntimeError("Finding examples without training requires fitted weights or a random start")
         positive_refs = tuple(sorted(self.positive_refs))
         total = None
-        if progress_callback is not None and (self.positive_count or self.classifier.is_fitted):
+        if progress_callback is not None and (self.positive_count or self.classifier.is_fitted or random_start):
             self._emit_progress(progress_callback, ActiveLearningStage.COUNTING, completed=0)
             started = perf_counter()
             print("Checking existing embeddings: counting cached references", flush=True)
@@ -281,17 +288,43 @@ class ActiveLearner:
                 count = total if total is not None else "unknown or empty"
                 print(f"Checking existing embeddings: {perf_counter() - started:.3f}s "
                       f"(count: {count})", flush=True)
+        if not probe_refs.global_refs and (self.positive_count or self.classifier.is_fitted or random_start):
+            self._emit_progress(progress_callback, ActiveLearningStage.REFERENCE_POOL, completed=0, total=total)
+            probe_refs = select_probe_refs(
+                self.corpus, self.labelled_refs,
+                lambda scanned: self._emit_progress(progress_callback, ActiveLearningStage.REFERENCE_POOL,
+                    completed=scanned, total=total if total and scanned <= total else None))
+        reserved = frozenset(probe_refs.global_refs)
+        if reserved & self.labelled_refs:
+            raise ValueError("Reference samples must remain unlabelled")
+
+        if random_start:
+            # No fitted model yet: do not invent predictions or pseudo-labels.
+            # Sample only references, leaving the fixed metric pool untouched.
+            self._emit_progress(progress_callback, ActiveLearningStage.RANDOM_REVIEW, completed=0, total=total)
+            refs = self.corpus.sample_refs(
+                self.parameters.review_queue_size, exclude_refs=self.labelled_refs | reserved,
+                progress_callback=lambda scanned: self._emit_progress(
+                    progress_callback, ActiveLearningStage.RANDOM_REVIEW,
+                    completed=scanned, total=total if total and scanned <= total else None))
+            self._last_result = ActiveLearningRoundResult(
+                training=None, bootstrap_negative_refs=(),
+                review_queue=tuple(ReviewCandidate(ref, None, ReviewReason.RANDOM) for ref in refs),
+                scored_unlabelled_count=0, probe_refs=ProbeRefs(probe_refs.global_refs),
+            )
+            return self._last_result
+
         if (not train or not self.positive_count) and self.classifier.is_fitted and find_examples:
             # A pretrained head can propose examples before any positive labels
             # exist. No pseudo-labels, optimisation or weight writes are needed.
-            review_queue, scored_count = self._score_corpus(progress_callback, total=total, metrics=metrics)
+            review_queue, scored_count = self._score_corpus(progress_callback, total=total, reserved=reserved)
+            probe_refs, kappa, entropy = self._evaluate_probe(probe_refs, progress_callback)
             self._last_result = ActiveLearningRoundResult(
                 training=None,
                 bootstrap_negative_refs=(),
                 review_queue=review_queue,
                 scored_unlabelled_count=scored_count,
-                probe_refs=probe_refs if probe_refs.global_refs else metrics.probes(),
-                histogram=tuple(map(int, metrics.histogram)),
+                probe_refs=probe_refs, kappa=kappa, entropy=entropy,
             )
             return self._last_result
         if not self.positive_count:
@@ -303,7 +336,7 @@ class ActiveLearner:
         negative_refs, bootstrap_batch = self._training_negatives(
             positive_count=self.positive_count,
             progress_callback=progress_callback,
-            total=total,
+            total=total, reserved=reserved,
         )
         self._emit_progress(progress_callback, ActiveLearningStage.LOADING_LABELS, completed=0)
         positive_batch = self.corpus.load_refs(positive_refs)
@@ -327,8 +360,6 @@ class ActiveLearner:
             completed=0,
             total=self.classifier.parameters.epochs,
         )
-        global_probe = prepare_probe(self.corpus, self.classifier, probe_refs.global_refs)
-        target_probe = prepare_probe(self.corpus, self.classifier, probe_refs.target_refs)
         training = self.classifier.fit(
             positive_vectors,
             negative_vectors,
@@ -343,13 +374,9 @@ class ActiveLearner:
         # Training matrices are no longer needed during diagnostics/scoring.
         del positive_batch, human_negative_batch, bootstrap_batch, matrices
         del positive_vectors, negative_vectors
-        # Compare the old and new heads in bounded batches, then release the
-        # old head before allocating the full-corpus scoring batch.
-        innovation = prediction_change(self.classifier, global_probe)
-        target_innovation = prediction_change(self.classifier, target_probe)
-        del global_probe, target_probe
+        probe_refs, kappa, entropy = self._evaluate_probe(probe_refs, progress_callback)
         review_queue, scored_count = (self._score_corpus(
-            progress_callback=progress_callback, total=total, metrics=metrics,
+            progress_callback=progress_callback, total=total, reserved=reserved,
         ) if find_examples else ((), 0))
 
         self._last_result = ActiveLearningRoundResult(
@@ -357,14 +384,20 @@ class ActiveLearner:
             bootstrap_negative_refs=bootstrap_refs,
             review_queue=review_queue,
             scored_unlabelled_count=scored_count,
-            probe_refs=probe_refs if probe_refs.global_refs else metrics.probes(),
-            innovation=innovation,
-            target_innovation=target_innovation,
-            histogram=tuple(map(int, metrics.histogram)) if find_examples else (),
+            probe_refs=probe_refs, kappa=kappa, entropy=entropy,
         )
         return self._last_result
 
-    def _training_negatives(self, positive_count, progress_callback=None, *, total=None):
+    def _evaluate_probe(self, probe, progress_callback):
+        if not probe.global_refs:
+            return probe, None, None
+        total = len(probe.global_refs)
+        self._emit_progress(progress_callback, ActiveLearningStage.METRICS, completed=0, total=total)
+        return evaluate_probe(self.corpus, self.classifier, probe,
+                              lambda count: self._emit_progress(progress_callback, ActiveLearningStage.METRICS,
+                                                                completed=count, total=total))
+
+    def _training_negatives(self, positive_count, progress_callback=None, *, total=None, reserved=()):
         desired_count = (
             positive_count
             * self.classifier.parameters.negative_to_positive_ratio
@@ -387,7 +420,7 @@ class ActiveLearner:
         bootstrap_batch = self.corpus.sample(
             bootstrap_count,
             seed=self.parameters.random_seed,
-            exclude_refs=self.labelled_refs,
+            exclude_refs=self.labelled_refs | frozenset(reserved),
             progress_callback=(
                 None
                 if bootstrap_count == 0
@@ -400,9 +433,9 @@ class ActiveLearner:
         )
         return tuple(human_refs), bootstrap_batch
 
-    def _score_corpus(self, progress_callback=None, *, total=None, metrics=None):
+    def _score_corpus(self, progress_callback=None, *, total=None, reserved=()):
         selector = _ReviewSelector(self.parameters)
-        labelled = self.labelled_refs
+        labelled = self.labelled_refs | frozenset(reserved)
 
         self._emit_progress(
             progress_callback,
@@ -422,8 +455,6 @@ class ActiveLearner:
             ),
         ):
             probabilities = self.classifier.predict_proba(batch.vectors)
-            if metrics is not None:
-                metrics.add(batch.refs, probabilities)
             for ref, probability in zip(batch.refs, probabilities):
                 if ref not in labelled:
                     selector.add(ref, float(probability))

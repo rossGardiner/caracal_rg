@@ -505,6 +505,9 @@ class ProjectWorkspace(QWidget):
         self.classifier_settings_button = QPushButton("Settings")
         classifier_menu = QMenu(self.classifier_settings_button)
         self.configure_classifier_action = classifier_menu.addAction("Classifier settings…", lambda: self._configure_classifier(False))
+        self.browse_targets_action = classifier_menu.addAction('Browse target examples…', lambda: self._browse_examples(True))
+        self.browse_others_action = classifier_menu.addAction('Browse other examples…', lambda: self._browse_examples(False))
+        self.manage_imports_action = classifier_menu.addAction('Manage imported audio…', lambda: self._configure_classifier(True))
         classifier_menu.addAction("Delete from project…", self._delete_classifier)
         self.classifier_settings_button.setMenu(classifier_menu)
         classifier_row.addWidget(self.classifier_settings_button)
@@ -514,8 +517,7 @@ class ProjectWorkspace(QWidget):
         self.refine_classifier_button.hide()
         self.training_status.setStyleSheet("font-weight: 600;")
         layout.addWidget(self.training_status)
-        self.learning_dashboard = LearningDashboard(browse=self._browse_examples,
-                                                    imports=lambda: self._configure_classifier(True))
+        self.learning_dashboard = LearningDashboard()
         self.training_prepare_progress = QProgressBar()
         self.training_prepare_progress.setObjectName("guided_training_prepare_progress")
         self.training_prepare_progress.hide()
@@ -1056,6 +1058,8 @@ class ProjectWorkspace(QWidget):
                 self._review_view.close()
             if dialog.model_source is not None:
                 controller.add_shared_model(dialog.model_source, working_name=dialog.result_name)
+            elif dialog.random_start:
+                controller.create_classifier_random(dialog.result_name, name)
             else:
                 controller.create_classifier_from_audio(dialog.result_name, name, dialog.imported_examples)
             self._learning_message = ''
@@ -1400,7 +1404,8 @@ class ProjectWorkspace(QWidget):
         self.configure_classifier_action.setEnabled(self._can_manage_examples())
         can_refine = bool(fitted and self.active_learning.can_infer_here(selected) and self._library_idle())
         self.refine_classifier_button.setVisible(can_refine and not matching)
-        self.learning_dashboard.set_management_enabled(self._can_manage_examples())
+        for action in (self.browse_targets_action, self.browse_others_action, self.manage_imports_action):
+            action.setEnabled(self._can_manage_examples())
         preparing = active.status is ActiveLearningStatus.PREPARING
         status_text = active.status.value
         if active.library_operation_running:
@@ -1423,7 +1428,7 @@ class ProjectWorkspace(QWidget):
         elif self._learning_message:
             status_text = self._learning_message
         elif not has_seed:
-            status_text = 'Add target examples to begin.'
+            status_text = 'Untrained classifier · find and review random examples to identify a target.'
         self.training_status.setText(status_text + (f"\n{active.error}" if active.error else ""))
         self._render_training_progress(
             self.training_prepare_progress, self.training_prepare_timing,

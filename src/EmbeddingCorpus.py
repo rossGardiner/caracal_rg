@@ -293,6 +293,15 @@ class EmbeddingCorpus:
         choosing bootstrap negatives from datasets much larger than RAM.
         """
 
+        refs = self.sample_refs(count, seed=seed, exclude_refs=exclude_refs,
+                                progress_callback=progress_callback, progress_interval=progress_interval)
+        if int(count) == 0:
+            return EmbeddingBatch(refs=(), vectors=np.empty((0, 0), dtype=np.float32))
+        return self.load_refs(refs)
+
+    def sample_refs(self, count, *, seed=None, exclude_refs=(), progress_callback=None,
+                    progress_interval=128):
+        """Sample references uniformly without reading embedding vectors."""
         count = int(count)
         if count < 0:
             raise ValueError("count cannot be negative")
@@ -305,13 +314,7 @@ class EmbeddingCorpus:
                 )
 
         if count == 0:
-            return EmbeddingBatch(
-                refs=(),
-                vectors=np.empty(
-                    (0, 0),
-                    dtype=np.float32,
-                ),
-            )
+            return ()
 
         progress_interval = int(progress_interval)
         if progress_interval <= 0:
@@ -347,7 +350,7 @@ class EmbeddingCorpus:
             progress_callback(scanned)
 
         reservoir.sort()
-        return self.load_refs(reservoir)
+        return tuple(reservoir)
 
     @staticmethod
     def _check_dimension(

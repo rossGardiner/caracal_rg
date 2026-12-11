@@ -11,7 +11,7 @@ class LearningControls(QGroupBox):
         self.review_button = QPushButton('Review examples')
         self.scan_button = QPushButton('Go to detections →')
         self.train_button.setToolTip('Train using current labels, then select a new review batch.')
-        self.find_button.setToolTip('Select a new review batch with existing weights (no training).')
+        self.find_button.setToolTip('Select a new review batch without training.')
         self.review_button.setToolTip('Open or resume the current review batch.')
         for button, action in ((self.train_button, train), (self.find_button, find),
                                (self.review_button, review), (self.scan_button, scan)):
@@ -40,7 +40,7 @@ class LearningControls(QGroupBox):
         self.find_button.setEnabled(state.find)
         self.review_button.setEnabled(state.review)
         self.train_button.setToolTip(state.train_reason or 'Train using current labels, then select a new review batch.')
-        self.find_button.setToolTip(state.find_reason or 'Select a review batch with existing weights (no training).')
+        self.find_button.setToolTip(state.find_reason or 'Select a review batch without training (random if no fitted model).')
         self.scan_button.setEnabled(can_navigate)
         self.scan_button.setToolTip('Open detections and configure a scan.' if state.scan else
                                    'Browse saved detections. ' + state.scan_reason)

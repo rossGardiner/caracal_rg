@@ -112,10 +112,12 @@ class QuickReviewController(QObject):
             disposition = "Skipped"
         else:
             disposition = "Unreviewed"
+        score = ('Random example' if candidate.probability is None else
+                 f'score {candidate.probability:.3f}')
         self.view.set_candidate_summary(
             f"Candidate {position[0]} / {position[1]}  ·  "
             f"{candidate.ref.recording_id}  ·  chunk {candidate.ref.chunk_index}  ·  "
-            f"score {candidate.probability:.3f}  ·  {disposition}"
+            f"{score}  ·  {disposition}"
         )
         self._request_chunk(model.bound_embedding_space, candidate.ref,
                             model.review_session.identity,

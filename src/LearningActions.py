@@ -37,9 +37,9 @@ def learning_actions(model, *, busy=False, can_prepare=False, saved=None,
                      'The training pipeline is unavailable.' if not (ready or can_prepare) else '')
     train_reason = common_reason or ('Confirm at least one target sound or import target audio before training.'
                                      if needs_target else '')
-    # A fitted head may propose examples even after negative-only edits, so a
-    # project can acquire its first confirmed target without pseudo-labelling.
-    find_reason = common_reason or ('Train using your target examples first.' if not fitted else
+    # Before the first target, use fitted predictions when available and
+    # uniform random review otherwise. Never fabricate training labels.
+    find_reason = common_reason or ('Train using your target examples first.' if not fitted and not needs_target else
                                     'Retrain on the latest labels before finding more examples.'
                                     if stale and not needs_target else '')
     scan_reason = (scan_blocker or ('Select a classifier.' if definition is None else
@@ -50,7 +50,7 @@ def learning_actions(model, *, busy=False, can_prepare=False, saved=None,
     remaining = model.review_unreviewed_count if model.review_queue else 0
     return LearningActions(
         train=bool(idle and can_learn and not needs_target),
-        find=bool(idle and can_learn and fitted and (not stale or needs_target)),
+        find=bool(idle and can_learn and (needs_target or (fitted and not stale))),
         review=bool(idle and compatible and model.review_queue and review_available),
         scan=bool(idle and inference_compatible and scan_blocker is None and saved and not stale),
         remaining=remaining,

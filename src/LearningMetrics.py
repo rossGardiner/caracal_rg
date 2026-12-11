@@ -1,8 +1,6 @@
 """Small, serialisable active-learning diagnostics; no GUI or model dependencies."""
-from copy import copy
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
-import heapq
 import math
 import random
 
@@ -11,8 +9,8 @@ import numpy as np
 from src.EmbeddingCorpus import EmbeddingRef
 
 REASONS = ('uncertain', 'likely_positive', 'random')
-PROBE_SIZE = 256
-HISTOGRAM_BINS = 10
+PROBE_SIZE = 1024
+PROBE_SCHEME = "uniform-holdout-v1"
 # Limit input matrix size, including for high-dimensional audio embeddings.
 MAX_DIAGNOSTIC_BATCH_BYTES = 8 * 1024 * 1024
 MAX_SCORING_BATCH_BYTES = 32 * 1024 * 1024
@@ -36,22 +34,120 @@ def finite_curve_data(values):
 
 @dataclass(frozen=True)
 class ProbeRefs:
+    """Fixed reference cohort and the immediately preceding hard predictions."""
     global_refs: tuple[EmbeddingRef, ...] = ()
-    target_refs: tuple[EmbeddingRef, ...] = ()
+    predictions: tuple[int, ...] = ()
 
     def __post_init__(self):
-        for refs in (self.global_refs, self.target_refs):
-            if (len(refs) > PROBE_SIZE or len(set(refs)) != len(refs)
-                    or not all(isinstance(ref, EmbeddingRef) for ref in refs)):
-                raise ValueError('Invalid learning reference sample')
+        refs = self.global_refs
+        if (len(refs) > PROBE_SIZE or len(set(refs)) != len(refs)
+                or not all(isinstance(ref, EmbeddingRef) for ref in refs)):
+            raise ValueError('Invalid learning reference sample')
+        if (self.predictions and len(self.predictions) != len(refs)
+                or any(value not in (0, 1) for value in self.predictions)):
+            raise ValueError('Invalid reference predictions')
 
     def to_dict(self):
-        return asdict(self)
+        return {**asdict(self), 'scheme': PROBE_SCHEME}
 
     @classmethod
     def from_dict(cls, data):
-        return cls(*(tuple(EmbeddingRef(**ref) for ref in data.get(key, ()))
-                     for key in ('global_refs', 'target_refs')))
+        # The old reference pools were not held out from learning. Start a
+        # new baseline rather than silently mix incompatible diagnostics.
+        if data.get('scheme') != PROBE_SCHEME:
+            return cls()
+        return cls(tuple(EmbeddingRef(**ref) for ref in data.get('global_refs', ())),
+                   tuple(data.get('predictions', ())))
+
+
+def select_probe_refs(corpus, labelled, progress_callback=None):
+    """Uniform reservoir over unlabelled metadata; never read audio/vectors.
+
+    Reserve at most 10% (and 1024 refs), leaving small datasets usable.
+    A cohort smaller than two observations is not useful for agreement.
+    """
+    rng = random.Random(81271)
+    reservoir = []
+    seen = 0
+    scanned = 0
+    for ref in corpus.iter_refs():
+        scanned += 1
+        if ref not in labelled:
+            seen += 1
+            if len(reservoir) < PROBE_SIZE:
+                reservoir.append(ref)
+            else:
+                index = rng.randrange(seen)
+                if index < PROBE_SIZE:
+                    reservoir[index] = ref
+        if progress_callback and scanned % 128 == 0:
+            progress_callback(scanned)
+    if progress_callback:
+        progress_callback(scanned)
+    count = min(PROBE_SIZE, seen // 10)
+    if count < 2:
+        return ProbeRefs()
+    return ProbeRefs(tuple(sorted(rng.sample(reservoir, count))))
+
+
+def cohen_kappa(previous, current):
+    """Chance-corrected agreement for binary predictions, or None if undefined."""
+    if not len(previous) or len(previous) != len(current):
+        return None
+    previous, current = np.asarray(previous), np.asarray(current)
+    a = int(np.count_nonzero(previous))
+    b = int(np.count_nonzero(current))
+    n = len(previous)
+    # Integer arithmetic avoids cancellation near perfect chance agreement.
+    expected = a * b + (n - a) * (n - b)
+    denominator = n * n - expected
+    if not denominator:
+        return None
+    observed = int(np.count_nonzero(previous == current)) * n
+    return (observed - expected) / denominator
+
+
+def mean_predictive_entropy(probabilities):
+    """Mean binary entropy in [0, 1], with 0 log 0 = 0."""
+    p = np.asarray(probabilities, dtype=np.float64)
+    if not p.size:
+        return None
+    if not np.all(np.isfinite(p)) or np.any((p < 0) | (p > 1)):
+        raise ValueError('Invalid reference probabilities')
+    entropy = np.zeros_like(p)
+    interior = (p > 0) & (p < 1)
+    q = p[interior]
+    entropy[interior] = -(q * np.log2(q) + (1 - q) * np.log2(1 - q))
+    return float(np.clip(np.mean(entropy), 0, 1))
+
+
+def evaluate_probe(corpus, classifier, probe, progress_callback=None):
+    """Score the exact same cohort in bounded batches; never shrink it."""
+    refs = probe.global_refs
+    if not refs:
+        return probe, None, None
+    size = bounded_batch_size(32, classifier.embedding_dimension,
+                              MAX_DIAGNOSTIC_BATCH_BYTES)
+    try:
+        batches = []
+        for start in range(0, len(refs), size):
+            batch_refs = refs[start:start + size]
+            scores = np.asarray(classifier.predict_proba(corpus.load_refs(batch_refs).vectors),
+                                dtype=np.float64).reshape(-1)
+            if len(scores) != len(batch_refs):
+                raise ValueError('Invalid reference prediction count')
+            batches.append(scores)
+            if progress_callback:
+                progress_callback(start + len(batch_refs))
+        scores = np.concatenate(batches)
+        if len(scores) != len(refs):
+            raise ValueError('Invalid reference prediction count')
+        entropy = mean_predictive_entropy(scores)
+        hard = tuple(map(int, scores >= .5))
+        return replace(probe, predictions=hard), cohen_kappa(probe.predictions, hard), entropy
+    except (OSError, KeyError, ValueError, RuntimeError):
+        # No comparison across a missing round; keep the original identities.
+        return replace(probe, predictions=()), None, None
 
 
 @dataclass(frozen=True)
@@ -102,105 +198,41 @@ class LearningRound:
     imported: int
     epochs: int
     bootstrap: int = 0
-    innovation: float | None = None
-    target_innovation: float | None = None
-    histogram: tuple[int, ...] = ()
+    kappa: float | None = None
+    entropy: float | None = None
     review: tuple[ReviewCounts, ...] = field(default_factory=lambda: tuple(ReviewCounts() for _ in REASONS))
-
     label_edits: int = 0
 
     def __post_init__(self):
         if any(not isinstance(n, int) or n < 0 for n in
-               (self.positives, self.negatives, self.imported, self.epochs, self.bootstrap, self.label_edits, *self.histogram)):
+               (self.positives, self.negatives, self.imported, self.epochs, self.bootstrap, self.label_edits)):
             raise ValueError('Invalid learning round counts')
-        if len(self.histogram) not in (0, HISTOGRAM_BINS) or len(self.review) != len(REASONS):
+        if len(self.review) != len(REASONS):
             raise ValueError('Invalid learning round metrics')
-        for value in (self.innovation, self.target_innovation):
-            if value is not None and (not math.isfinite(value) or not 0 <= value <= 100):
-                raise ValueError('Invalid innovation')
+        for value, low in ((self.kappa, -1), (self.entropy, 0)):
+            if value is not None and (not math.isfinite(value) or not low <= value <= 1):
+                raise ValueError('Invalid prediction metric')
 
     @classmethod
     def from_result(cls, definition, result):
-        return cls(datetime.now(timezone.utc).isoformat(),
-                   definition.human_positive_count, definition.negative_count,
-                   definition.imported_count,
-                   definition.classifier_parameters.epochs if result.training is not None else 0,
-                   len(result.bootstrap_negative_refs), result.innovation,
-                   result.target_innovation, result.histogram,
-                   review_counts(result.review_queue, lambda ref: None), definition.learning_label_edits)
+        return cls(timestamp=datetime.now(timezone.utc).isoformat(),
+                   positives=definition.human_positive_count, negatives=definition.negative_count,
+                   imported=definition.imported_count,
+                   epochs=definition.classifier_parameters.epochs if result.training is not None else 0,
+                   bootstrap=len(result.bootstrap_negative_refs), kappa=result.kappa,
+                   entropy=result.entropy,
+                   review=review_counts(result.review_queue, lambda ref: None),
+                   label_edits=definition.learning_label_edits)
 
     def to_dict(self):
         return asdict(self)
 
     @classmethod
     def from_dict(cls, data):
-        return cls(**{**data, 'histogram': tuple(data.get('histogram', ())),
-                      'review': tuple(ReviewCounts(**row) for row in data['review'])})
-
-
-class CorpusMetrics:
-    """Collect a bounded reference sample and histogram in the existing scan.
-
-    The global sample uses reservoir sampling; the target sample keeps the
-    highest-scoring chunks in the first scan. Later rounds reuse these refs.
-    """
-    def __init__(self, collect_probes):
-        self.histogram = np.zeros(HISTOGRAM_BINS, dtype=np.int64)
-        self.collect_probes = collect_probes
-        self._random = random.Random(81271)
-        self._seen = 0
-        self._global = []
-        self._target = []
-
-    def add(self, refs, probabilities):
-        self.histogram += np.histogram(probabilities, bins=HISTOGRAM_BINS, range=(0, 1))[0]
-        if not self.collect_probes:
-            return
-        for ref, probability in zip(refs, probabilities):
-            self._seen += 1
-            if len(self._global) < PROBE_SIZE:
-                self._global.append(ref)
-            else:
-                index = self._random.randrange(self._seen)
-                if index < PROBE_SIZE:
-                    self._global[index] = ref
-            item = (float(probability), ref)
-            if len(self._target) < PROBE_SIZE:
-                heapq.heappush(self._target, item)
-            elif item > self._target[0]:
-                heapq.heapreplace(self._target, item)
-
-    def probes(self):
-        return ProbeRefs(tuple(sorted(self._global)), tuple(sorted(ref for _, ref in self._target)))
-
-
-def prepare_probe(corpus, classifier, refs):
-    """Keep the previous fitted head, not its reference embedding matrices.
-
-    BinaryEmbeddingClassifier.fit trains a separate network and swaps it in
-    only after successful training, so a shallow copy retains the old head.
-    Both heads can then score exactly the same vectors in small batches.
-    """
-    if not refs or not classifier.is_fitted:
-        return None
-    return corpus, copy(classifier), tuple(refs)
-
-
-def prediction_change(classifier, probe):
-    if probe is None:
-        return None
-    corpus, previous_classifier, refs = probe
-    size = bounded_batch_size(32, previous_classifier.embedding_dimension,
-                              MAX_DIAGNOSTIC_BATCH_BYTES)
-    total = 0.0
-    try:
-        for start in range(0, len(refs), size):
-            vectors = corpus.load_refs(refs[start:start + size]).vectors
-            previous = previous_classifier.predict_proba(vectors)
-            current = classifier.predict_proba(vectors)
-            total += float(np.sum(np.abs(current - previous), dtype=np.float64))
-            del vectors, previous, current
-        value = 100 * total / len(refs)
-        return min(100., value) if math.isfinite(value) else None
-    except (OSError, ValueError, RuntimeError):
-        return None
+        # Retain counts and review history from existing projects. The old
+        # prediction-change/histogram metrics cannot become Kappa or entropy.
+        fields = {key: value for key, value in data.items()
+                  if key in cls.__dataclass_fields__ and key != 'review'}
+        if 'review' in data:
+            fields['review'] = tuple(ReviewCounts(**row) for row in data['review'])
+        return cls(**fields)

@@ -27,7 +27,7 @@ class LearningSession:
         if self.phase == 'preparing':
             if self.train and not model.positive_label_count:
                 return self.abort('Add positive examples before training.')
-            if not self.train and not model.learner.classifier.is_fitted:
+            if not self.train and model.positive_label_count and not model.learner.classifier.is_fitted:
                 return self.abort('Train the classifier before finding examples.')
             self.phase = 'running'
             return 'train' if self.train else 'find'

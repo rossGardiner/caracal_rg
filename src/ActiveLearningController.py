@@ -246,14 +246,23 @@ class ActiveLearningController(QObject):
         return item.classifier_id
 
     def create_classifier_from_audio(self, name, pipeline_name, examples):
-        """Publish a new bound classifier only after its imported data is saved."""
+        """Create a classifier seeded with positive audio."""
+        examples = tuple(examples)
+        if not examples:
+            raise ValueError('Import positive audio first')
+        self._create_untrained_classifier(name, pipeline_name, examples)
+
+    def create_classifier_random(self, name, pipeline_name):
+        """Create an untrained classifier for random review, without seed audio."""
+        self._create_untrained_classifier(name, pipeline_name, ())
+
+    def _create_untrained_classifier(self, name, pipeline_name, examples):
         self._require_idle()
         if any(item.name == name.strip() for item in self.model.classifier_definitions):
             raise ValueError('Classifier name already exists')
-        examples = tuple(examples)
-        if not examples or self.recording_context is None:
-            raise ValueError('Prepare recordings and import positive audio first')
         context = self.recording_context
+        if context is None:
+            raise ValueError('Prepare recordings first')
         item = ActiveLearningClassifierDefinition.create(name).with_binding(
             pipeline_name=pipeline_name, embedding_space=context.space)
         item = replace(item, imported_examples=examples, pipeline_signature=context.signature)
@@ -500,8 +509,8 @@ class ActiveLearningController(QObject):
             self.refresh_view()
             return
         learner = self.model.learner
-        if not train and (not learner.classifier.is_fitted or
-                          (self.model.selected_classifier.weights_stale and self.model.positive_label_count)):
+        if not train and self.model.positive_label_count and (
+                not learner.classifier.is_fitted or self.model.selected_classifier.weights_stale):
             self.model.round_error = "Train the latest labels before finding examples."
             self.refresh_view()
             return

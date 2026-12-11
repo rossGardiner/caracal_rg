@@ -45,6 +45,8 @@ def set_labels(model, store, classifier_id, refs, embedding_space, label, *, adv
                            or model.current_candidate is None
                            or selected != {model.current_candidate.ref}):
         return False, False, 'The review selection has changed.'
+    if label is not None and selected.intersection(definition.learning_probes.global_refs):
+        return False, False, 'Selection contains reserved reference samples. They must remain unlabelled for comparable learning metrics.'
     previous = {item.ref: item.label for item in definition.labels}
     changed = tuple(ref for ref in selected if previous.get(ref) is not label)
     updated = definition.with_labels_bulk(changed, label)
