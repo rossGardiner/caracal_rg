@@ -55,14 +55,22 @@ custom = StageType('local', 'Local', (), lambda parameters, context: LocalLink()
 factory = PipelineFactory((custom,))
 pipeline = factory.build(PipelineDefinition('Local', '', (custom.default_stage(),)))
 assert isinstance(pipeline.head, LocalLink)
-for kind in ['caracal_streamer', 'embeddings_creator']:
-    default = PipelineFactory().get_stage_type(kind).default_stage()
-    try:
-        PipelineFactory().build(PipelineDefinition('Needs integration', '', (default,)))
-    except ImportError as error:
-        assert 'Blocked runtime integration' in str(error)
-    else:
-        raise AssertionError('Selected integration must still require its dependency')
+import tempfile
+from pathlib import Path
+with tempfile.TemporaryDirectory() as temp:
+    model = Path(temp) / 'fixture.onnx'
+    model.write_bytes(b'fixture')
+    factory = PipelineFactory()
+    cases = [(factory.get_stage_type('caracal_streamer').default_stage(),),
+             (factory.get_stage_type('audio_buffer_loader').default_stage(),
+              StageDefinition('embeddings_creator', 'Model', {'model_path': str(model)}))]
+    for stages in cases:
+        try:
+            factory.build(PipelineDefinition('Needs integration', '', stages))
+        except ImportError as error:
+            assert 'Blocked runtime integration' in str(error)
+        else:
+            raise AssertionError('Selected integration must still require its dependency')
 '''
     result = subprocess.run(
         [sys.executable, "-c", code], cwd=Path(__file__).resolve().parents[1],

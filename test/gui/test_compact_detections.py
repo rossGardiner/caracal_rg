@@ -17,10 +17,10 @@ def test_advanced_options_collapsed_and_scan_is_direct(qapp):
         assert view.generate_button.isVisible()
         assert view.table.isVisible()
         assert view.count_label.isVisible()
-        assert not view.run_combo.isVisible()
-        assert not view.scan_threshold.isVisible()
-        assert not view.recording_filter.isVisible()
-        assert not view.export_button.isVisible()
+        assert view.run_combo.isVisible()
+        assert view.scan_threshold.isVisible()
+        assert view.recording_filter.isVisible()
+        assert view.export_button.isVisible()
         assert view.next_page_button.isVisible()
         thresholds = []
         view.generate_requested.connect(thresholds.append)
@@ -35,7 +35,7 @@ def test_advanced_options_collapsed_and_scan_is_direct(qapp):
         view.details_toggle.click()
         view.generate_button.click()
         assert thresholds == [0.5, 0.8]
-        assert not view.scan_threshold.isVisible()
+        assert view.scan_threshold.isVisible()
         view.set_navigation(1, 601, 0, 4)
         assert view.count_label.text() == '601 detections'
         assert view.next_page_button.isEnabled()

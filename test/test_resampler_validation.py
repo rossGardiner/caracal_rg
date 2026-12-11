@@ -152,7 +152,8 @@ def test_resampler_boundary_call_and_context_count_conversion(
     resample.assert_called_once()
     assert resample.call_args.args == ()
     arguments = resample.call_args.kwargs
-    assert set(arguments) == {"y", "orig_sr", "target_sr", "axis"}
+    assert set(arguments) == {"y", "orig_sr", "target_sr", "axis", "res_type"}
+    assert arguments["res_type"] == "soxr_hq"
     assert (arguments["orig_sr"], arguments["target_sr"], arguments["axis"]) == (
         source_rate, target_rate, 0
     )

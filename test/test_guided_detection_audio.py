@@ -34,42 +34,22 @@ def make_controller():
     c.view = Mock()
     c.view.isVisible.return_value = True
     c.active_learning = Mock()
-    c.explorer = Mock()
-    c.explorer.current_embedding_selection.return_value = ('space', None)
-    c.explorer.model = SimpleNamespace(
-        audio_packets=(SimpleNamespace(recording_id='recording'),),
-        audio_reader=object(), chunk_grid=object(),
-    )
-    c.pipeline = SimpleNamespace(model=SimpleNamespace(activation_pending=False))
+    c.context = SimpleNamespace(space='space', load_chunk=load)
     c.jobs = Mock()
     c._request_id = 0
-    c._selection_key = c._recording_snapshot_id = c._detection = None
-    c._recordings = {}
+    c._selection_key = c._detection = None
     return c, load
 
 
-def test_explicit_guided_open_uses_player_but_single_click_does_not():
-    explorer, window, player, detections = Mock(), Mock(), Mock(), Mock()
-    explorer.current_embedding_selection.return_value = ('space', None)
-    explorer.navigate_to_embedding.return_value = True
-    window._guided_mode = True
-    open_detection = extract('explorer.py', 'open_detection', explorer_controller=explorer,
-                             window=window, quick_review_controller=player,
-                             detections_view=detections)
-    open_detection('space', 'ref', False)
-    player.show_detection.assert_not_called()
-    open_detection('space', 'ref', True)
-    player.show_detection.assert_called_once_with('space', 'ref')
-    window.set_guided_mode.assert_not_called()
-    window.explorer_dock.show.assert_not_called()
-    window._guided_mode = False
-    open_detection('space', 'ref', True)
-    window.explorer_dock.show.assert_called_once()
-    assert player.show_detection.call_count == 1
-    explorer.navigate_to_embedding.reset_mock()
-    open_detection('other-space', 'ref', True)
-    explorer.navigate_to_embedding.assert_not_called()
-    detections.show_status.assert_called_once()
+def test_listening_and_training_examples_use_same_read_only_player():
+    c, _ = make_controller()
+    ref = EmbeddingRef('recording', 1)
+    c.show_training_example('space', ref)
+    assert c._detection == ('space', ref)
+    c.view.set_detection_mode.assert_called_once_with(True)
+    c.view.setWindowTitle.assert_called_once_with("Training example audio")
+    c.view.finish_button.hide.assert_called_once()
+    c.jobs.submit.assert_called_once()
 
 
 def test_loads_exact_detection_and_blocks_training_actions():
@@ -80,8 +60,7 @@ def test_loads_exact_detection_and_blocks_training_actions():
     c.view.show.assert_called_once()
     request_id, job = c.jobs.submit.call_args.args
     job()
-    assert load.call_args.kwargs['ref'] == ref
-    assert load.call_args.kwargs['packet'] is c.explorer.model.audio_packets[0]
+    load.assert_called_once_with(ref)
     c._chunk_ready(request_id, ReviewChunk(ref))
     c.view.set_chunk.assert_called_once()
     c.refresh()  # An unrelated active-learning update must not replace this audio.
@@ -104,6 +83,7 @@ def test_rapid_open_and_close_discard_old_audio():
     c.view.set_chunk.assert_called_once()
     c.view.set_chunk.reset_mock()
     latest = c._request_id
+    c.view.isVisible.return_value = False
     c._window_closed()
     c._chunk_ready(latest, ReviewChunk(second))
     c.view.set_chunk.assert_not_called()
@@ -114,19 +94,11 @@ def test_pipeline_change_invalidates_audio_and_review_can_resume():
     ref = EmbeddingRef('recording', 1)
     c.show_detection('space', ref)
     old_id = c._request_id
-    c.pipeline.model.activation_pending = True
-    c.refresh(force=True)
+    c.set_recording_context(None)
     c._chunk_ready(old_id, ReviewChunk(ref))
     c.view.set_chunk.assert_not_called()
-    c.pipeline.model.activation_pending = False
-    c.explorer.current_embedding_selection.return_value = ('other', None)
-    c.refresh(force=True)
-    assert 'matching pipeline' in c.view.clear_chunk.call_args.args[0]
+    c.set_recording_context(SimpleNamespace(space='other', load_chunk=Mock()))
+    assert 'matching recording inventory' in c.view.clear_chunk.call_args.args[0]
     assert c.jobs.submit.call_count == 1
-    c.explorer.current_embedding_selection.return_value = ('space', None)
-    c.active_learning.model = SimpleNamespace(is_ready=False, round_running=False,
-                                               current_candidate=None, review_queue=())
-    c.show()
-    assert c._detection is None
-    c.view.set_detection_mode.assert_called_with(False)
-    assert 'Prepare a classifier' in c.view.clear_chunk.call_args.args[0]
+    c.set_recording_context(SimpleNamespace(space='space', load_chunk=Mock()))
+    assert c.jobs.submit.call_count == 2

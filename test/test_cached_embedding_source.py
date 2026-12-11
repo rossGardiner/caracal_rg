@@ -1,4 +1,4 @@
-"""Real cache archives prove selective loads and bounded one-pass streaming."""
+"""Real SQLite store prove selective loads and bounded one-pass streaming."""
 
 from collections import Counter
 from pathlib import Path
@@ -9,11 +9,14 @@ import numpy.testing as npt
 import pytest
 
 from src.CachedEmbeddingSource import CachedEmbeddingSource
-from src.EmbeddingCache import EmbeddingCache
+from src.EmbeddingStore import EmbeddingStore
+from embedding_fixtures import make_store
+from src.ProcessingIdentity import identity
 from src.EmbeddingCorpus import EmbeddingCorpus, EmbeddingRef, EmbeddingSpaceKey
 
 
-SPACE = EmbeddingSpaceKey("pipeline-a", "model-a")
+SIGNATURE = [{"type": "fixture", "parameters": {}}]
+SPACE = EmbeddingSpaceKey(identity(SIGNATURE), "model-a")
 
 
 def save(cache, ref, values, space=SPACE):
@@ -26,7 +29,7 @@ def save(cache, ref, values, space=SPACE):
 
 @pytest.fixture
 def cached_corpus(tmp_path):
-    cache = EmbeddingCache(tmp_path / "cache")
+    cache, _ = make_store(tmp_path / "cache", ["a-rec", "z-rec", "foreign", "recording-a", "empty-recording", "a", "bad-recording"], signature=SIGNATURE, name=SPACE.embedding_name)
     # Write out of enumeration order and vary stored shape/dtype.
     entries = [
         (EmbeddingRef("z-rec", 1), np.array([[31, 32, 33]], dtype=np.float64)),
@@ -34,15 +37,18 @@ def cached_corpus(tmp_path):
         (EmbeddingRef("z-rec", 0), np.array([[[21, 22, 23]]], dtype=np.float32)),
         (EmbeddingRef("a-rec", 2), np.array([[2], [3], [4]], dtype=np.float64)),
     ]
-    paths = {ref: save(cache, ref, values) for ref, values in entries}
+    for ref, values in entries:
+        save(cache, ref, values)
+    paths = {ref: (ref.recording_id, ref.chunk_index) for ref, _ in entries}
     expected = {
         EmbeddingRef("a-rec", 2): [2, 3, 4],
         EmbeddingRef("a-rec", 10): [10, 11, 12],
         EmbeddingRef("z-rec", 0): [21, 22, 23],
         EmbeddingRef("z-rec", 1): [31, 32, 33],
     }
-    for foreign in [EmbeddingSpaceKey("other-pipeline", "model-a"),
-                    EmbeddingSpaceKey("pipeline-a", "other-model")]:
+    other = cache.register_pipeline([{"type": "other", "parameters": {}}])
+    for foreign in [EmbeddingSpaceKey(other, "model-a"),
+                    EmbeddingSpaceKey(SPACE.pipeline_hash, "other-model")]:
         save(cache, EmbeddingRef("foreign", 0), [99, 99, 99], space=foreign)
     source = CachedEmbeddingSource(cache)
     corpus = EmbeddingCorpus(space=SPACE, source=source)
@@ -50,44 +56,27 @@ def cached_corpus(tmp_path):
 
 
 @pytest.fixture
-def observe_archives(monkeypatch):
+def observe_vectors(monkeypatch):
+    """Observe actual vector materialisation, not SQLite's internal page reads."""
     def install(*, allowed_value_paths=None):
-        opened, closed, values_read = [], [], []
-        original_load = np.load
+        reads = []
+        original = EmbeddingStore._result
 
-        class Archive:
-            def __init__(self, archive, path):
-                self.archive, self.path = archive, path
+        def result(store, recording_id, index, key, name, row, dimension):
+            ref = (recording_id, index)
+            if allowed_value_paths is not None:
+                assert ref in allowed_value_paths, "Unrequested vector load"
+            reads.append(ref)
+            return original(store, recording_id, index, key, name, row, dimension)
 
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *error):
-                self.archive.__exit__(*error)
-                closed.append(self.path)
-
-            def __getitem__(self, name):
-                if name == "values":
-                    if allowed_value_paths is not None:
-                        assert self.path in allowed_value_paths, "Unrequested vector load"
-                    values_read.append(self.path)
-                return self.archive[name]
-
-        def load(path, **kwargs):
-            assert kwargs == {"allow_pickle": False}
-            path = Path(path)
-            opened.append(path)
-            return Archive(original_load(path, **kwargs), path)
-
-        monkeypatch.setattr(np, "load", load)
-        return opened, closed, values_read
-
+        monkeypatch.setattr(EmbeddingStore, "_result", result)
+        return reads
     return install
 
 
 @pytest.mark.parametrize("cache", [None, object(), "cache"])
-def test_source_requires_embedding_cache(cache):
-    with pytest.raises(TypeError, match="EmbeddingCache"):
+def test_source_requires_embedding_store(cache):
+    with pytest.raises(TypeError, match="EmbeddingStore"):
         CachedEmbeddingSource(cache)
 
 
@@ -105,27 +94,25 @@ def test_source_requires_space_key(cached_corpus, operation, space):
 
 
 @pytest.mark.parametrize("operation", ["iter_refs", "count"])
-def test_metadata_enumeration_never_loads_vectors(cached_corpus, observe_archives, operation):
+def test_metadata_enumeration_never_loads_vectors(cached_corpus, observe_vectors, operation):
     _, _, corpus, paths, expected = cached_corpus
-    opened, closed, values_read = observe_archives(allowed_value_paths=set())
+    values_read = observe_vectors(allowed_value_paths=set())
     if operation == "iter_refs":
         iterator = corpus.iter_refs()
-        assert opened == []
+        assert values_read == []
         assert next(iterator) == next(iter(expected))
-        # First access reconciles the persistent catalogue before yielding.
-        assert opened == closed == [paths[ref] for ref in expected]
+        assert values_read == []
         assert list(iterator) == list(expected)[1:]
     else:
         assert corpus.count() == 4
-    assert opened == closed == [paths[ref] for ref in expected]
     assert values_read == []
 
 
-def test_requested_refs_are_loaded_once_in_exact_order(cached_corpus, observe_archives):
+def test_requested_refs_are_loaded_once_in_exact_order(cached_corpus, observe_vectors):
     _, _, corpus, paths, expected = cached_corpus
     requested = (EmbeddingRef("z-rec", 1), EmbeddingRef("a-rec", 2), EmbeddingRef("z-rec", 0))
     selected_paths = [paths[ref] for ref in requested]
-    opened, closed, values_read = observe_archives(allowed_value_paths=set(selected_paths))
+    values_read = observe_vectors(allowed_value_paths=set(selected_paths))
 
     batch = corpus.load_refs(ref for ref in requested)
 
@@ -134,34 +121,32 @@ def test_requested_refs_are_loaded_once_in_exact_order(cached_corpus, observe_ar
     assert batch.vectors.dtype == np.float32
     assert batch.vectors.flags.c_contiguous
     assert not batch.vectors.flags.writeable
-    assert opened == closed == values_read == selected_paths
+    assert values_read == selected_paths
 
 
-def test_empty_request_performs_no_io(cached_corpus, observe_archives):
+def test_empty_request_performs_no_io(cached_corpus, observe_vectors):
     _, source, _, _, _ = cached_corpus
-    opened, closed, values_read = observe_archives(allowed_value_paths=set())
+    values_read = observe_vectors(allowed_value_paths=set())
     batch = source.load_refs(SPACE, iter(()))
     assert batch.refs == ()
     assert batch.vectors.shape == (0, 0)
     assert batch.vectors.dtype == np.float32
     assert not batch.vectors.flags.writeable
-    assert opened == closed == values_read == []
+    assert values_read == []
 
 
 def test_missing_entry_stops_requested_load_and_identifies_missing_ref(cached_corpus, monkeypatch):
     cache, _, corpus, _, expected = cached_corpus
     first, later = list(expected)[:2]
     missing = EmbeddingRef("missing-recording", 17)
-    load = Mock(wraps=cache.load)
-    monkeypatch.setattr(cache, "load", load)
+    load = Mock(wraps=cache.load_many)
+    monkeypatch.setattr(cache, "load_many", load)
 
-    with pytest.raises(FileNotFoundError, match="disappeared.*missing-recording.*17"):
+    with pytest.raises(FileNotFoundError, match="missing.*missing-recording.*17"):
         corpus.load_refs([first, missing, later])
 
-    assert [call.kwargs["recording_id"] for call in load.call_args_list] == [
-        first.recording_id, missing.recording_id
-    ]
-    assert [call.kwargs["chunk_index"] for call in load.call_args_list] == [first.chunk_index, 17]
+    load.assert_called_once_with(SPACE.pipeline_hash, SPACE.embedding_name,
+                                 [(r.recording_id, r.chunk_index) for r in (first, missing, later)])
 
 
 @pytest.mark.parametrize(
@@ -173,7 +158,7 @@ def test_missing_entry_stops_requested_load_and_identifies_missing_ref(cached_co
 )
 @pytest.mark.parametrize("operation", ["load_refs", "iter_batches"])
 def test_stored_values_normalise_to_float32_feature_rows(tmp_path, values, expected, operation):
-    cache = EmbeddingCache(tmp_path / "cache")
+    cache, _ = make_store(tmp_path / "cache", ["a-rec", "z-rec", "foreign", "recording-a", "empty-recording", "a", "bad-recording"], signature=SIGNATURE, name=SPACE.embedding_name)
     ref = EmbeddingRef("recording-a", 0)
     save(cache, ref, values)
     source = CachedEmbeddingSource(cache)
@@ -187,30 +172,23 @@ def test_stored_values_normalise_to_float32_feature_rows(tmp_path, values, expec
 
 
 @pytest.mark.parametrize("values", [[], [[]], np.empty((2, 0))])
-@pytest.mark.parametrize("operation", ["load_refs", "iter_batches"])
-def test_empty_cached_vectors_are_rejected(tmp_path, values, operation):
-    cache = EmbeddingCache(tmp_path / "cache")
-    ref = EmbeddingRef("empty-recording", 3)
-    save(cache, ref, values)
-    source = CachedEmbeddingSource(cache)
-    with pytest.raises(ValueError, match="empty-recording.*contains no values"):
-        if operation == "load_refs":
-            source.load_refs(SPACE, [ref])
-        else:
-            list(source.iter_batches(SPACE, 2))
+def test_empty_cached_vectors_are_rejected_at_write(tmp_path, values):
+    cache, _ = make_store(tmp_path, ["empty-recording"], signature=SIGNATURE, name=SPACE.embedding_name)
+    with pytest.raises(ValueError, match="dimension"):
+        save(cache, EmbeddingRef("empty-recording", 3), values)
 
 
 @pytest.mark.parametrize("batch_size", [1, 2, 3, 4, 10])
-def test_streaming_is_lazy_bounded_and_opens_each_cache_entry_once(
-    cached_corpus, observe_archives, monkeypatch, batch_size
+def test_streaming_is_lazy_bounded_and_decodes_each_vector_once(
+    cached_corpus, observe_vectors, monkeypatch, batch_size
 ):
     cache, _, corpus, paths, expected = cached_corpus
-    opened, closed, values_read = observe_archives()
-    # Streaming must use the one-open cache iterator, not enumerate then reload.
-    monkeypatch.setattr(cache, "load", Mock(side_effect=AssertionError("random-access load")))
+    values_read = observe_vectors()
+    # Streaming must use the store iterator, not enumerate then reload.
+    monkeypatch.setattr(cache, "load_many", Mock(side_effect=AssertionError("random-access load")))
     monkeypatch.setattr(cache, "iter_embedding_refs", Mock(side_effect=AssertionError("second scan")))
     iterator = corpus.iter_batches(batch_size)
-    assert opened == []
+    assert values_read == []
     batches, snapshots = [], []
     yielded_rows = 0
 
@@ -220,61 +198,53 @@ def test_streaming_is_lazy_bounded_and_opens_each_cache_entry_once(
         assert 0 < len(batch) <= batch_size
         yielded_rows += len(batch)
         # No eager loading past the current yielded batch.
-        assert len(opened) == len(closed) == len(values_read) == yielded_rows
+        assert len(values_read) == yielded_rows
         npt.assert_array_equal(batch.vectors, [expected[ref] for ref in batch.refs])
 
     assert [len(batch) for batch in batches] == [
         min(batch_size, 4 - start) for start in range(0, 4, batch_size)
     ]
     assert tuple(ref for batch in batches for ref in batch.refs) == tuple(expected)
-    assert opened == closed == values_read == [paths[ref] for ref in expected]
-    assert all(count == 1 for count in Counter(opened).values())
+    assert values_read == [paths[ref] for ref in expected]
+    assert all(count == 1 for count in Counter(values_read).values())
     for batch, snapshot in zip(batches, snapshots):
         assert not batch.vectors.flags.writeable
         npt.assert_array_equal(batch.vectors, snapshot)
 
 
 @pytest.mark.parametrize("size", [0, -1])
-def test_source_rejects_nonpositive_batch_size_before_io(cached_corpus, observe_archives, size):
+def test_source_rejects_nonpositive_batch_size_before_io(cached_corpus, observe_vectors, size):
     _, source, _, _, _ = cached_corpus
-    opened, _, _ = observe_archives()
+    values_read = observe_vectors()
     with pytest.raises(ValueError, match="batch_size"):
         list(source.iter_batches(SPACE, size))
-    assert opened == []
+    assert values_read == []
 
 
-@pytest.mark.parametrize("batch_size", [1, 2, 3])
-def test_stream_dimension_mismatch_is_detected_within_or_across_batch_boundaries(tmp_path, batch_size):
-    cache = EmbeddingCache(tmp_path / "cache")
+def test_dimension_mismatch_is_rejected_at_write(tmp_path):
+    cache, _ = make_store(tmp_path, ["a"], signature=SIGNATURE, name=SPACE.embedding_name)
     save(cache, EmbeddingRef("a", 0), [1, 2])
-    save(cache, EmbeddingRef("a", 1), [3, 4, 5])
-    source = CachedEmbeddingSource(cache)
-    with pytest.raises(ValueError, match="expected 2.*has 3"):
-        list(source.iter_batches(SPACE, batch_size))
-
-
-def test_requested_dimension_mismatch_identifies_offending_ref(cached_corpus):
-    cache, source, _, _, _ = cached_corpus
-    bad = EmbeddingRef("bad-recording", 9)
-    save(cache, bad, [1, 2])
-    with pytest.raises(ValueError, match="expected 3.*bad-recording.*has 2"):
-        source.load_refs(SPACE, [EmbeddingRef("a-rec", 2), bad])
+    with pytest.raises(ValueError, match="dimension"):
+        save(cache, EmbeddingRef("a", 1), [3, 4, 5])
+    assert len(list(CachedEmbeddingSource(cache).iter_batches(SPACE, 2))) == 1
 
 
 @pytest.mark.parametrize("count", [0, 128, 257])
-def test_stream_progress_reports_actual_work_without_a_second_scan(tmp_path, observe_archives, count):
-    cache = EmbeddingCache(tmp_path / "cache")
-    paths = [save(cache, EmbeddingRef("recording-a", index), [index, -index]) for index in range(count)]
-    opened, closed, values_read = observe_archives()
+def test_stream_progress_reports_actual_work_without_a_second_scan(tmp_path, observe_vectors, count):
+    cache, _ = make_store(tmp_path / "cache", ["a-rec", "z-rec", "foreign", "recording-a", "empty-recording", "a", "bad-recording"], signature=SIGNATURE, name=SPACE.embedding_name)
+    paths = [("recording-a", index) for index in range(count)]
+    for _, index in paths:
+        save(cache, EmbeddingRef("recording-a", index), [index, -index])
+    values_read = observe_vectors()
     progress = []
     corpus = EmbeddingCorpus(space=SPACE, source=CachedEmbeddingSource(cache))
 
     batches = list(corpus.iter_batches(
-        64, progress_callback=lambda scanned: progress.append((scanned, len(opened)))
+        64, progress_callback=lambda scanned: progress.append((scanned, len(values_read)))
     ))
 
     assert sum(len(batch) for batch in batches) == count
-    assert opened == closed == values_read == paths
+    assert values_read == paths
     assert progress[-1] == (count, count)
     assert progress == sorted(progress)
     assert set(progress) == {(number, number) for number in range(128, count + 1, 128)} | {(count, count)}
@@ -282,10 +252,10 @@ def test_stream_progress_reports_actual_work_without_a_second_scan(tmp_path, obs
 
 
 def test_real_cache_sampling_scans_metadata_once_and_loads_only_selected_vectors(
-    cached_corpus, observe_archives
+    cached_corpus, observe_vectors
 ):
     _, _, corpus, paths, expected = cached_corpus
-    opened, closed, values_read = observe_archives()
+    values_read = observe_vectors()
     excluded = EmbeddingRef("a-rec", 2)
     progress = []
 
@@ -296,7 +266,6 @@ def test_real_cache_sampling_scans_metadata_once_and_loads_only_selected_vectors
     assert excluded not in batch.refs
     assert batch.refs == tuple(sorted(batch.refs))
     selected_paths = [paths[ref] for ref in batch.refs]
-    assert opened == closed == [paths[ref] for ref in expected] + selected_paths
     assert values_read == selected_paths
     assert progress == [3, 4]
     npt.assert_array_equal(batch.vectors, [expected[ref] for ref in batch.refs])

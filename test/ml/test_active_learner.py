@@ -24,7 +24,8 @@ from src.BinaryEmbeddingClassifier import (
     BinaryEmbeddingClassifier,
 )
 from src.CachedEmbeddingSource import CachedEmbeddingSource
-from src.EmbeddingCache import EmbeddingCache
+from embedding_fixtures import make_store
+from src.EmbeddingStore import EmbeddingStore
 from src.EmbeddingCorpus import EmbeddingCorpus, EmbeddingRef, EmbeddingSpaceKey
 
 
@@ -75,6 +76,7 @@ class DeterministicClassifier(BinaryEmbeddingClassifier):
         assert len(positive_vectors) > 0
         assert len(negative_vectors) > 0
         self.fit_calls.append((positive_vectors.copy(), negative_vectors.copy()))
+        self._embedding_dimension = positive_vectors.shape[1]
         self.result = BinaryClassifierTrainingResult(
             embedding_dimension=positive_vectors.shape[1],
             positive_count=len(positive_vectors),
@@ -103,8 +105,8 @@ def learner_factory(tmp_path):
     def make(probabilities=PROBABILITIES, *, config=None, human_negative=True, ratio=1):
         nonlocal created
         created += 1
-        cache = EmbeddingCache(tmp_path / f"cache-{created}")
-        space = EmbeddingSpaceKey("pipeline-a", "model-a")
+        cache, space = make_store(tmp_path / f"cache-{created}",
+                                  ["recording-a", "human-positive", "human-negative"], name="model-a")
         entries = scored_refs(probabilities)
         positive = EmbeddingRef("human-positive", 0)
         negative = EmbeddingRef("human-negative", 0)
@@ -302,7 +304,7 @@ def test_round_is_reproducible_for_fixed_seed_and_batch_size(learner_factory):
     assert one.scored_unlabelled_count == two.scored_unlabelled_count == 10
 
 
-def test_round_reports_training_and_scoring_progress_without_count_scan(learner_factory, monkeypatch):
+def test_round_reports_training_and_scoring_progress_using_index_count(learner_factory, monkeypatch):
     learner, classifier, _ = learner_factory()
 
     def fail_count():
@@ -314,7 +316,7 @@ def test_round_reports_training_and_scoring_progress_without_count_scan(learner_
     assert [(event.completed, event.total) for event in progress
             if event.stage is ActiveLearningStage.TRAINING] == [(0, 2), (1, 2), (2, 2)]
     assert [(event.completed, event.total) for event in progress
-            if event.stage is ActiveLearningStage.SCORING] == [(0, None), (12, None)]
+            if event.stage is ActiveLearningStage.SCORING] == [(0, 12), (12, 12)]
     assert not any(event.stage is ActiveLearningStage.SAMPLING_NEGATIVES for event in progress)
     assert len(classifier.fit_calls) == 1
 
@@ -322,7 +324,7 @@ def test_round_reports_training_and_scoring_progress_without_count_scan(learner_
 def test_run_round_requires_human_positive_before_training(learner_factory):
     learner, classifier, _ = learner_factory()
     learner.remove_label(next(iter(learner.positive_refs)))
-    with pytest.raises(RuntimeError, match="human-positive"):
+    with pytest.raises(RuntimeError, match="positive embedding"):
         learner.run_round()
     assert classifier.fit_calls == classifier.prediction_batches == []
 
@@ -330,12 +332,12 @@ def test_run_round_requires_human_positive_before_training(learner_factory):
 def test_empty_corpus_cannot_run_a_training_round(tmp_path):
     corpus = EmbeddingCorpus(
         space=EmbeddingSpaceKey("empty-pipeline", "model-a"),
-        source=CachedEmbeddingSource(EmbeddingCache(tmp_path / "empty-cache")),
+        source=CachedEmbeddingSource(EmbeddingStore(tmp_path / "empty-cache")),
     )
     classifier = DeterministicClassifier()
     learner = ActiveLearner(corpus=corpus, classifier=classifier)
     assert corpus.count() == 0
-    with pytest.raises(RuntimeError, match="human-positive"):
+    with pytest.raises(RuntimeError, match="positive embedding"):
         learner.run_round()
     assert classifier.fit_calls == classifier.prediction_batches == []
 

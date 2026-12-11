@@ -17,7 +17,8 @@ def test_detection_player_hides_training_actions(qapp):
         qapp.processEvents()
         view.spectrogram.set_result = lambda result: None
         view.set_chunk(SimpleNamespace(ref='ref', spectrogram=None, start_s=0, end_s=5,
-                                       audio_buffer=SimpleNamespace(sample_rate=32000)))
+                                       audio_buffer=SimpleNamespace(sample_rate=32000),
+                                       playback_pcm=b"\x00\x00" * 32, playback_error=None))
         assert view.isVisible() and view.spectrogram.isVisible()
         assert view.play_button.isVisible() and view.play_button.isEnabled()
         for button in (view.positive_button, view.negative_button,
@@ -26,7 +27,8 @@ def test_detection_player_hides_training_actions(qapp):
         assert all(not shortcut.isEnabled() for shortcut in view._shortcuts[1:])
         view.set_detection_mode(False)
         view.set_chunk(SimpleNamespace(ref='ref', spectrogram=None, start_s=0, end_s=5,
-                                       audio_buffer=SimpleNamespace(sample_rate=32000)))
+                                       audio_buffer=SimpleNamespace(sample_rate=32000),
+                                       playback_pcm=b"\x00\x00" * 32, playback_error=None))
         assert view.positive_button.isVisible() and view.positive_button.isEnabled()
         assert view._shortcuts[1].isEnabled()
     finally:

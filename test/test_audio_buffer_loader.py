@@ -1,6 +1,7 @@
 """Canonical emission contracts independent of physical decoder behaviour."""
 
 from unittest.mock import Mock
+from contextlib import nullcontext
 
 import numpy as np
 import numpy.testing as npt
@@ -19,6 +20,9 @@ class FakeReader:
         self.waveform = waveform
         self.sample_rate = sample_rate
         self.events = events if events is not None else []
+
+    def read_ahead(self, packet):
+        return nullcontext(False)
 
     def get_info(self, packet):
         self.events.append(("info", packet.id))

@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 
 pytest.importorskip('PySide6')
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QDialogButtonBox
 from src.EmbeddingCorpus import EmbeddingSpaceKey
 from src.ImportedPositiveExamples import ImportedPositiveExamples
@@ -13,29 +14,30 @@ from src.NewClassifierDialog import NewClassifierDialog
 
 
 def make_dialog(tmp_path):
-    signature = [{'type': 'perch'}]
-    library = SimpleNamespace(root=tmp_path, entries=lambda: [
-        (Path('lion'), {'name': 'Lion', 'pipeline': signature}),
-        (Path('wrong'), {'name': 'Wrong', 'pipeline': []}),
-    ])
-    return NewClassifierDialog(library=library, signature=signature, importer=None,
+    entries = (
+        SimpleNamespace(name='Lion', compatible=True, source=Path('lion.audioclassifier')),
+        SimpleNamespace(name='Wrong', compatible=False, source=Path('wrong.audioclassifier')),
+    )
+    return NewClassifierDialog(library_entries=entries, importer=None,
                                budget=1024, existing_names=('Lion',))
 
 
 def test_two_creation_tabs_and_model_compatibility(qapp, tmp_path):
     dialog = make_dialog(tmp_path)
     try:
-        assert [dialog.tabs.tabText(i) for i in range(dialog.tabs.count())] == ['From audio', 'From model']
+        assert [dialog.tabs.tabText(i) for i in range(dialog.tabs.count())] == ['From audio', 'From model library']
         create = dialog.buttons.button(QDialogButtonBox.StandardButton.Ok)
         assert not create.isEnabled()
         dialog.tabs.setCurrentIndex(1)
+        dialog.model_list.setCurrentRow(0)
         assert create.isEnabled()
         assert dialog.name_edit.text() == 'Lion (2)'
-        dialog.library_picker.items.setCurrentRow(1)
+        assert dialog.model_list.item(1).flags() == Qt.ItemFlag.NoItemFlags
+        dialog.model_list.setCurrentRow(-1)
         assert not create.isEnabled()
-        dialog.library_picker.items.setCurrentRow(0)
+        dialog.model_list.setCurrentRow(0)
         dialog.accept()
-        assert dialog.model_directory == Path('lion')
+        assert dialog.model_source == Path('lion.audioclassifier')
         assert dialog.result_name == 'Lion (2)'
     finally:
         dialog.deleteLater()
@@ -55,7 +57,7 @@ def test_audio_requires_positive_embeddings(qapp, tmp_path):
         dialog._importing = False
         dialog._refresh_imports()
         dialog.accept()
-        assert dialog.model_directory is None
+        assert dialog.model_source is None
         assert dialog.result_name == 'bird'
     finally:
         dialog.deleteLater()
