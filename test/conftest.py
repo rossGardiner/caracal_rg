@@ -37,6 +37,11 @@ def pytest_ignore_collect(collection_path, config):
     return None
 
 
+def pytest_configure(config):
+    config.addinivalue_line("markers", "gui: real Qt widget and event-loop tests")
+    config.addinivalue_line("markers", "ml: model and ONNX integration tests")
+
+
 def pytest_collection_modifyitems(items):
     # Directory-based suites are marked automatically for -m selection.
     for item in items:

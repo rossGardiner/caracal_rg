@@ -49,7 +49,7 @@ def test_metadata_is_header_only_and_describes_complete_recording(
 
     metadata = reader.get_metadata(packet)
 
-    assert metadata == AudioMetadata(8, len(expected), channels, 2.0, 3)
+    assert metadata == AudioMetadata(8, len(expected), channels, 2.0, 3, (5, 12, 16))
     assert reader.get_info(packet) == (8, 16)
     assert reader.duration(packet) == 2.0
     assert reader._cached_path is None

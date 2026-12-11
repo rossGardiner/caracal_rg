@@ -1,12 +1,13 @@
 """Opt-in real ONNX imports with a fake session boundary, not model inference."""
 
 import threading
+import hashlib
 from unittest.mock import Mock
 
 import onnxruntime as ort
 import pytest
 
-from src.EmbeddingCache import EmbeddingCache
+from src.EmbeddingStore import EmbeddingStore
 from src.EmbeddingCacheLoader import EmbeddingCacheLoader
 from src.EmbeddingCacheSaver import EmbeddingCacheSaver
 from src.EmbeddingsCreator import EmbeddingsCreator, _EmbeddingRuntime
@@ -28,27 +29,32 @@ def runtime(monkeypatch):
     result = _EmbeddingRuntime(
         session=Mock(spec=["run"]), input_name="audio", input_shape=[1, 32],
         input_type="tensor(float)", inference_lock=threading.Lock(),
+        model_digest=hashlib.sha256(b"fixture model").hexdigest(),
     )
     yield result
     session_constructor.assert_not_called()
 
 
-def test_real_cache_and_telemetry_links_preserve_processing_hashes(tmp_path, runtime):
-    creator = EmbeddingsCreator("fixture.onnx", use_cuda=False, _shared_runtime=runtime)
-    baseline = Pipeline([HighPassFilter(), Resampler(), creator])
-    original_json, original_hash = baseline.get_config_json(), baseline.get_config_hash()
-    other_creator = creator.shared_runtime_link()
-    cache = EmbeddingCache(tmp_path / "cache")
-    observed = Pipeline([
-        HighPassFilter(), SpeedometerLink(), Resampler(),
-        EmbeddingCacheLoader(cache, other_creator), other_creator,
-        EmbeddingCacheSaver(cache, other_creator),
-    ])
-
-    assert observed.get_config_json() == original_json
-    assert observed.get_config_hash() == original_hash
-    assert other_creator.get_config_hash() == original_hash
-    assert baseline.get_config_hash() == original_hash
+def test_real_cache_and_telemetry_links_preserve_processing_hashes(tmp_path, runtime, monkeypatch):
+    path = tmp_path / "fixture.onnx"
+    path.write_bytes(b"fixture model")
+    monkeypatch.setattr(EmbeddingsCreator, "_create_runtime", staticmethod(Mock(return_value=runtime)))
+    stages = (
+        StageDefinition("audio_buffer_loader", "Load", {"is_caracal": False}),
+        StageDefinition("high_pass_filter", "Filter"),
+        StageDefinition("resampler", "Resample"),
+        StageDefinition("embeddings_creator", "Model", {"model_path": str(path), "use_cuda": False}),
+    )
+    factory = PipelineFactory()
+    baseline = factory.build(PipelineDefinition("Baseline", "", stages))
+    observed = factory.build(PipelineDefinition("Observed", "", (
+        *stages[:2], StageDefinition("speedometer", "Speed"), stages[2],
+        StageDefinition("embedding_cache_loader", "Lookup", {"cache_directory": str(tmp_path / "db")}),
+        stages[3], StageDefinition("embedding_cache_saver", "Save", {"cache_directory": str(tmp_path / "db")}),
+    )))
+    assert observed.get_config_hash() == baseline.get_config_hash()
+    assert observed.get_link(EmbeddingsCreator).get_config_hash() == baseline.get_config_hash()
+    assert observed.get_link(EmbeddingCacheLoader).cache is observed.get_link(EmbeddingCacheSaver).cache
 
 
 def test_builtin_factory_wires_shared_creator_and_cache_without_loading_models(
@@ -58,13 +64,15 @@ def test_builtin_factory_wires_shared_creator_and_cache_without_loading_models(
     monkeypatch.setattr(EmbeddingsCreator, "_create_runtime", staticmethod(create_runtime))
     factory = PipelineFactory()
     cache_root = str(tmp_path / "cache")
+    model_path = tmp_path / "fixture.onnx"
+    model_path.write_bytes(b"fixture model")
     candidate = PipelineDefinition("Built-in links", "", (
         StageDefinition("audio_buffer_loader", "Load", {"is_caracal": False}),
         StageDefinition("high_pass_filter", "Filter"),
         StageDefinition("resampler", "Resample"),
         StageDefinition("embedding_cache_loader", "Cache lookup", {"cache_directory": cache_root}),
         StageDefinition("embeddings_creator", "Model", {
-            "model_path": "fixture.onnx", "use_cuda": False, "embedding_name": "fixture-model"
+            "model_path": str(model_path), "use_cuda": False, "embedding_name": "fixture-model"
         }),
         StageDefinition("embedding_cache_saver", "Cache save", {"cache_directory": cache_root}),
     ))
@@ -72,7 +80,7 @@ def test_builtin_factory_wires_shared_creator_and_cache_without_loading_models(
     first, second = factory.build(candidate), factory.build(candidate)
 
     assert create_runtime.call_count == 2
-    create_runtime.assert_called_with(model_path="fixture.onnx", use_cuda=False)
+    create_runtime.assert_called_with(model_path=str(model_path), use_cuda=False)
     for pipeline in [first, second]:
         loader = pipeline.get_link(EmbeddingCacheLoader)
         saver = pipeline.get_link(EmbeddingCacheSaver)
@@ -89,14 +97,16 @@ def test_builtin_factory_wires_shared_creator_and_cache_without_loading_models(
 @pytest.mark.parametrize("cache_stage", ["embedding_cache_loader", "embedding_cache_saver"])
 @pytest.mark.parametrize("creator_count", [0, 2])
 def test_builtin_cache_dependencies_must_be_present_and_unambiguous(
-    cache_stage, creator_count, runtime
+    cache_stage, creator_count, runtime, tmp_path
 ):
     factory = PipelineFactory()
-    stages = (factory.get_stage_type(cache_stage).default_stage(),) + tuple(
-        factory.get_stage_type("embeddings_creator").default_stage() for _ in range(creator_count)
-    )
-    with pytest.raises(ValueError, match="requires|ambiguous"):
-        factory.build(PipelineDefinition("Invalid", "", stages))
+    model_path = tmp_path / "fixture.onnx"
+    model_path.write_bytes(b"fixture model")
+    creator = StageDefinition("embeddings_creator", "Model", {"model_path": str(model_path)})
+    stages = (factory.get_stage_type("audio_buffer_loader").default_stage(),
+              factory.get_stage_type(cache_stage).default_stage()) + (creator,) * creator_count
+    with pytest.raises(ValueError, match="requires|ambiguous|Expected one embedding model"):
+        factory.build(PipelineDefinition("Invalid", "", stages), metadata_only=True)
 
 
 class NonEmbeddingLink(PipelineLink):
@@ -105,14 +115,20 @@ class NonEmbeddingLink(PipelineLink):
 
 
 @pytest.mark.parametrize("cache_stage", ["embedding_cache_loader", "embedding_cache_saver"])
-def test_builtin_cache_builder_rejects_a_wrong_creator_type(cache_stage, runtime):
-    cache_type = PipelineFactory().get_stage_type(cache_stage)
+def test_builtin_cache_builder_rejects_a_wrong_creator_type(cache_stage, runtime, tmp_path):
+    builtin = PipelineFactory()
+    cache_type = builtin.get_stage_type(cache_stage)
+    creator_type = builtin.get_stage_type("embeddings_creator")
+    loader_type = builtin.get_stage_type("audio_buffer_loader")
     wrong_creator = StageType(
-        "embeddings_creator", "Wrong creator", (), lambda parameters, context: NonEmbeddingLink()
+        "embeddings_creator", "Wrong creator", creator_type.parameters,
+        lambda parameters, context: NonEmbeddingLink()
     )
-    factory = PipelineFactory((cache_type, wrong_creator))
-
+    factory = PipelineFactory((loader_type, cache_type, wrong_creator))
+    model_path = tmp_path / "fixture.onnx"
+    model_path.write_bytes(b"fixture model")
     with pytest.raises(TypeError, match="must build an EmbeddingsCreator"):
         factory.build(PipelineDefinition("Invalid", "", (
-            cache_type.default_stage(), wrong_creator.default_stage()
-        )))
+            loader_type.default_stage(), cache_type.default_stage(),
+            StageDefinition("embeddings_creator", "Model", {"model_path": str(model_path)}),
+        )), metadata_only=True)

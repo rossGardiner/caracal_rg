@@ -15,9 +15,10 @@ from src.BinaryEmbeddingClassifier import BinaryEmbeddingClassifier, BinaryClass
 from src.DetectionScanner import DetectionScanner, DetectionScanProgress
 from src.DetectionStore import DetectionStore
 from src.DetectionsModel import DetectionsModel
-from src.EmbeddingCache import EmbeddingCache
+from embedding_fixtures import make_store
+from src.EmbeddingStore import EmbeddingStore
 from src.EmbeddingCorpus import EmbeddingSpaceKey
-from src.EmbeddingCorpusLoader import EmbeddingCorpusLoader
+from src.CachedEmbeddingSource import open_embedding_corpus
 
 
 @pytest.fixture
@@ -26,7 +27,7 @@ def controller():
     tree = ast.parse(source.read_text())
     original = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'DetectionsController')
     methods = [n for n in original.body if isinstance(n, ast.FunctionDef) and n.name in (
-        '_scan_definition', '_scan_blocker', 'generate', '_compatibility_status',
+        '_scan_definition', '_scan_blocker', 'scan_blocker_for', 'generate',
         '_scan_progress', '_scan_ready', '_scan_failed', 'cancel_scan')]
     for method in methods:
         method.decorator_list = []
@@ -37,11 +38,10 @@ def controller():
 
 
 def configure(controller, tmp_path, *, stale=False):
-    space = EmbeddingSpaceKey('hash', 'embedding')
-    cache = EmbeddingCache(tmp_path / 'cache')
+    cache, space = make_store(tmp_path / 'cache')
     for i in range(5):
         cache.save('recording', i, space.pipeline_hash, space.embedding_name, np.array([i, 1], dtype=np.float32))
-    corpus = EmbeddingCorpusLoader(cache).load(space)
+    corpus = open_embedding_corpus(cache, space)
     params = BinaryClassifierParameters(epochs=1)
     classifier = BinaryEmbeddingClassifier(params)
     classifier.fit(np.array([[1, 1]], dtype=np.float32), np.array([[0, 1]], dtype=np.float32))
@@ -49,14 +49,18 @@ def configure(controller, tmp_path, *, stale=False):
         embedding_space=space, classifier_parameters=params, weights_stale=stale)
     controller.model = DetectionsModel(classifier_id='chosen')
     controller._available_classifiers = (definition,)
-    controller.active_learning_model = SimpleNamespace(round_running=False, status=ActiveLearningStatus.SELECTED,
+    controller.active_learning_model = SimpleNamespace(classifier_definitions=(definition,), library_operation_running=False,
+        round_running=False, status=ActiveLearningStatus.SELECTED,
         is_ready=False, selected_classifier_id='different', available_pipelines=('Pipeline',))
-    controller.classifier_store = SimpleNamespace(has_model_state=lambda _: True, load_model_state=lambda _: classifier.export_state())
+    controller.classifier_store = SimpleNamespace(cached_model_revision=lambda _: "revision", load_model_state=lambda _: classifier.export_state())
+    controller.scan_compatible = lambda _: True
     controller.scan_corpus_job = Mock(return_value=lambda: corpus)
     controller.store = DetectionStore(tmp_path / 'detections.sqlite3')
     controller.scan_jobs = SimpleNamespace(submit=Mock(), report_progress=Mock())
     controller._scan_request_id = 0
     controller._exporting = False
+    controller._verifying = False
+    controller._historical_classifier_ids = ()
     controller._update_scan_enabled = Mock()
     controller._update_export_enabled = Mock()
     controller.view = SimpleNamespace(show_status=Mock(), start_scan_progress=Mock(),
@@ -84,20 +88,19 @@ def test_stale_weights_and_training_are_blocked(controller, tmp_path):
     configure(controller, tmp_path, stale=True)
     controller.generate(0.0)
     controller.scan_jobs.submit.assert_not_called()
-    assert 'Train' in controller._scan_blocker()
+    assert 'train' in controller._scan_blocker().lower()
     controller.active_learning_model.round_running = True
     assert 'Wait' in controller._scan_blocker()
 
 
 def test_mismatched_corpus_rejected_before_scan(controller, tmp_path):
     _, corpus = configure(controller, tmp_path)
-    wrong = EmbeddingCorpusLoader(EmbeddingCache(tmp_path / 'other')).load(EmbeddingSpaceKey('wrong', corpus.space.embedding_name))
-    controller.scan_corpus_job.return_value = lambda: wrong
+    controller.scan_compatible = lambda _: False
     controller.generate(0.0)
-    _, job = controller.scan_jobs.submit.call_args.args
-    with pytest.raises(ValueError, match='does not match'):
-        job()
+    controller.scan_jobs.submit.assert_not_called()
+    assert "required embedding pipeline" in controller._scan_blocker()
     assert controller.store.list_runs() == ()
+
 
 
 def test_scan_progress_lifecycle(controller, tmp_path):

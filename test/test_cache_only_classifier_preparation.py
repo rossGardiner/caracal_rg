@@ -15,9 +15,12 @@ from src.ActiveLearner import ActiveLearner, ActiveLearningStage
 from src.ActiveLearningClassifierDefinition import ActiveLearningClassifierDefinition
 from src.BinaryEmbeddingClassifier import BinaryEmbeddingClassifier, BinaryClassifierParameters
 from src.CanonicalChunkGrid import CanonicalChunkGrid
-from src.EmbeddingCache import EmbeddingCache
+from src.EmbeddingStore import EmbeddingStore
+from embedding_fixtures import packet
+from src.ProcessingIdentity import signature_key
+from src.ModelLibrary import compatible, training_compatible
 from src.EmbeddingCorpus import EmbeddingSpaceKey, EmbeddingRef
-from src.EmbeddingCorpusLoader import EmbeddingCorpusLoader
+from src.CachedEmbeddingSource import open_embedding_corpus
 from src.EmbeddingWorkPlanner import inventory
 from src.PipelineDefinition import PipelineDefinition, StageDefinition
 from src.PipelineFactory import PipelineFactory
@@ -60,20 +63,25 @@ def preparation(monkeypatch):
 def test_classifier_preparation_reuses_existing_hash_without_runtime(tmp_path, preparation, restore, capsys):
     methods, build_runtime, creator = preparation
     factory = PipelineFactory()
+    model_path = tmp_path / 'fixture.onnx'
+    model_path.write_bytes(b'fixture')
     definition = PipelineDefinition('Test', '', (
+        StageDefinition('audio_buffer_loader', 'Audio'),
         StageDefinition('high_pass_filter', 'Filter'),
         StageDefinition('embedding_cache_loader', 'Lookup', {'cache_directory': str(tmp_path)}),
-        StageDefinition('embeddings_creator', 'Model', {'model_path': 'not-needed.onnx'}),
+        StageDefinition('embeddings_creator', 'Model', {'model_path': str(model_path)}),
         StageDefinition('embedding_cache_saver', 'Save', {'cache_directory': str(tmp_path)}),
     ))
-    # The existing full-graph hash is the contract for already-cached vectors.
-    executable = factory.build(definition)
-    assert executable.get_link(creator)._runtime is not None
-    build_runtime.assert_called_once()
-    expected = EmbeddingSpaceKey(executable.get_config_hash(), executable.get_link(creator).embedding_name)
-    build_runtime.reset_mock(side_effect=True)
+    executable = factory.build(definition, metadata_only=True)
+    embeddings = executable.get_link(creator)
+    assert embeddings._runtime is None
+    expected = EmbeddingSpaceKey(embeddings.get_config_hash(), embeddings.embedding_name)
+    signature = signature_key(embeddings.processing_signature)
     build_runtime.side_effect = AssertionError('Cache preparation must not create an ONNX runtime')
-    cache = EmbeddingCache(tmp_path)
+    cache = EmbeddingStore(tmp_path)
+    cache.register_pipeline(embeddings.processing_signature)
+    recording = packet('recording')
+    cache.bind_recordings([recording])
     for i in range(4):
         cache.save('recording', i, expected.pipeline_hash, expected.embedding_name, np.array([i, 1], dtype=np.float32))
     parameters = BinaryClassifierParameters(epochs=1)
@@ -82,21 +90,20 @@ def test_classifier_preparation_reuses_existing_hash_without_runtime(tmp_path, p
         classifier = BinaryEmbeddingClassifier(parameters)
         classifier.fit(np.array([[1, 1]], dtype=np.float32), np.array([[0, 1]], dtype=np.float32))
         saved = classifier.export_state()
-    classifier_definition = ActiveLearningClassifierDefinition('id', 'Classifier', embedding_space=expected, classifier_parameters=parameters)
+    classifier_definition = ActiveLearningClassifierDefinition('id', 'Classifier', embedding_space=expected, classifier_parameters=parameters, pipeline_signature=signature)
     owner = SimpleNamespace(pipeline_factory=factory, classifier_store=SimpleNamespace(load_model_state=lambda _: saved))
-    owner._resolve_classifier_corpus = lambda *args: methods['_resolve_classifier_corpus'](owner, *args)
-    context = methods['_prepare_definition'](owner, definition, classifier_definition)
-    owner._definitions = {definition.name: definition}
+    owner._resolve_classifier_corpus = lambda *args, **kwargs: methods['_resolve_classifier_corpus'](owner, *args, **kwargs)
+    context = SimpleNamespace(space=expected, signature=signature, packets={'recording': recording})
+    resolved = methods['_prepare_definition'](owner, definition, classifier_definition, context)
+    with pytest.raises(ValueError, match='inventory or model has changed'):
+        owner._resolve_classifier_corpus(definition, classifier_definition, context=None)
     from dataclasses import replace
-    bound = replace(classifier_definition, pipeline_name=definition.name)
-    job = methods['scan_corpus_job'](owner, bound)
-    assert job().space == expected
-    assert job().count() == 4
-    with pytest.raises(ValueError, match='unavailable'):
-        methods['scan_corpus_job'](owner, replace(bound, pipeline_name='missing'))
-    wrong = replace(bound, embedding_space=EmbeddingSpaceKey('wrong', expected.embedding_name))
-    with pytest.raises(ValueError, match='bound to'):
-        methods['scan_corpus_job'](owner, wrong)()
+    wrong = replace(classifier_definition, embedding_space=EmbeddingSpaceKey('wrong', expected.embedding_name))
+    with pytest.raises(ValueError, match='incompatible'):
+        owner._resolve_classifier_corpus(definition, wrong, context=context)
+    _, _, inference = owner._resolve_classifier_corpus(definition, classifier_definition, context=context, inference=True)
+    assert inference.count() == 4
+    context = resolved
     build_runtime.assert_not_called()
     assert context.embedding_space == expected
     assert context.corpus.count() == 4
@@ -109,27 +116,33 @@ def test_classifier_preparation_reuses_existing_hash_without_runtime(tmp_path, p
     assert context.learner.classifier.is_fitted
     output = capsys.readouterr().out
     assert 'Classifier metadata graph:' in output
-    assert 'Classifier cache hash:' in output
+    assert 'Classifier processing hash:' in output
     assert 'Checking existing embeddings: counting cached references' in output
     assert '(count: 4)' in output
     assert ('Classifier cache dimension check:' in output) == restore
     build_runtime.assert_not_called()
 
 
-def test_inventory_hash_is_resolved_once_per_run(tmp_path):
-    cache = EmbeddingCache(tmp_path)
-    space = ('hash', 'embedding')
-    for recording in ('a', 'b', 'c'):
-        cache.save(recording, 0, *space, np.ones(2))
-    assert cache.count_embeddings(*space) == 3
-    creator = SimpleNamespace(get_config_hash=Mock(return_value=space[0]), embedding_name=space[1])
+def test_inventory_hash_is_resolved_once_per_run(tmp_path, monkeypatch):
+    from embedding_fixtures import make_store
+    import src.EmbeddingWorkPlanner as planner
+    packets = [packet(rec) for rec in ("a", "b", "c")]
+    for p in packets:
+        p.duration = 10
+    signature = [{"type": "fixture", "parameters": {}}]
+    cache, space = make_store(tmp_path, packets, signature=signature)
+    for p in packets:
+        cache.save(p.recording_id, 0, space.pipeline_hash, space.embedding_name, np.ones(2))
+    creator = SimpleNamespace(get_config_hash=Mock(return_value=space.pipeline_hash),
+                              embedding_name=space.embedding_name, processing_signature=signature)
+    link = SimpleNamespace(cache=cache)
     links = (None, SimpleNamespace(chunk_grid=CanonicalChunkGrid(5)), None, None,
-             None, SimpleNamespace(cache=cache), creator, None)
-    packets = [SimpleNamespace(recording_id=recording, duration=10) for recording in ('a', 'b', 'c')]
+             None, link, creator, link)
+    # The inventory is already identified; test coverage and hash resolution.
+    monkeypatch.setattr(planner, "identify_and_bind", lambda packets, *a, **kw: packets)
     coverage = inventory(None, links=links, packets=packets)
     creator.get_config_hash.assert_called_once_with()
     assert (coverage.total, coverage.prepared, coverage.chunks, coverage.recordings) == (30, 15, 3, 3)
-    # A new inventory must recalculate the hash, so an edit cannot reuse an old one.
     creator.get_config_hash.return_value = 'different-hash'
     assert inventory(None, links=links, packets=packets).prepared == 0
     assert creator.get_config_hash.call_count == 2

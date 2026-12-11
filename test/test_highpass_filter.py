@@ -60,25 +60,15 @@ def test_highpass_cutoff_must_be_strictly_below_nyquist(cutoff, rate):
 
 @pytest.mark.parametrize("layout", ["mono", "mono-column", "stereo"])
 @pytest.mark.parametrize("order", [2, 4])
-def test_filtering_consecutive_chunks_matches_one_continuous_waveform(layout, order):
+def test_filtering_chunks_is_independent_and_order_invariant(layout, order):
     source = make_buffer(changing_signal(layout))
     original = source.waveform.copy()
-    expected = HighPassFilter(cutoff_hz=60, order=order).process(source)
-    streaming = HighPassFilter(cutoff_hz=60, order=order)
-    outputs = []
-
-    # Unequal chunks prevent accidentally testing only a convenient block size.
-    for index, (start, end) in enumerate([(0, 137), (137, 900), (900, 2048)]):
-        chunk = replace(
-            source,
-            waveform=source.waveform[start:end],
-            valid_samples=end - start,
-            start_offset_s=source.start_offset_s + start / source.sample_rate,
-            chunk_index=index,
-        )
-        outputs.append(streaming.process(chunk).waveform)
-
-    npt.assert_allclose(np.concatenate(outputs), expected.waveform, rtol=2e-6, atol=2e-6)
+    link = HighPassFilter(cutoff_hz=60, order=order)
+    for index, (start, end) in enumerate([(900, 2048), (0, 137), (137, 900), (0, 137)]):
+        chunk = replace(source, waveform=source.waveform[start:end],
+                        valid_samples=end - start, chunk_index=index)
+        expected = HighPassFilter(cutoff_hz=60, order=order).process(chunk)
+        npt.assert_array_equal(link.process(chunk).waveform, expected.waveform)
     npt.assert_array_equal(source.waveform, original)
 
 
@@ -165,13 +155,20 @@ def test_highpass_next_audio_forwards_exactly_one_processed_buffer():
     npt.assert_allclose(received.waveform, expected.waveform, rtol=2e-6, atol=2e-6)
 
 
-def test_highpass_without_callback_still_advances_stream_state():
+def test_highpass_without_callback_does_not_change_subsequent_chunks():
     source = make_buffer(changing_signal("mono", samples=512))
-    combined = replace(source, waveform=np.tile(source.waveform, 2), valid_samples=1024)
-    expected = HighPassFilter().process(combined).waveform[512:]
     link = HighPassFilter()
-
     link.next_audio(source)
-    second = replace(source, start_offset_s=source.start_offset_s + 512 / source.sample_rate)
+    expected = HighPassFilter().process(source).waveform
+    npt.assert_array_equal(link.process(source).waveform, expected)
 
-    npt.assert_allclose(link.process(second).waveform, expected, rtol=2e-6, atol=2e-6)
+
+@pytest.mark.parametrize("length", [1, 2, 5, 16, 128])
+def test_zero_phase_filter_matches_scipy_with_short_chunk_padding(length):
+    from scipy.signal import butter, sosfiltfilt
+    source = make_buffer(changing_signal("stereo", samples=length))
+    sos = butter(4, 60, btype="highpass", fs=16000, output="sos")
+    expected = sosfiltfilt(sos, source.waveform.astype(np.float32),
+                           axis=0, padtype="odd", padlen=min(15, length - 1))
+    npt.assert_allclose(HighPassFilter().process(source).waveform,
+                        expected.astype(np.float32), atol=1e-7)

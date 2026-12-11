@@ -40,7 +40,7 @@ def test_resource_path_resolves_macos_resource_symlinks(monkeypatch, tmp_path):
 
 def test_caracal_builder_only_resolves_example_data(monkeypatch, tmp_path):
     class FakeCaracalStreamer:
-        def __init__(self, rootpath):
+        def __init__(self, rootpath, inventory_cache=None, defer_discovery=False):
             self.rootpath = rootpath
 
     fake_module = ModuleType("src.CaracalStreamer")
@@ -49,12 +49,13 @@ def test_caracal_builder_only_resolves_example_data(monkeypatch, tmp_path):
     monkeypatch.setattr(sys, "_MEIPASS", str(tmp_path), raising=False)
     from src.PipelineFactory import _build_caracal_streamer
 
+    context = SimpleNamespace(factory=SimpleNamespace(recording_inventory_cache=object()), metadata_only=False)
     for alias in ("assets/dummy_data", r"assets\dummy_data"):
-        assert _build_caracal_streamer({"rootpath": alias}, None).rootpath == str(
+        assert _build_caracal_streamer({"rootpath": alias}, context).rootpath == str(
             tmp_path / "assets" / "dummy_data"
         )
     for custom in ("D:/customer/caracal", "relative/recordings"):
-        assert _build_caracal_streamer({"rootpath": custom}, None).rootpath == custom
+        assert _build_caracal_streamer({"rootpath": custom}, context).rootpath == custom
 
 
 def test_embeddings_creator_resolves_only_bundled_default_model(monkeypatch, tmp_path):
@@ -81,18 +82,18 @@ def test_embeddings_creator_resolves_only_bundled_default_model(monkeypatch, tmp
     monkeypatch.setattr(sys, "_MEIPASS", str(tmp_path), raising=False)
     model = tmp_path / "assets" / "perch_v2.onnx"
     model.parent.mkdir(parents=True)
-    model.touch()
+    model.write_bytes(b"bundled-model")
     custom_model = tmp_path / "my_model.onnx"
-    custom_model.touch()
+    custom_model.write_bytes(b"custom-model")
 
     try:
         creator_module = importlib.import_module("src.EmbeddingsCreator")
         creator = creator_module.EmbeddingsCreator("assets/perch_v2.onnx", use_cuda=False)
-        assert opened_paths[-1] == str(model)
+        assert opened_paths[-1] == model.read_bytes()
         assert creator.configuration_parameters() == {"model_path": "assets/perch_v2.onnx"}
 
         creator_module.EmbeddingsCreator(str(custom_model), use_cuda=False)
-        assert opened_paths[-1] == str(custom_model)
+        assert opened_paths[-1] == custom_model.read_bytes()
 
         with pytest.raises(FileNotFoundError, match="missing_model.onnx"):
             creator_module.EmbeddingsCreator("missing_model.onnx", use_cuda=False)
