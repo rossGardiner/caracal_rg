@@ -1,45 +1,34 @@
-"""Resolve optional Explorer recording metadata without audio I/O or Qt."""
+"""Resolve optional recording metadata without audio I/O or Qt."""
 
 from datetime import datetime, timezone
 
 from src.CanonicalChunkGrid import CanonicalChunkGrid
-from src.EmbeddingCorpus import EmbeddingSpaceKey
 
 
 class DetectionMetadata:
     """Only use packets belonging to the detection run's embedding space."""
 
     def __init__(self):
-        self.space = None
-        self.grid = None
-        self._packets = {}
-        self._labels = {}
+        self._context = None
 
-    def set_context(self, space, packets=(), grid=None):
-        self.space = space
-        self.grid = grid
-        self._packets = {
-            str(packet.recording_id): packet
-            for packet in packets
-            if packet.recording_id is not None
-        }
+    @property
+    def space(self):
+        return self._context.space if self._context is not None else None
 
-    def set_labels(self, labels):
-        """Human labels for the currently viewed classifier (not predictions)."""
-        self._labels = dict(labels)
+    @property
+    def grid(self):
+        return self._context.grid if self._context is not None else None
+
+    def set_context(self, context):
+        self._context = context
+
+    def _packet(self, recording_id):
+        return self._context.packets.get(recording_id) if self._context is not None else None
 
     def snapshot(self):
-        """Freeze the current context for a background sort/page/export job.
-
-        Explorer can activate a different pipeline or labels can be edited
-        before a query completes. Each request must use one consistent view
-        of the recording lookup and human-label mapping.
-        """
+        """Capture the recording context for a background sort/page/export."""
         copy = DetectionMetadata()
-        copy.space = self.space
-        copy.grid = self.grid
-        copy._packets = self._packets.copy()
-        copy._labels = self._labels.copy()
+        copy._context = self._context
         return copy
 
     def sort_value(self, run, field, recording_id, chunk_index):
@@ -51,14 +40,12 @@ class DetectionMetadata:
         """
         if field == "recording":
             packet = (
-                self._packets.get(recording_id)
+                self._packet(recording_id)
                 if self.space == run.embedding_space else None
             )
             return (packet.display_name or recording_id) if packet else recording_id
-        if field == "human_label":
-            from src.EmbeddingCorpus import EmbeddingRef
-            return self._labels.get(EmbeddingRef(recording_id, chunk_index), "Unlabelled")
-        if field not in ("start_s", "end_s", "duration_s", "device_id", "capture_start"):
+        if field not in ("start_s", "end_s", "duration_s", "device_id", "capture_start",
+                         "location", "latitude", "longitude"):
             raise ValueError(f"Unsupported metadata sort column: {field}")
         from src.Detection import Detection
         from src.EmbeddingCorpus import EmbeddingRef
@@ -72,7 +59,8 @@ class DetectionMetadata:
             "recording_id": detection.ref.recording_id,
             "chunk": detection.ref.chunk_index,
             "score": detection.score,
-            "human_label": self._labels.get(detection.ref, "Unlabelled"),
+            "verification": detection.verification,
+            "location": None,
             "start_s": None,
             "end_s": None,
             "duration_s": None,
@@ -81,16 +69,16 @@ class DetectionMetadata:
             "latitude": None,
             "longitude": None,
             "capture_start": None,
-            "source_status": "Matching pipeline not active in Explorer",
+            "source_status": "Matching recording inventory unavailable",
         }
         if self.space != run.embedding_space:
             return result
         if self.grid is None:
-            result["source_status"] = "Explorer has no active chunk grid"
+            result["source_status"] = "Recording inventory has no active chunk grid"
             return result
-        packet = self._packets.get(detection.ref.recording_id)
+        packet = self._packet(detection.ref.recording_id)
         if packet is None:
-            result["source_status"] = "Recording not present in Explorer's active dataset"
+            result["source_status"] = "Recording not present in the prepared dataset"
             return result
         result["source_status"] = "Chunk unavailable in the current recording"
 
@@ -101,7 +89,7 @@ class DetectionMetadata:
                     detection.ref.chunk_index, packet.duration
                 )
                 result.update(start_s=start, end_s=end, duration_s=end - start)
-                result["source_status"] = "Chunk reference resolves in Explorer"
+                result["source_status"] = "Chunk reference resolves in recording inventory"
             except (ValueError, IndexError, TypeError):
                 pass
 
@@ -111,14 +99,22 @@ class DetectionMetadata:
         for target, keys in (
             ("device_id", ("device_id", "device", "Device ID")),
             ("card_id", ("card_id", "card", "Card ID")),
+            ("location", ("location", "site", "site_name")),
         ):
             for key in keys:
                 value = misc.get(key)
                 if isinstance(value, (str, int, float, bool)):
                     result[target] = str(value)
                     break
-        result["latitude"] = packet.lat
-        result["longitude"] = packet.lon
+        # Unknown/non-finite GPS coordinates stay blank, not invented sites.
+        from math import isfinite
+        for field, value, limit in (("latitude", packet.lat, 90), ("longitude", packet.lon, 180)):
+            try:
+                coordinate = float(value)
+                if isfinite(coordinate) and abs(coordinate) <= limit:
+                    result[field] = coordinate
+            except (TypeError, ValueError):
+                pass
         if packet.capture_start_time is not None:
             try:
                 result["capture_start"] = datetime.fromtimestamp(

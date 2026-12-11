@@ -1,11 +1,244 @@
-"""Compatibility entry point for the interactive explorer."""
+"""Caracal application entry point.
 
+A single QMainWindow hosts Getting Started and successive project sessions.
+Projects own their workers, working classifiers and detections.
+"""
+
+import argparse
+import os
+from pathlib import Path
 import sys
 
-from src.explorer import main
+from PySide6.QtCore import QTimer
+from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
+
+from src.ErrorDialogs import show_error
+from src.ArchiveProgress import ArchiveProgress
+
+from src.ApplicationTheme import apply_application_theme
+from src.MainWindow import MainWindow
+from src.ProjectFile import ProjectFile
+from src.ApplicationIdentity import APP_NAME, ORGANIZATION_NAME, CI_SMOKE_TEST_ENV
+from src.QtSignalHandler import QtSignalHandler
+
+
+def main():
+    parser = argparse.ArgumentParser(add_help=False)
+    choices = parser.add_mutually_exclusive_group()
+    choices.add_argument("--project", default=None)
+    choices.add_argument("--new-project", action="store_true")
+    options, qt_args = parser.parse_known_args(sys.argv[1:])
+
+    app = QApplication([sys.argv[0], *qt_args])
+    app.setApplicationName(APP_NAME)
+    app.setOrganizationName(ORGANIZATION_NAME)
+    apply_application_theme(app)
+    signal_handler = QtSignalHandler(app)  # Create once, not for every project.
+    window = MainWindow()
+    current = None
+    retired = []
+    allow_close = False
+
+    closing = False
+    transition_pending = False
+
+    def poll_retired():
+        """Retire resources only after their explicitly owned workers exit."""
+        nonlocal allow_close
+        for session in tuple(retired):
+            if session.drained:
+                session.dispose()
+                retired.remove(session)
+        if not retired:
+            retire_timer.stop()
+            if closing and not allow_close:
+                allow_close = True
+                QTimer.singleShot(0, window.close)
+
+    retire_timer = QTimer(window)
+    retire_timer.setInterval(100)
+    retire_timer.timeout.connect(poll_retired)
+
+    def retire(session):
+        session.shutdown()
+        retired.append(session)
+        retire_timer.start()
+        poll_retired()
+
+    def dispose_current():
+        nonlocal current
+        if current is not None:
+            old, current = current, None
+            retire(old)
+
+    def activate_project(project_path=None):
+        nonlocal current, transition_pending
+        if closing:
+            return
+        if project_path == "welcome":
+            dispose_current()
+            transition_pending = False
+            return
+        transition_pending = True
+        try:
+            from src.ProjectSession import ProjectSession
+            session = ProjectSession(window, project_path)
+        except Exception as exc:
+            transition_pending = False
+            show_error(window, "Could not open project", str(exc))
+            return
+
+        progress = None
+
+        def finish_open():
+            nonlocal transition_pending
+            if progress is not None:
+                session.archive_ready.disconnect(install)
+                session.archive_failed.disconnect(failed)
+                session.archive_progress.disconnect(update_progress)
+                progress.close()
+                progress.deleteLater()
+            transition_pending = False
+
+        def failed(message):
+            retire(session)
+            finish_open()
+            show_error(window, "Could not open project", str(message))
+
+        def install(payload=None):
+            nonlocal current
+            # Archive validation/extraction succeeded. Keep the previous project
+            # available until this point, including on a failed archive read.
+            dispose_current()
+            try:
+                session.open(payload)
+                current = session
+            except Exception as exc:
+                failed(exc)
+                return
+            finish_open()
+
+        progress = ArchiveProgress(window, "Opening project…" if project_path is not None
+                                   else "Starting new project…")
+
+        def update_progress(state):
+            progress.update(state)
+
+        session.archive_ready.connect(install)
+        session.archive_failed.connect(failed)
+        session.archive_progress.connect(update_progress)
+        try:
+            session.prepare_open()
+        except Exception as exc:
+            failed(exc)
+
+    def begin_close():
+        nonlocal closing, transition_pending
+        transition_pending = False
+        closing = True
+        window.setEnabled(False)
+        window.statusBar().showMessage("Closing project…")
+        dispose_current()
+        poll_retired()
+
+    def request_transition(destination, title):
+        """One save/discard/cancel policy for new, open, close and application exit."""
+        nonlocal transition_pending
+        if closing or transition_pending:
+            return
+        owner = current
+        if owner is not None and owner.busy():
+            QMessageBox.warning(window, "Project busy", "Finish the current operation first.")
+            return
+        transition_pending = True
+
+        def proceed():
+            nonlocal transition_pending
+            if current is not owner or closing:
+                transition_pending = False
+                return
+            if destination == "exit":
+                begin_close()
+            else:
+                activate_project(destination)
+
+        if owner is None or not owner.needs_save():
+            QTimer.singleShot(0, proceed)
+            return
+        dialog = QMessageBox(window)
+        dialog.setWindowTitle(title)
+        dialog.setText("Save the current project before continuing?")
+        dialog.setInformativeText("Discard loses unsaved project work, including classifier changes. Models already saved to the model library are unaffected.")
+        dialog.setStandardButtons(
+            QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Discard |
+            QMessageBox.StandardButton.Cancel
+        )
+        dialog.setDefaultButton(QMessageBox.StandardButton.Save)
+        choice = dialog.exec()
+        if choice == QMessageBox.StandardButton.Discard:
+            QTimer.singleShot(0, proceed)
+        elif choice == QMessageBox.StandardButton.Save and owner.save():
+            # A failed archive write must release the transition guard too.
+            owner.after_save(proceed, on_failure=cancel_transition)
+        else:
+            transition_pending = False
+
+    def cancel_transition():
+        nonlocal transition_pending
+        transition_pending = False
+
+    def open_project():
+        if closing or transition_pending:
+            return
+        filename, _ = QFileDialog.getOpenFileName(
+            window, "Open Project", str(Path.home()), ProjectFile.OPEN_FILTER)
+        if not filename:
+            return
+        path = Path(filename).expanduser().resolve()
+        if current is not None and current.path() == path:
+            window.statusBar().showMessage("That project is already open.", 4000)
+            return
+        request_transition(path, "Open Project")
+
+    def before_close():
+        if allow_close:
+            return True
+        if not closing:
+            request_transition("exit", f"Close {APP_NAME}")
+        return False
+
+    signal_handler.set_close_callback(window.close)
+    window.project_before_close = before_close
+    window.new_project_action.triggered.connect(
+        lambda: request_transition(None, "New Project"))
+    window.close_project_action.triggered.connect(
+        lambda: request_transition("welcome", "Close Project"))
+    window.open_project_action.triggered.connect(open_project)
+    window.welcome_page.new_project_requested.connect(
+        lambda: request_transition(None, "New Project"))
+    window.welcome_page.open_project_requested.connect(open_project)
+    window.save_project_action.triggered.connect(lambda: current.save() if current else None)
+    window.save_as_project_action.triggered.connect(
+        lambda: current.save(save_as=True) if current else None)
+
+    # Close Project returns to this same window's Getting Started page.
+    # "welcome" is only an internal route, never a filesystem path.
+    window.show()
+    if options.project is not None:
+        QTimer.singleShot(0, lambda: activate_project(Path(options.project).expanduser().resolve()))
+    elif options.new_project or not (
+        os.environ.get(CI_SMOKE_TEST_ENV) == "1"
+        or os.environ.get("AUDIO_ANALYSIS_CI_SMOKE_TEST") == "1"
+    ):
+        # Normal launches start with a new, unsaved project.
+        # Preserve the lightweight welcome-only launch for binary smoke tests.
+        QTimer.singleShot(0, lambda: activate_project())
+    # Automated bundled-app smoke test: only exercised in CI, and only after
+    # the main window has been constructed and its event loop is running.
+    if os.environ.get(CI_SMOKE_TEST_ENV) == "1" or os.environ.get("AUDIO_ANALYSIS_CI_SMOKE_TEST") == "1":
+        QTimer.singleShot(250, window.close)
+    return app.exec()
 
 
 if __name__ == "__main__":
-    sys.exit(
-        main()
-    )
+    sys.exit(main())

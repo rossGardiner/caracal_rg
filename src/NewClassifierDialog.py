@@ -1,34 +1,59 @@
-"""Two starting points for a guided classifier, with existing import tools."""
+"""Create an editable classifier from reference audio or a published model."""
 from pathlib import Path
+from collections import Counter
 
-from PySide6.QtWidgets import QDialog, QDialogButtonBox, QLabel, QLineEdit, QMessageBox
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import (QDialog, QDialogButtonBox, QFileDialog, QHBoxLayout,
+                               QLabel, QLineEdit, QListWidget, QPushButton,
+                               QVBoxLayout, QWidget)
 
 from src.ActiveLearningClassifierDefinition import ActiveLearningClassifierDefinition
 from src.ActiveLearningSettingsDialog import ActiveLearningSettingsDialog
-from src.ModelLibraryDialog import ModelLibraryPicker
+from src.ModelLibrary import FILTER
 
 
 class NewClassifierDialog(ActiveLearningSettingsDialog):
-    def __init__(self, *, library, signature, importer, budget, existing_names, library_error=None, parent=None):
+    def __init__(self, *, importer, budget, existing_names, library_entries=(), parent=None):
         self._creation_ready = False
         super().__init__(ActiveLearningClassifierDefinition.create('New classifier'), parent,
                          importer=importer, budget=budget, show_imports=True)
         self.setWindowTitle('New classifier')
         self.existing_names = set(existing_names)
         self.result_name = None
-        self.model_directory = None
-        # Reuse the same asynchronous audio import, table and cancellation code
-        # as Advanced Mode. Training settings remain in Advanced Mode.
+        self.model_source = None
+        self._external_source = None
+        self._library_entries = tuple(library_entries)
         self.tabs.removeTab(0)
         self.tabs.removeTab(0)
         self.tabs.setTabText(0, 'From audio')
-        self.library_picker = (ModelLibraryPicker(library, signature, self) if library is not None else None)
-        if self.library_picker is not None:
-            self.tabs.addTab(self.library_picker, 'From model')
-        else:
-            unavailable = QLabel('Model library unavailable: ' + (library_error or 'Unknown error'))
-            unavailable.setWordWrap(True)
-            self.tabs.addTab(unavailable, 'From model')
+        self.model_tab = QWidget()
+        model_layout = QVBoxLayout(self.model_tab)
+        heading = QLabel('Choose a trained model to use as a starting point.')
+        heading.setWordWrap(True)
+        model_layout.addWidget(heading)
+        self.model_list = QListWidget()
+        names = Counter()
+        for entry in self._library_entries:
+            name = entry.name
+            names[name] += 1
+            if names[name] > 1:
+                name += f' ({names[name]})'
+            self.model_list.addItem(name + (' — Ready' if entry.compatible else ' — Different pipeline'))
+            if not entry.compatible:
+                self.model_list.item(self.model_list.count() - 1).setFlags(Qt.ItemFlag.NoItemFlags)
+        if not self._library_entries:
+            model_layout.addWidget(QLabel('No saved models yet. Open a shared package below.'))
+        model_layout.addWidget(self.model_list)
+        file_row = QHBoxLayout()
+        open_package = QPushButton('Open model package…')
+        open_package.clicked.connect(self._choose_external)
+        file_row.addWidget(open_package)
+        model_layout.addLayout(file_row)
+        self.model_status = QLabel()
+        self.model_status.setTextFormat(Qt.TextFormat.PlainText)
+        self.model_status.setWordWrap(True)
+        model_layout.addWidget(self.model_status)
+        self.tabs.addTab(self.model_tab, 'From model library')
         self.settings_note.hide()
         self.name_edit = QLineEdit()
         self.name_edit.setPlaceholderText('e.g. Lion')
@@ -39,9 +64,29 @@ class NewClassifierDialog(ActiveLearningSettingsDialog):
         self._creation_ready = True
         self.name_edit.textChanged.connect(self._update_creation)
         self.tabs.currentChanged.connect(self._update_creation)
-        if self.library_picker is not None:
-            self.library_picker.selection_changed.connect(self._update_creation)
+        self.model_list.currentRowChanged.connect(self._select_library_entry)
         self._update_creation()
+
+    def _select_library_entry(self, _row):
+        self._external_source = None
+        self._update_creation()
+
+    def _choose_external(self):
+        path, _ = QFileDialog.getOpenFileName(self, 'Choose model package', '', FILTER)
+        if path:
+            self.model_list.setCurrentRow(-1)
+            self._external_source = Path(path)
+            self._update_creation()
+
+    def _selected_model(self):
+        if self._external_source is not None:
+            return self._external_source, self._external_source.stem
+        row = self.model_list.currentRow()
+        if 0 <= row < len(self._library_entries):
+            entry = self._library_entries[row]
+            if entry.compatible:
+                return entry.source, entry.name
+        return None, ''
 
     def _refresh_imports(self):
         super()._refresh_imports()
@@ -49,11 +94,10 @@ class NewClassifierDialog(ActiveLearningSettingsDialog):
             self._update_creation()
 
     def _update_creation(self, *_):
-        from_model = self.tabs.currentIndex() == 1
-        entry = self.library_picker.selected_entry if from_model and self.library_picker is not None else None
-        suggested = entry[1]['name'] if entry else (
-            Path(self.imported_examples[0].filename).stem
-            if not from_model and self.imported_examples else '')
+        from_model = self.tabs.currentWidget() is self.model_tab
+        source, model_name = self._selected_model()
+        suggested = model_name if from_model else (
+            Path(self.imported_examples[0].filename).stem if self.imported_examples else '')
         current = self.name_edit.text().strip()
         if suggested and (not current or current == self._suggested_name):
             unique = suggested
@@ -65,8 +109,9 @@ class NewClassifierDialog(ActiveLearningSettingsDialog):
             self.name_edit.blockSignals(True)
             self.name_edit.setText(unique)
             self.name_edit.blockSignals(False)
+        self.model_status.setText('Selected: ' + model_name if source else 'Select a compatible model or open a package.')
         self.tabs.setTabEnabled(1, not self._importing)
-        valid_source = entry is not None if from_model else bool(self.imported_examples)
+        valid_source = source is not None if from_model else bool(self.imported_examples)
         name = self.name_edit.text().strip()
         self.buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(
             not self._importing and valid_source and bool(name) and name not in self.existing_names)
@@ -78,11 +123,8 @@ class NewClassifierDialog(ActiveLearningSettingsDialog):
         if not self.buttons.button(QDialogButtonBox.StandardButton.Ok).isEnabled():
             return
         self.result_name = self.name_edit.text().strip()
-        if self.tabs.currentWidget() is self.library_picker:
-            self.model_directory = self.library_picker.selected_entry[0]
-        elif not self.imported_examples:
-            QMessageBox.warning(self, 'New classifier', 'Import positive audio first.')
-            return
+        if self.tabs.currentWidget() is self.model_tab:
+            self.model_source = self._selected_model()[0]
         if self._job is not None:
             self._job.shutdown()
         QDialog.accept(self)

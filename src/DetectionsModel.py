@@ -39,11 +39,11 @@ class DetectionsModel:
         self.selected_refs.difference_update(visible)
         self.selected_refs.update(selected)
 
-    def label_targets_for(self, clicked_ref):
-        """Right-click labels the selection only when clicked inside it.
+    def action_targets_for(self, clicked_ref):
+        """Right-click acts on the selection only when clicked inside it.
 
         Preserve the existing selection across pages and filters, while
-        preventing an unselected right-click from silently labelling unrelated
+        preventing an unselected right-click from silently changing unrelated
         rows. The set is a snapshot for use while the context menu is open.
         """
         if not isinstance(clicked_ref, EmbeddingRef):

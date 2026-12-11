@@ -8,9 +8,8 @@ import numpy as np
 
 from src.EmbeddingCorpus import EmbeddingSpaceKey
 
-# Bound JSON payloads well below the 64 MiB project manifest limit.
+# Bound each classifier's imported reference-audio payload.
 MAX_CLASSIFIER_BYTES = 4 * 1024 * 1024
-MAX_PROJECT_BYTES = 24 * 1024 * 1024
 
 
 class ImportProblem(ValueError):

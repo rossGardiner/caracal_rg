@@ -5,6 +5,7 @@
 
 from dataclasses import dataclass
 from pathlib import Path
+from hashlib import sha256
 import threading
 
 import numpy as np
@@ -34,6 +35,7 @@ class _EmbeddingRuntime:
     input_shape: object
     input_type: str
     inference_lock: threading.Lock
+    model_digest: str
 
 
 class EmbeddingsCreator(PipelineLink):
@@ -74,6 +76,7 @@ class EmbeddingsCreator(PipelineLink):
         """
         super().__init__()
 
+        self.processing_signature = None
         self.embedding_name = embedding_name
         self.model_path = model_path
         self._pipeline_hash_override = (
@@ -134,8 +137,12 @@ class EmbeddingsCreator(PipelineLink):
 
         providers = embedding_providers(use_cuda, available_providers)
         
+        # Load exactly the bytes whose digest is checked by the factory.
+        # Byte-loaded ONNX models must be self-contained (no external weights).
+        model_bytes = model_path_object.read_bytes()
+        digest = sha256(model_bytes).hexdigest()
         session = ort.InferenceSession(
-            str(model_path_object),
+            model_bytes,
             providers=providers,
         )
         
@@ -158,6 +165,7 @@ class EmbeddingsCreator(PipelineLink):
             input_shape=model_input.shape,
             input_type=model_input.type,
             inference_lock=threading.Lock(),
+            model_digest=digest,
         )
 
     def shared_runtime_link(
@@ -188,6 +196,11 @@ class EmbeddingsCreator(PipelineLink):
         return {
             "model_path": self.model_path,
         }
+
+    def get_config(self):
+        if self.processing_signature is not None:
+            return self.processing_signature
+        return super().get_config()
 
     def get_config_hash(self):
         """
@@ -230,17 +243,18 @@ class EmbeddingsCreator(PipelineLink):
 
         print("computing")
 
-        model_input = self._prepare_input(
-            audio
-        )
-
-        with self._runtime.inference_lock:
-            outputs = self.session.run(
-                None,
-                {
-                    self.input_name: model_input,
-                },
+        with self.measure_stage('onnx_inference'):
+            model_input = self._prepare_input(
+                audio
             )
+
+            with self._runtime.inference_lock:
+                outputs = self.session.run(
+                    None,
+                    {
+                        self.input_name: model_input,
+                    },
+                )
 
         if len(outputs) == 0:
             raise RuntimeError(

@@ -18,6 +18,7 @@ class Pipeline:
         links=None,
     ):
         self._links = []
+        self._preparation_timings = None
 
         if links is not None:
             for link in links:
@@ -124,7 +125,34 @@ class Pipeline:
                 "Pipeline head does not provide stream()"
             )
 
-        return stream()
+        stores = [link for link in self.links if hasattr(link, 'cache')
+                  and hasattr(link, 'embeddings_creator')]
+        if not stores:
+            return stream()
+        self.enable_preparation_timings()
+        from src.EmbeddingWorkPlanner import identify_and_bind
+        packets = identify_and_bind(head.get_audio_packets(), head,
+                                    [(link.cache, link.embeddings_creator.processing_signature)
+                                     for link in stores])
+        packets = [packet for packet in packets if packet.audio_content_id is not None]
+        try:
+            return stream(packets)
+        finally:
+            self.flush()
+
+    def enable_preparation_timings(self):
+        from src.PreparationTimings import PreparationTimings
+        self._preparation_timings = PreparationTimings()
+        for link in self.links:
+            link.timings = self._preparation_timings
+
+    def flush(self):
+        for link in self.links:
+            flush = getattr(link, 'flush', None)
+            if callable(flush):
+                flush()
+        if self._preparation_timings is not None:
+            self._preparation_timings.report(force=True)
 
     def get_config(
         self,

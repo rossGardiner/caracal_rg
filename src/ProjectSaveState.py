@@ -3,6 +3,8 @@
 from dataclasses import dataclass
 import json
 
+from src.ReviewSession import ReviewSession
+
 
 def _definitions(items, key):
     # Canonical JSON captures mutable stage parameters by value. Definition
@@ -14,21 +16,35 @@ def _definitions(items, key):
 @dataclass(frozen=True)
 class ProjectSaveState:
     pipelines: str
-    classifiers: str
-    weights: tuple
+    selected_classifier: str | None
     detection_runs: tuple
-    review_edits: int
+    review_sessions: tuple
+    classifier_generation: int | None
 
     @classmethod
-    def capture(cls, *, pipelines, classifiers, classifier_store,
-                detection_store, review_edits=0):
-        classifiers = tuple(classifiers)
+    def capture(cls, *, pipelines, detection_store, review_sessions=(), selected_classifier=None,
+                classifier_generation=None):
         return cls(
             _definitions(pipelines, lambda item: item.name),
-            _definitions(classifiers, lambda item: item.classifier_id),
-            tuple((item.classifier_id,
-                   classifier_store.model_state_signature(item.classifier_id))
-                  for item in sorted(classifiers, key=lambda item: item.classifier_id)),
-            detection_store.project_run_signature(),
-            review_edits,
+            selected_classifier,
+            detection_store.cached_run_signature,
+            tuple(sorted((item if isinstance(item, ReviewSession) else ReviewSession.from_dict(item)
+                          for item in review_sessions), key=lambda item: item.classifier_id)),
+            classifier_generation,
         )
+
+
+def encode_session_snapshot(snapshot):
+    """Convert detached immutable review sessions and selection to archive JSON.
+
+    Called by the archive worker, never by a widget or dirty-state check.
+    """
+    session = dict(snapshot)
+    session['review_sessions'] = [item.to_dict() for item in sorted(snapshot['review_sessions'], key=lambda item: item.classifier_id)]
+    detections = dict(snapshot['detections'])
+    detections['selected_refs'] = [
+        {'recording_id': item.recording_id, 'chunk_index': item.chunk_index}
+        for item in sorted(detections['selected_refs'])
+    ]
+    session['detections'] = detections
+    return session

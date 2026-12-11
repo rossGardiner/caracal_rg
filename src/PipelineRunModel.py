@@ -34,9 +34,6 @@ class PipelineRunModel:
     pipeline_source: str = ""
     pipeline_editable: bool = False
     pipeline_dirty: bool = False
-    active_pipeline_name: str | None = None
-    active_pipeline_hash: str | None = None
-    activation_pending: bool = False
     status: PipelineRunStatus = PipelineRunStatus.IDLE
     chunks_processed: int = 0
     audio_seconds_processed: float = 0.0
@@ -46,6 +43,7 @@ class PipelineRunModel:
     error: str | None = None
     incremental: bool = False
     initial_coverage: object | None = None
+    preparation_progress: object | None = None
     # Estimated from source metadata, not a preflight scan of WAV files.
     total_audio_seconds: float | None = None
     total_recordings: int | None = None

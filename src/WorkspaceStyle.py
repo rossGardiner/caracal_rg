@@ -1,6 +1,6 @@
-"""Scoped Guided Analysis styling, matching the existing application palette."""
+"""Scoped project workspace styling, matching the existing application palette."""
 
-GUIDED_STYLE = """
+WORKSPACE_STYLE = """
 QWidget#guided_sidebar {
     background: #162534;
     border: 1px solid #2a4053;

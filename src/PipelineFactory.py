@@ -9,7 +9,7 @@ import math
 from typing import Any
 
 from src.CanonicalChunkGrid import CanonicalChunkGrid
-from src.EmbeddingCache import EmbeddingCache
+from src.EmbeddingStore import EmbeddingStore
 from src.HighPassFilter import HighPassFilter
 from src.Pipeline import Pipeline
 from src.PipelineDefinition import PipelineDefinition, StageDefinition
@@ -94,7 +94,7 @@ class PipelineFactory:
         if stage_types is None:
             stage_types = DEFAULT_STAGE_TYPES
 
-        # Project-session metadata only; executable links remain fresh per build.
+        # Persistent recording metadata; executable links remain fresh per build.
         self.recording_inventory_cache = RecordingInventoryCache()
         self._stage_types = {
             stage_type.stage_type: stage_type
@@ -158,12 +158,25 @@ class PipelineFactory:
             metadata_only=metadata_only,
         )
 
+        from src.ProcessingIdentity import processing_signature
+        signature = processing_signature(definition, self) if "embeddings_creator" in kinds else None
         links = [
             context.build_stage(index)
             for index in range(len(definition.stages))
         ]
 
-        return Pipeline(links)
+        graph = Pipeline(links)
+        if signature is not None:
+            # The factory is the single construction boundary. Both the
+            # portable model signature and the runtime key use this description.
+            creator = graph.links[kinds.index('embeddings_creator')]
+            creator.processing_signature = signature
+            if (not metadata_only and 'sha256:' + creator._runtime.model_digest
+                    != signature[-1]['parameters']['model_identity']):
+                raise OSError('Embedding model bytes differ from the registered processing identity')
+            if processing_signature(definition, self) != signature:
+                raise OSError('Embedding model changed while building the pipeline')
+        return graph
 
 
 class _BuildContext:
@@ -253,10 +266,10 @@ class _BuildContext:
 def _embedding_cache(
     context: _BuildContext,
     root_directory: str,
-) -> EmbeddingCache:
+) -> EmbeddingStore:
     return context.service(
         ("embedding_cache", root_directory),
-        lambda: EmbeddingCache(root_directory=root_directory),
+        lambda: EmbeddingStore(root_directory=root_directory),
     )
 
 
@@ -519,12 +532,12 @@ DEFAULT_STAGE_TYPES = (
     ),
     StageType(
         stage_type="embedding_cache_loader",
-        label="Embedding cache lookup",
+        label="Embedding database lookup",
         parameters=(
             StageParameter(
                 name="cache_directory",
-                label="Cache directory",
-                kind="directory",
+                label="Embedding database path or directory",
+                kind="file_or_directory",
                 default="cache/embeddings",
             ),
         ),
@@ -557,12 +570,12 @@ DEFAULT_STAGE_TYPES = (
     ),
     StageType(
         stage_type="embedding_cache_saver",
-        label="Embedding cache save",
+        label="Embedding database save",
         parameters=(
             StageParameter(
                 name="cache_directory",
-                label="Cache directory",
-                kind="directory",
+                label="Embedding database path or directory",
+                kind="file_or_directory",
                 default="cache/embeddings",
             ),
         ),

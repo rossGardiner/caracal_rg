@@ -8,6 +8,7 @@ from PySide6.QtCore import (
 )
 from PySide6.QtGui import QBrush, QColor
 from src.ActiveLearner import BinaryLabel
+from src.Detection import VERIFICATION_STATES
 from src.TrainingProgress import StageClock, format_duration
 
 from PySide6.QtWidgets import (
@@ -39,12 +40,14 @@ class DetectionTableModel(QAbstractTableModel):
     """A fixed-size page of detections, not one widget per corpus chunk."""
 
     HEADERS = (
-        "Score", "Group", "Recording", "Recording ID", "Chunk", "Label",
+        "Score", "Group", "Recording", "Recording ID", "Chunk", "Verification",
         "Start (s)", "End (s)", "Duration (s)", "Device", "Captured (UTC)",
+        "Location", "Latitude", "Longitude",
     )
     FIELDS = (
-        "score", "group", "recording", "recording_id", "chunk", "human_label",
+        "score", "group", "recording", "recording_id", "chunk", "verification",
         "start_s", "end_s", "duration_s", "device_id", "capture_start",
+        "location", "latitude", "longitude",
     )
     _GROUP_COLOURS = (
         QColor("#3b82f6"), QColor("#22a878"), QColor("#e3a12f"),
@@ -118,6 +121,8 @@ class DetectionTableModel(QAbstractTableModel):
             return f"{value:.3f}"
         if field in ("start_s", "end_s", "duration_s"):
             return f"{value:.2f}"
+        if field in ("latitude", "longitude"):
+            return f"{value:.5f}"
         return str(value)
 
 
@@ -192,14 +197,15 @@ class DetectionsView(QWidget):
     export_requested = Signal()
     cancel_export_requested = Signal()
     context_menu_requested = Signal(int, object)
-    human_label_requested = Signal(object, object, str, object)
-    human_labels_requested = Signal(object, str, object, str, object)
+    verification_requested = Signal(object, str, str)  # refs, run ID, decision
+    training_examples_requested = Signal(object, str, object)  # refs, run ID, label
     grouping_requested = Signal(bool, float)
     selected_page_refs_changed = Signal(object)
     clear_selection_requested = Signal()
     select_all_matching_requested = Signal()
     select_group_requested = Signal(int, bool)  # group ID, respect filters
-    label_selected_requested = Signal()
+    verify_selected_requested = Signal()
+    training_selected_requested = Signal()
 
 
     def __init__(self, parent=None):
@@ -209,7 +215,7 @@ class DetectionsView(QWidget):
         self._sort_by = "score"
         self._descending = True
         self._context_group = None
-        self._context_label_refs = frozenset()
+        self._context_action_refs = frozenset()
         self._context_outside_selection = False
 
         layout = QVBoxLayout(self)
@@ -231,32 +237,48 @@ class DetectionsView(QWidget):
         header.addWidget(self.cancel_button)
         self.details_toggle = QToolButton()
         self.details_toggle.setObjectName("detections_details_toggle")
-        self.details_toggle.setText("Advanced")
+        self.details_toggle.setText("More options")
         self.details_toggle.setCheckable(True)
         self.details_toggle.setArrowType(Qt.ArrowType.RightArrow)
         self.details_toggle.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         header.addWidget(self.details_toggle)
         layout.addLayout(header)
+        self.scan_blocker_label = QLabel()
+        self.scan_blocker_label.setWordWrap(True)
+        self.scan_blocker_label.hide()
+        layout.addWidget(self.scan_blocker_label)
         self._scan_clock = StageClock()
         self.scan_progress_bar = QProgressBar()
         self.scan_progress_bar.setObjectName("detections_scan_progress")
         self.scan_progress_bar.setTextVisible(True)
         self.scan_progress_bar.hide()
         layout.addWidget(self.scan_progress_bar)
+        self.page_activity = QProgressBar()
+        self.page_activity.setRange(0, 0)
+        self.page_activity.hide()
+        layout.addWidget(self.page_activity)
+        self.group_activity_label = QLabel('')
+        self.group_activity_label.setWordWrap(True)
+        self.group_activity = QProgressBar()
+        self.group_activity_label.hide()
+        self.group_activity.hide()
+        self._group_clock = StageClock()
+        layout.addWidget(self.group_activity_label)
+        layout.addWidget(self.group_activity)
 
-        # All options are inline, collapsed by default. Scan never opens a
-        # modal confirmation: it uses the cutoff currently set here.
+        # Core scan and filter controls remain visible; only secondary options
+        # and the metadata inspector are collapsible.
         self.details_panel = QWidget()
         details_layout = QVBoxLayout(self.details_panel)
         details_layout.setContentsMargins(0, 0, 0, 0)
         scan_options = QGridLayout()
-        scan_options.addWidget(QLabel("Saved scan / model version"), 0, 0)
+        scan_options.addWidget(QLabel("Saved scan"), 0, 0)
         self.run_combo = QComboBox()
         self.run_combo.setObjectName("detections_run")
         self.run_combo.setMinimumContentsLength(12)
         self.run_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         scan_options.addWidget(self.run_combo, 0, 1, 1, 3)
-        scan_options.addWidget(QLabel("Scan threshold"), 1, 0)
+        scan_options.addWidget(QLabel("New scan cutoff"), 1, 0)
         self.scan_threshold = QDoubleSpinBox()
         self.scan_threshold.setObjectName("detections_scan_threshold")
         self.scan_threshold.setRange(0.0, 1.0)
@@ -266,14 +288,15 @@ class DetectionsView(QWidget):
         self.scan_threshold.setToolTip("Only detections at or above this score are stored by the next scan")
         scan_options.addWidget(self.scan_threshold, 1, 1)
         scan_options.setColumnStretch(3, 1)
-        details_layout.addLayout(scan_options)
+        layout.addLayout(scan_options)
 
         filters = QHBoxLayout()
-        filters.addWidget(QLabel("Score ≥"))
+        filters.addWidget(QLabel("Show scores ≥"))
         self.min_score = QDoubleSpinBox()
         self.min_score.setRange(0.0, 1.0)
         self.min_score.setDecimals(3)
         self.min_score.setSingleStep(0.01)
+        self.min_score.setToolTip("Filter saved results only; lower scores require a new scan with a lower cutoff.")
         filters.addWidget(self.min_score)
         filters.addWidget(QLabel("Recording"))
         self.recording_filter = QLineEdit()
@@ -289,7 +312,7 @@ class DetectionsView(QWidget):
             "Every detection remains a separate row."
         )
         filters.addWidget(self.grouping_checkbox)
-        details_layout.addLayout(filters)
+        layout.addLayout(filters)
         self.group_status = QLabel("")
         self.group_status.setWordWrap(True)
         details_layout.addWidget(self.group_status)
@@ -313,7 +336,6 @@ class DetectionsView(QWidget):
         self.select_all_matching_button.setToolTip(
             "Select every detection matching the applied filters, across all pages"
         )
-        options_row.addWidget(self.select_all_matching_button)
         self.prev_page_button = QPushButton("◀ Page")
         self.next_page_button = QPushButton("Page ▶")
         self.columns_button = QToolButton()
@@ -357,7 +379,7 @@ class DetectionsView(QWidget):
         self.table.horizontalHeader().setSectionsClickable(True)
         self.table.horizontalHeader().setSortIndicatorShown(True)
         self.table.horizontalHeader().setSortIndicator(0, Qt.SortOrder.DescendingOrder)
-        for column, width in enumerate((70, 72, 180, 140, 65, 100, 90, 90, 90, 130, 160)):
+        for column, width in enumerate((70, 72, 180, 140, 65, 112, 90, 90, 90, 130, 160, 130, 96, 96)):
             self.table.setColumnWidth(column, width)
         self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         self.table.setToolTip(
@@ -365,11 +387,12 @@ class DetectionsView(QWidget):
             "Enter or double-click to listen, or click any column heading to sort "
             "the entire filtered detection list (click again to reverse). "
             "Ctrl-click / Shift-click to select multiple rows, even across pages. "
-            "Right-click a selected row to label every selected detection; "
-            "right-click an unselected row to label only that row."
+            "Right-click a selected row to verify every selected detection; "
+            "right-click an unselected row to verify only that row."
         )
-        # The results table gets the whole width; metadata lives under Advanced.
-        for column in (1, 3, 4, 8, 9, 10):
+        # Keep essential score, verification, time and geographical metadata
+        # visible. Extra identifiers and interval details are optional.
+        for column in (1, 3, 4, 7, 8, 9):
             self.table.hideColumn(column)
         for column, label in enumerate(self.table_model.HEADERS):
             action = self.columns_menu.addAction(label)
@@ -383,14 +406,17 @@ class DetectionsView(QWidget):
         selection_controls = QHBoxLayout()
         self.selection_count_label = QLabel("0 selected")
         self.selection_count_label.setObjectName("detections_selection_count")
-        self.label_button = QPushButton("Label…")
-        self.label_button.setObjectName("detections_label_selected")
-        self.label_button.setEnabled(False)
-        self.label_button.setToolTip("Label selected detections across all pages")
+        self.verify_button = QPushButton("Verify…")
+        self.verify_button.setObjectName("detections_verify_selected")
+        self.verify_button.setEnabled(False)
+        self.verify_button.setToolTip("Verify selected detections without changing the classifier")
+        self.training_button = QPushButton("Add to training…")
+        self.training_button.setEnabled(False)
+        self.training_button.setToolTip("Add selected sounds to the scan classifier; retraining may be required")
         self.clear_selection_button = QPushButton("Clear")
         self.clear_selection_button.setObjectName("detections_clear_selection")
         self.clear_selection_button.setEnabled(False)
-        self.open_button = QPushButton("Open")
+        self.open_button = QPushButton("Listen")
         self.open_button.setToolTip("Open the current detection for listening")
         self.export_button = QPushButton("Export…")
         self.export_button.setObjectName("detections_export_csv")
@@ -400,14 +426,26 @@ class DetectionsView(QWidget):
         self.cancel_export_button.setEnabled(False)
         self.cancel_export_button.hide()
         selection_controls.addWidget(self.selection_count_label)
-        selection_controls.addWidget(self.label_button)
+        selection_controls.addWidget(self.select_all_matching_button)
+        selection_controls.addWidget(self.verify_button)
+        selection_controls.addWidget(self.training_button)
         selection_controls.addWidget(self.clear_selection_button)
         selection_controls.addStretch(1)
-        selection_controls.addWidget(self.open_button)
-        selection_controls.addWidget(self.export_button)
-        details_layout.insertLayout(3, selection_controls)
+        result_controls = QHBoxLayout()
+        result_controls.addWidget(self.open_button)
+        result_controls.addStretch(1)
+        result_controls.addWidget(self.export_button)
+        layout.addLayout(selection_controls)
+        self.action_progress_label = QLabel('')
+        self.action_progress_label.setWordWrap(True)
+        self.action_progress_bar = QProgressBar()
+        self.action_progress_label.hide()
+        self.action_progress_bar.hide()
+        layout.addWidget(self.action_progress_label)
+        layout.addWidget(self.action_progress_bar)
+        layout.addLayout(result_controls)
         self.details_panel.hide()
-        layout.insertWidget(2, self.details_panel)
+        layout.insertWidget(4, self.details_panel)
         self.export_status_label = QLabel("")
         self.export_status_label.setWordWrap(True)
         self.export_status_label.hide()
@@ -415,14 +453,18 @@ class DetectionsView(QWidget):
         export_progress.addWidget(self.export_status_label, 1)
         export_progress.addWidget(self.cancel_export_button)
         layout.addLayout(export_progress)
+        self.export_progress_bar = QProgressBar()
+        self.export_progress_bar.hide()
+        self._export_clock = StageClock()
+        layout.addWidget(self.export_progress_bar)
 
         footer = QHBoxLayout()
         self.prev_button = QPushButton("◀")
         self.prev_button.setToolTip("Previous detection")
         self.next_button = QPushButton("▶")
         self.next_button.setToolTip("Next detection")
-        selection_controls.insertWidget(3, self.prev_button)
-        selection_controls.insertWidget(4, self.next_button)
+        result_controls.insertWidget(0, self.prev_button)
+        result_controls.insertWidget(2, self.next_button)
         self.position_label = QLabel("0 / 0")
         footer.addStretch(1)
         footer.addWidget(self.prev_page_button)
@@ -449,7 +491,8 @@ class DetectionsView(QWidget):
         )
         self.table.selectionModel().selectionChanged.connect(self._emit_page_selection)
         self.select_all_matching_button.clicked.connect(self.select_all_matching_requested)
-        self.label_button.clicked.connect(self.label_selected_requested)
+        self.verify_button.clicked.connect(self.verify_selected_requested)
+        self.training_button.clicked.connect(self.training_selected_requested)
         self.clear_selection_button.clicked.connect(self.clear_selection_requested)
         self.table.doubleClicked.connect(lambda _: self.open_requested.emit())
         self.table.open_at_selection.connect(self.open_requested)
@@ -469,6 +512,12 @@ class DetectionsView(QWidget):
         self.set_filters_enabled(False)
         self.set_grouping_available(False)
         self.set_selection_state(0, available=False)
+
+    def set_scan_availability(self, blocker):
+        self.generate_button.setEnabled(blocker is None)
+        self.generate_button.setToolTip(blocker or "Scan saved embeddings with this classifier")
+        self.scan_blocker_label.setText(blocker or '')
+        self.scan_blocker_label.setVisible(blocker is not None)
 
     def _start_scan(self):
         self.generate_requested.emit(self.scan_threshold.value())
@@ -496,42 +545,58 @@ class DetectionsView(QWidget):
             self.grouping_checkbox.setChecked(bool(enabled))
         self.group_gap.setEnabled(self.grouping_checkbox.isEnabled() and enabled and not busy)
         self.group_status.setText(message)
+        self._group_clock.reset()
+        self.group_activity_label.setText(message)
+        self.group_activity_label.setVisible(busy)
+        self.group_activity.setRange(0, 0)
+        self.group_activity.setVisible(busy)
 
-    def show_selection_label_menu(self, run, refs, targets):
-        """Visible bulk labelling, independent of the inspected table row."""
-        menu = QMenu(self.label_button)
-        menu.addSection(f"Label {len(refs):,} selected detections")
+    def update_grouping_progress(self, assigned, total):
+        timing = self._group_clock.update('Grouping', assigned, total)
+        message = f'Grouping: {assigned:,} / {total:,} detections…'
+        if total:
+            self.group_activity.setRange(0, 1000)
+            self.group_activity.setValue(min(999, 1000 * assigned // total))
+            self.group_activity.setFormat('%p%')
+        if assigned >= total:
+            message = 'Finalising temporal groups…'
+        elif timing.remaining is not None:
+            message += ' · Estimated remaining: ' + format_duration(timing.remaining)
+        self.group_status.setText(message)
+        self.group_activity_label.setText(message)
 
-        def add_actions(parent, classifier_id):
-            for text, label in (
-                ("Positive", BinaryLabel.POSITIVE),
-                ("Negative", BinaryLabel.NEGATIVE),
-                ("Remove label", None),
-            ):
-                action = parent.addAction(text)
-                action.triggered.connect(
-                    lambda _checked=False, cid=classifier_id, choice=label:
-                        self.human_labels_requested.emit(
-                            refs, run.run_id, run.embedding_space, cid, choice
-                        )
-                )
+    def _verification_actions(self, menu, run, refs):
+        for decision in VERIFICATION_STATES[1:] + VERIFICATION_STATES[:1]:
+            text = "Clear verification" if decision == "Unreviewed" else decision
+            action = menu.addAction(text)
+            action.triggered.connect(
+                lambda _checked=False, value=decision:
+                    self.verification_requested.emit(refs, run.run_id, value)
+            )
 
-        default = next((item for item in targets if item[0] == run.classifier_id), None)
-        if default is not None:
-            menu.addSection(default[1])
-            add_actions(menu, default[0])
-        others = [item for item in targets if item[0] != run.classifier_id]
-        if others:
-            submenu = menu.addMenu("Other classifiers…") if default else menu
-            for classifier_id, name in others:
-                add_actions(submenu.addMenu(name), classifier_id)
-        if not targets:
-            action = menu.addAction("No compatible classifiers")
-            action.setEnabled(False)
-        menu.exec(self.label_button.mapToGlobal(self.label_button.rect().bottomLeft()))
+    def _training_actions(self, menu, run, refs):
+        for text, label in (("Add as target sounds", BinaryLabel.POSITIVE),
+                            ("Add as other sounds", BinaryLabel.NEGATIVE)):
+            action = menu.addAction(text)
+            action.triggered.connect(
+                lambda _checked=False, value=label:
+                    self.training_examples_requested.emit(refs, run.run_id, value)
+            )
+
+    def show_selection_verification_menu(self, run, refs):
+        menu = QMenu(self.verify_button)
+        menu.addSection(f"Verify {len(refs):,} detections")
+        self._verification_actions(menu, run, refs)
+        menu.exec(self.verify_button.mapToGlobal(self.verify_button.rect().bottomLeft()))
+
+    def show_training_menu(self, run, refs):
+        menu = QMenu(self.training_button)
+        menu.addSection(f"Add {len(refs):,} sounds to scan classifier")
+        self._training_actions(menu, run, refs)
+        menu.exec(self.training_button.mapToGlobal(self.training_button.rect().bottomLeft()))
 
     def _context_menu_at(self, position):
-        """Ask the controller which classifiers are compatible with this row."""
+        """Ask the controller for actions scoped to this row."""
         index = self.table.indexAt(position)
         if not index.isValid():
             return
@@ -553,20 +618,21 @@ class DetectionsView(QWidget):
         )
         self.selected_page_refs_changed.emit(selected)
 
-    def set_selection_state(self, count, *, available=True, busy=False):
+    def set_selection_state(self, count, *, available=True, busy=False, can_train=False, saving=False):
         self.selection_count_label.setText(
-            f"{count:,} selected" + (" · selecting…" if busy else "")
+            f"{count:,} selected" + (" · saving verification…" if saving else " · selecting…" if busy else "")
         )
         self.clear_selection_button.setEnabled(count > 0 or busy)
-        self.label_button.setEnabled(available and count > 0 and not busy)
+        self.verify_button.setEnabled(available and count > 0 and not busy and not saving)
+        self.training_button.setEnabled(available and count > 0 and not busy and not saving and can_train)
         self.select_all_matching_button.setEnabled(available and not busy)
 
     def set_context_group(self, group):
         self._context_group = group
 
-    def set_context_label_refs(self, refs, *, outside_selection=False):
-        """Snapshot which detections the existing label actions will affect."""
-        self._context_label_refs = frozenset(refs)
+    def set_context_action_refs(self, refs, *, outside_selection=False):
+        """Snapshot which detections the actions will affect."""
+        self._context_action_refs = frozenset(refs)
         self._context_outside_selection = bool(outside_selection)
 
     def move_current_to_row(self, row):
@@ -596,10 +662,10 @@ class DetectionsView(QWidget):
                     selection, QItemSelectionModel.SelectionFlag.Select
                 )
 
-    def show_human_label_menu(self, global_position, detection, run, targets):
-        """The scan's classifier gets one-click actions; others use submenus."""
+    def show_verification_menu(self, global_position, detection, run, *, can_train=False, can_verify=True):
+        """The same actions as the toolbar, scoped to the clicked selection."""
         menu = QMenu(self.table)
-        context_refs = self._context_label_refs or frozenset((detection.ref,))
+        context_refs = self._context_action_refs or frozenset((detection.ref,))
         multiple = len(context_refs) > 1
         group = self._context_group
         if group is not None:
@@ -622,56 +688,13 @@ class DetectionsView(QWidget):
         menu.addSeparator()
 
         if multiple:
-            menu.addSection(f"Labelling {len(context_refs):,} selected detections")
+            menu.addSection(f"Verify {len(context_refs):,} selected detections")
         elif self._context_outside_selection:
             menu.addSection("This detection only (outside selection)")
-
-        def emit_label(classifier_id, label):
-            if multiple:
-                self.human_labels_requested.emit(
-                    context_refs, run.run_id, run.embedding_space,
-                    classifier_id, label,
-                )
-            else:
-                self.human_label_requested.emit(
-                    detection.ref, run.embedding_space, classifier_id, label
-                )
-
-        def add_actions(parent, classifier_id, existing_label):
-            for text, label in (
-                ("Positive", BinaryLabel.POSITIVE),
-                ("Negative", BinaryLabel.NEGATIVE),
-                ("Remove human label", None),
-            ):
-                action = parent.addAction(text)
-                # For a mixed selection, the clicked row's label is not
-                # representative of the entire batch.
-                action.setCheckable(label is not None and not multiple)
-                if not multiple and label is not None:
-                    action.setChecked(existing_label is label)
-                if label is None:
-                    # A selected batch can contain labels even if the clicked
-                    # detection is unlabelled; don't disable Remove in that case.
-                    action.setEnabled(multiple or existing_label is not None)
-                action.triggered.connect(
-                    lambda _checked=False, cid=classifier_id, choice=label:
-                        emit_label(cid, choice)
-                )
-
-        default = next(
-            (item for item in targets if item[0] == run.classifier_id), None
-        )
-        if default is not None:
-            menu.addSection(f"Human label for {default[1]}")
-            add_actions(menu, default[0], default[2])
-        others = [item for item in targets if item[0] != run.classifier_id]
-        if others:
-            parent = menu.addMenu("Label for another classifier…") if default else menu
-            for classifier_id, name, existing_label in others:
-                add_actions(parent.addMenu(name), classifier_id, existing_label)
-        if not targets:
-            empty = menu.addAction("No compatible classifiers")
-            empty.setEnabled(False)
+        if can_verify:
+            self._verification_actions(menu, run, context_refs)
+        if can_train:
+            self._training_actions(menu.addMenu("Add to training examples…"), run, context_refs)
         menu.exec(global_position)
 
     def _apply_filters(self):
@@ -785,12 +808,12 @@ class DetectionsView(QWidget):
             f"Recording ID: {detection.ref.recording_id}",
             f"Chunk: {detection.ref.chunk_index}",
             f"Score: {detection.score:.4f}",
-            f"Human label: {metadata['human_label']}",
+            f"Verification: {metadata['verification']}",
         ]
         for label, field in (
             ("Start (s)", "start_s"), ("End (s)", "end_s"),
             ("Duration (s)", "duration_s"), ("Device ID", "device_id"),
-            ("Card ID", "card_id"), ("Latitude", "latitude"),
+            ("Card ID", "card_id"), ("Location", "location"), ("Latitude", "latitude"),
             ("Longitude", "longitude"), ("Capture time (UTC)", "capture_start"),
         ):
             value = metadata.get(field)
@@ -813,6 +836,22 @@ class DetectionsView(QWidget):
             f"Source: {metadata.get('source_status', 'Unknown')}",
         ))
         self.details.setPlainText("\n".join(lines))
+
+    def set_page_loading(self, loading):
+        self.page_activity.setVisible(loading)
+
+    def set_action_progress(self, state):
+        self.action_progress_label.setVisible(state is not None)
+        self.action_progress_bar.setVisible(state is not None)
+        if state is None:
+            return
+        self.action_progress_label.setText(state.status)
+        if not state.total:
+            self.action_progress_bar.setRange(0, 0)
+        else:
+            self.action_progress_bar.setRange(0, 1000)
+            self.action_progress_bar.setValue(min(1000, 1000 * state.completed // state.total))
+            self.action_progress_bar.setFormat('%p%')
 
     def start_scan_progress(self):
         self._scan_clock.reset()
@@ -899,6 +938,25 @@ class DetectionsView(QWidget):
         self.export_button.setEnabled(bool(available and not running))
         self.cancel_export_button.setEnabled(bool(running and not cancelling))
         self.cancel_export_button.setVisible(bool(running))
+        if not running:
+            self._export_clock.reset()
+            self.export_progress_bar.hide()
+        elif self.export_progress_bar.isHidden() or cancelling:
+            self.export_progress_bar.setRange(0, 0)
+            self.export_progress_bar.show()
+
+    def update_export_progress(self, completed, total):
+        timing = self._export_clock.update('CSV export', completed, total)
+        if total:
+            self.export_progress_bar.setRange(0, 1000)
+            self.export_progress_bar.setValue(min(999, 1000 * completed // total))
+            self.export_progress_bar.setFormat('%p%')
+        status = f'Exporting CSV: {completed:,} / {total:,} detections'
+        if completed >= total:
+            status = 'Finalising CSV export…'
+        elif timing.remaining is not None:
+            status += ' · Estimated remaining: ' + format_duration(timing.remaining)
+        self.show_export_status(status)
 
     def show_export_status(self, message):
         self.export_status_label.setText(message)

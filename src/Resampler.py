@@ -44,9 +44,8 @@ class Resampler(PipelineLink):
         }
 
     def next_audio(self, audio: AudioBuffer) -> None:
-        resampled_buffer = self.process(
-            audio
-        )
+        with self.measure_stage('resample'):
+            resampled_buffer = self.process(audio)
 
         if self.callback is not None:
             self.callback.next_audio(
@@ -96,6 +95,7 @@ class Resampler(PipelineLink):
             y=waveform,
             orig_sr=audio.sample_rate,
             target_sr=self.target_sample_rate,
+            res_type="soxr_hq",
             axis=0,
         ).astype(
             np.float32,

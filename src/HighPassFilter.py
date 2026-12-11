@@ -1,23 +1,16 @@
-# HighPassFilter
-# This is a class which implements a causal high pass filter on an AudioBuffer instance.
-# Importantly, the filter state is preserved between buffers of the same AudioPacket, this allows for continuous filtering across an audio packet. 
-# HighPassFilter automatically decides when it wants to reset its internal causal filter. It does this if it detects a change in the AudioPacket id attributed to the AudioBuffer it is handling and that of the last AudioBuffer it handled. 
-
 from dataclasses import replace
 
 import numpy as np
-from scipy.signal import butter, sosfilt, sosfilt_zi
+from scipy.signal import butter, sosfiltfilt
 
 from src.PipelineLink import PipelineLink
 from src.AudioBuffer import AudioBuffer
 
 
 class HighPassFilter(PipelineLink):
-    """Causal high-pass filter link that preserves filter state across buffers.
+    """Independent, zero-phase Butterworth high-pass filtering per chunk."""
+    CONFIG_VERSION = 2
 
-    Maintains internal IIR filter state across consecutive AudioBuffers from the
-    same AudioPacket to provide continuous filtering across file boundaries.
-    """
     def __init__(
         self,
         cutoff_hz: float = 60.0,
@@ -44,12 +37,7 @@ class HighPassFilter(PipelineLink):
         self.cutoff_hz = float(cutoff_hz)
         self.order = int(order)
 
-        self.sos: np.ndarray | None = None
-        self.filter_state: np.ndarray | None = None
-
-        self.current_packet_id: str | None = None
-        self.current_sample_rate: int | None = None
-        self.current_channels: int | None = None
+        self._sos_by_rate = {}
 
     def configuration_parameters(self) -> dict[str, any]:
         return {
@@ -58,9 +46,8 @@ class HighPassFilter(PipelineLink):
         }
 
     def next_audio(self, audio: AudioBuffer) -> None:
-        filtered_buffer = self.process(
-            audio
-        )
+        with self.measure_stage('high_pass'):
+            filtered_buffer = self.process(audio)
 
         if self.callback is not None:
             self.callback.next_audio(
@@ -102,85 +89,17 @@ class HighPassFilter(PipelineLink):
                 "(samples,) or (samples, channels)"
             )
 
-        channels = waveform.shape[1]
-
-        if self._requires_reset(
-            audio=audio,
-            channels=channels,
-        ):
-            self._reset_filter(
-                audio=audio,
-                waveform=waveform,
-                channels=channels,
-            )
-
-        filtered, new_state = sosfilt(
-            self.sos,
-            waveform,
-            zi=self.filter_state,
-            axis=0,
-        )
-
-        # Only update the stored state after filtering succeeds.
-        self.filter_state = new_state
-
-        return replace(
-            audio,
-            waveform=filtered.astype(
-                np.float32,
-                copy=False,
-            ),
-        )
-
-    def _requires_reset(
-        self,
-        audio: AudioBuffer,
-        channels: int,
-    ) -> bool:
-        return (
-            self.sos is None
-            or self.filter_state is None
-            or self.current_packet_id != audio.packet.id
-            or self.current_sample_rate != audio.sample_rate
-            or self.current_channels != channels
-        )
-
-    def _reset_filter(
-        self,
-        audio: AudioBuffer,
-        waveform: np.ndarray,
-        channels: int,
-    ) -> None:
-        nyquist_hz = audio.sample_rate / 2.0
-
-        if self.cutoff_hz >= nyquist_hz:
-            raise ValueError(
-                f"cutoff_hz must be below the Nyquist frequency "
-                f"of {nyquist_hz} Hz"
-            )
-
-        self.sos = butter(
-            N=self.order,
-            Wn=self.cutoff_hz,
-            btype="highpass",
-            fs=audio.sample_rate,
-            output="sos",
-        )
-
-        initial_state = sosfilt_zi(
-            self.sos
-        )
-
-        first_sample = waveform[0]
-
-        # sosfilt expects state with shape:
-        # (number of SOS sections, 2, channels)
-        self.filter_state = (
-            initial_state[:, :, np.newaxis]
-            * first_sample[np.newaxis, np.newaxis, :]
-        )
-
-        self.current_packet_id = audio.packet.id
-        self.current_sample_rate = audio.sample_rate
-        self.current_channels = channels
-
+        rate = audio.sample_rate
+        if self.cutoff_hz >= rate / 2:
+            raise ValueError('High-pass cutoff must be below Nyquist')
+        if rate not in self._sos_by_rate:
+            self._sos_by_rate[rate] = butter(self.order, self.cutoff_hz,
+                btype='highpass', fs=rate, output='sos')
+        sos = self._sos_by_rate[rate]
+        # Match SciPy's default padding for normal chunks, and explicitly
+        # limit it for short final chunks (including a single sample).
+        default = 3 * (2 * len(sos) + 1 - min((sos[:, 2] == 0).sum(),
+                                                (sos[:, 5] == 0).sum()))
+        filtered = sosfiltfilt(sos, waveform, axis=0, padtype='odd',
+                               padlen=min(int(default), len(waveform) - 1))
+        return replace(audio, waveform=filtered.astype(np.float32, copy=False))

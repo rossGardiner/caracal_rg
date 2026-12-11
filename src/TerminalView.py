@@ -2,7 +2,7 @@
 
 import sys
 
-from PySide6.QtCore import Signal
+from PySide6.QtCore import QTimer
 from PySide6.QtGui import QTextCursor
 from PySide6.QtWidgets import (
     QHBoxLayout,
@@ -12,17 +12,19 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from src.TerminalOutputBuffer import TerminalOutputBuffer
+
 
 class _TeeStream:
-    """Mirror writes to an existing stream and a Qt signal."""
+    """Mirror writes to an existing stream and a bounded backlog."""
 
     def __init__(
         self,
         original_stream,
-        text_signal,
+        output_buffer,
     ):
         self._original_stream = original_stream
-        self._text_signal = text_signal
+        self._output_buffer = output_buffer
 
     def write(self, text):
         """Write to the original terminal and mirror the same text to Qt."""
@@ -34,7 +36,7 @@ class _TeeStream:
         else:
             result = len(text)
 
-        self._text_signal.emit(text)
+        self._output_buffer.append(text)
 
         if result is None:
             return len(text)
@@ -79,8 +81,6 @@ class _TeeStream:
 class TerminalView(QWidget):
     """Display application stdout/stderr without replacing the real terminal."""
 
-    output_received = Signal(str)
-
     def __init__(
         self,
         parent=None,
@@ -92,6 +92,7 @@ class TerminalView(QWidget):
         self._original_stderr = None
         self._stdout_proxy = None
         self._stderr_proxy = None
+        self._backlog = TerminalOutputBuffer()
 
         self.output = QPlainTextEdit()
         self.output.setReadOnly(True)
@@ -103,7 +104,7 @@ class TerminalView(QWidget):
             "Clear"
         )
         self.clear_button.clicked.connect(
-            self.output.clear
+            self._clear_output
         )
 
         controls = QHBoxLayout()
@@ -119,9 +120,11 @@ class TerminalView(QWidget):
             1,
         )
 
-        self.output_received.connect(
-            self._append_output
-        )
+        # Never queue a Qt event per parser print/warning. Hidden terminals
+        # keep only the most recent bounded output, without laying out text.
+        self._flush_timer = QTimer(self)
+        self._flush_timer.setInterval(150)
+        self._flush_timer.timeout.connect(self._flush_output)
 
     def start_capture(self):
         """Begin mirroring process stdout and stderr into the view."""
@@ -134,19 +137,21 @@ class TerminalView(QWidget):
 
         self._stdout_proxy = _TeeStream(
             original_stream=self._original_stdout,
-            text_signal=self.output_received,
+            output_buffer=self._backlog,
         )
         self._stderr_proxy = _TeeStream(
             original_stream=self._original_stderr,
-            text_signal=self.output_received,
+            output_buffer=self._backlog,
         )
 
         sys.stdout = self._stdout_proxy
         sys.stderr = self._stderr_proxy
+        self._flush_timer.start()
 
     def shutdown(self):
         """Restore stdout/stderr if this view currently owns their proxies."""
 
+        self._flush_timer.stop()
         if sys.stdout is self._stdout_proxy:
             sys.stdout = self._original_stdout
 
@@ -157,6 +162,14 @@ class TerminalView(QWidget):
         self._stderr_proxy = None
         self._original_stdout = None
         self._original_stderr = None
+
+    def _clear_output(self):
+        self._backlog.clear()
+        self.output.clear()
+
+    def _flush_output(self):
+        if self.isVisible():
+            self._append_output(self._backlog.drain())
 
     def _append_output(self, text):
         """Append a captured stream fragment without altering its formatting."""

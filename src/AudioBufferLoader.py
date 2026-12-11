@@ -13,6 +13,7 @@
 # without padding.
 
 import sys
+from bisect import bisect_right
 
 from src.AudioPacket import AudioPacket
 from src.AudioBuffer import AudioBuffer
@@ -129,6 +130,11 @@ class AudioBufferLoader(PipelineLink):
         AudioReader owns physical audio access.
         """
 
+        self.reader.timings = self.timings
+        with self.reader.read_ahead(packet) as prefetch:
+            self._load_buffers(packet, prefetch)
+
+    def _load_buffers(self, packet: AudioPacket, prefetch: bool) -> None:
         if not packet.audio_paths:
             raise ValueError(
                 f"AudioPacket {packet.id} has no audio paths"
@@ -152,6 +158,11 @@ class AudioBufferLoader(PipelineLink):
         # ======================================================
 
         try:
+            # Validate the recording once before opening its headers. The
+            # reader verifies individual physical reads against this snapshot.
+            if packet.audio_content_id is not None:
+                from src.AudioContentIdentity import verify_recording
+                verify_recording(packet)
             (
                 sample_rate,
                 total_samples,
@@ -249,6 +260,11 @@ class AudioBufferLoader(PipelineLink):
                 packet, buffer_samples, requested_samples, chunk_index
             )
 
+        # Compute physical read-ahead targets once per file, not per chunk.
+        # The loader owns chunk selection; the reader owns the single WAV slot.
+        file_ends = self.reader.get_metadata(packet).file_end_samples if prefetch else ()
+        last_prefetch_boundary = -1
+
         while (
             emitted_samples
             < work_end
@@ -273,16 +289,17 @@ class AudioBufferLoader(PipelineLink):
                 continue
 
             try:
-                waveform, read_sample_rate = (
-                    self.reader.read_samples(
-                        packet=packet,
-                        start_sample=(
-                            start_sample
-                            + emitted_samples
-                        ),
-                        sample_count=samples_to_read,
+                with self.measure_stage('audio_read'):
+                    waveform, read_sample_rate = (
+                        self.reader.read_samples(
+                            packet=packet,
+                            start_sample=(
+                                start_sample
+                                + emitted_samples
+                            ),
+                            sample_count=samples_to_read,
+                        )
                     )
-                )
             except FileNotFoundError as exc:
                 # A file may disappear after the metadata check. We cannot
                 # retract buffers already sent downstream, so make that
@@ -332,10 +349,24 @@ class AudioBufferLoader(PipelineLink):
                 chunk_index=chunk_index,
             )
 
+            if file_ends:
+                absolute_start = start_sample + emitted_samples
+                # Last file touched by this actual (possibly straddling) chunk.
+                last_file = bisect_right(file_ends, absolute_start + valid_samples - 1)
+                if last_file != last_prefetch_boundary:
+                    last_prefetch_boundary = last_file
+                    self._prefetch_next_file(
+                        packet, file_ends, last_file, absolute_start,
+                        start_sample + work_end, buffer_samples, chunk_index, work,
+                    )
+
             if work is None:
                 self.callback.next_audio(audio_buffer)
             else:
                 work.process(audio_buffer)
+
+            if self.timings is not None:
+                self.timings.report()
 
             emitted_samples += (
                 valid_samples
@@ -352,6 +383,30 @@ class AudioBufferLoader(PipelineLink):
             ):
                 break
     
+
+    def _prefetch_next_file(self, packet, file_ends, last_file, current_start,
+                            stop_sample, buffer_samples, chunk_index, work):
+        """Find the next physical file containing any required future chunk."""
+        if last_file + 1 >= len(file_ends):
+            return
+        # First future chunk touching audio beyond the current physical file.
+        # It may begin in the current file and cross the boundary.
+        delta = max(1, (file_ends[last_file] - current_start) // buffer_samples)
+        candidate = current_start + delta * buffer_samples
+        while candidate < stop_sample:
+            if work is None or not work.is_cached(chunk_index + delta):
+                target = max(last_file + 1, bisect_right(file_ends, candidate))
+                # Skip zero-length files as the range reader does.
+                while target < len(file_ends) and file_ends[target] == file_ends[target - 1]:
+                    target += 1
+                if target < len(file_ends) and file_ends[target - 1] < min(
+                        stop_sample, candidate + buffer_samples):
+                    self.reader.prefetch_file(packet, target)
+                return
+            delta += 1
+            candidate += buffer_samples
+            if work is not None and delta % 256 == 0:
+                work.check()
 
     @staticmethod
     def _warn_missing_audio(

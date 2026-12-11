@@ -104,86 +104,32 @@ class CaracalStreamer(PipelineLink, AudioPacketSource):
             )
         self._discovered = True
 
-    def get_audio_packets(self, progress_callback=None) -> list[AudioPacket]:
-        """
-        Parse the registered CARACAL sessions and return them as
-        generic AudioPacket objects.
-
-        ``progress_callback`` is optional and receives ``(completed, total)``
-        after each syslog.  GUI callers can use it as a lightweight heartbeat
-        without coupling this source object to Qt.
-        """
-
-        if not self._discovered:
+    def get_audio_packets(self, progress_callback=None, *, refresh=False) -> list[AudioPacket]:
+        """Return recording metadata, parsing only new or changed logs."""
+        if not self._discovered or refresh:
             self.register_syslog_files()
         if self._inventory_cache is not None:
             return self._inventory_cache.get(
-                self.rootpath, self.syslog_files,
-                lambda: self._parse_audio_packets(progress_callback),
-                progress_callback,
+                self.syslog_files, self._parse_syslog, progress_callback, refresh=refresh,
             )
-        return self._parse_audio_packets(progress_callback)
-
-    def _parse_audio_packets(self, progress_callback=None) -> list[AudioPacket]:
-        packets: list[AudioPacket] = []
-        total_syslogs = len(self.syslog_files)
-
-        for syslog_index, syslog_file in enumerate(self.syslog_files, start=1):
-            parser = SyslogParser(
-                syslog_file
-            )
-
-            container = parser.process()
-
-            for session_idx, session in enumerate(
-                container.sessions
-            ):
-                header = session.header
-
-                if not self.syslog_session_header_ok(
-                    header
-                ):
-                    sys_duration = getattr(
-                        header,
-                        "sysDuration",
-                        None,
-                    )
-
-                    stats = getattr(
-                        header,
-                        "stats",
-                        None,
-                    )
-
-                    num_files = getattr(
-                        stats,
-                        "num_files",
-                        None,
-                    )
-
-                    print(
-                        f"WARNING: Skipping invalid CARACAL session "
-                        f"{session_idx} in {syslog_file}. "
-                        f"sysDuration={sys_duration}, "
-                        f"num_files={num_files}"
-                    )
-
-                    continue
-
-                packet = (
-                    self.build_audio_packet_from_session(
-                        session,
-                        syslog_file,
-                    )
-                )
-
-                packets.append(
-                    packet
-                )
-
+        packets = []
+        for index, filename in enumerate(self.syslog_files, 1):
+            packets.extend(self._parse_syslog(filename))
             if progress_callback is not None:
-                progress_callback((syslog_index, total_syslogs))
+                progress_callback((index, len(self.syslog_files)))
+        return packets
 
+    def _parse_syslog(self, syslog_file):
+        packets = []
+        container = SyslogParser(syslog_file).process()
+        for session_idx, session in enumerate(container.sessions):
+            header = session.header
+            if not self.syslog_session_header_ok(header):
+                print(f"WARNING: Skipping invalid CARACAL session {session_idx} in "
+                      f"{syslog_file}. sysDuration={getattr(header, 'sysDuration', None)}, "
+                      f"num_files={getattr(getattr(header, 'stats', None), 'num_files', None)}")
+                continue
+            packets.append(self.build_audio_packet_from_session(session, syslog_file))
         return packets
 
 
@@ -235,7 +181,6 @@ class CaracalStreamer(PipelineLink, AudioPacketSource):
             misc_metadata={
                 "source": "CARACAL",
                 "syslog_file": str(syslog_file),
-                "session_header": session.header,
                 "num_audio_files": len(session.audioFiles),
                 "device_id": session.header.headerID.deviceID,
                 "card_id" : session.header.headerID.cardID,                

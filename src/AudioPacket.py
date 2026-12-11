@@ -53,3 +53,9 @@ class AudioPacket:
     display_name: str | None = None
 
 
+
+    # Resolved in the preparation worker, not persisted in log metadata.
+    recording_event_id: str | None = None
+    audio_content_id: str | None = None
+    audio_manifest: dict | None = None
+    audio_file_stamps: tuple = field(default_factory=tuple, repr=False)

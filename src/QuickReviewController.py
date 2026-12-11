@@ -3,30 +3,27 @@
 from functools import partial
 
 from PySide6.QtCore import QObject, Slot
+from PySide6.QtWidgets import QMessageBox
 
 from src.LatestJobRunner import LatestJobRunner
-from src.QuickReviewAudio import ReviewChunk, load_review_chunk
+from src.LearningActions import review_start_index
+from src.QuickReviewAudio import ReviewChunk
 
 
 class QuickReviewController(QObject):
-    """Use ActiveLearningController's existing label/skip actions as-is.
+    """Present one persistent review batch or a read-only audio preview.
 
-    Audio is fetched from the compatible Explorer *dataset* without changing
-    Explorer selection, focus, or playback.  Selection changes invalidate old
+    Audio is fetched from a shared recording context. Selection changes invalidate old
     worker results, so late reads cannot show/label a different candidate.
     """
 
-    def __init__(self, *, view, active_learning_controller, explorer_controller,
-                 pipeline_controller, parent=None):
+    def __init__(self, *, view, active_learning_controller, parent=None):
         super().__init__(parent)
         self.view = view
         self.active_learning = active_learning_controller
-        self.explorer = explorer_controller
-        self.pipeline = pipeline_controller
+        self.context = None
         self._request_id = 0
         self._selection_key = None
-        self._recording_snapshot_id = None
-        self._recordings = {}
         self._detection = None  # (embedding space, reference) or active-learning mode
 
         self.jobs = LatestJobRunner(name="quick-review-audio", parent=self)
@@ -37,22 +34,41 @@ class QuickReviewController(QObject):
         self.view.skip_requested.connect(self.skip)
         self.view.back_requested.connect(self.back)
         self.view.closed.connect(self._window_closed)
+        self.view.finish_requested.connect(self.view.close)
         self.active_learning.workspace_state_changed.connect(self.refresh)
-        self.pipeline.explorer_activation_changed.connect(
-            lambda: self.refresh(force=True)
-        )
+        self.active_learning.review_changed.connect(self.refresh)
+
+    def set_recording_context(self, context):
+        if self.context is context:
+            return
+        self.context = context
+        self._reset_selection()
+        self.refresh(force=True)
 
     @Slot()
     def show(self):
+        model = self.active_learning.model
+        if self.active_learning.is_busy or not model.review_queue:
+            return
         self._detection = None
+        index = review_start_index(model)
+        if model.review_index != index:
+            self.active_learning.move_review(index)
         self.view.set_detection_mode(False)
+        self.view.finish_button.setText("Close review")
+        self.view.finish_button.show()
         self._show_window()
 
     def show_detection(self, space, ref):
         """Listen to a detection without modifying the active-learning queue."""
         self._detection = (space, ref)
         self.view.set_detection_mode(True)
+        self.view.finish_button.hide()
         self._show_window()
+
+    def show_training_example(self, space, ref):
+        self.show_detection(space, ref)
+        self.view.setWindowTitle("Training example audio")
 
     def _show_window(self):
         self.view.show()
@@ -67,22 +83,26 @@ class QuickReviewController(QObject):
             self._refresh_detection(force=force)
             return
         model = self.active_learning.model
+        counts = model.review_summary
+        self.view.set_review_progress(counts.total, counts.positive, counts.negative, counts.skipped)
         self.view.set_back_enabled(
-            model.is_ready and not model.round_running
+            not self.active_learning.is_busy
             and model.can_go_previous_candidate
         )
         candidate = model.current_candidate
-        if candidate is None or model.round_running or not model.is_ready:
+        if candidate is None or self.active_learning.is_busy:
             self._reset_selection()
-            if model.round_running:
+            if model.library_operation_running:
+                status = model.library_operation + "…"
+            elif model.round_running:
                 status = "Learning round running…"
             elif model.review_queue and candidate is None:
-                status = ("Review queue complete." if self.view.finish_button.isVisible()
-                          else "End of review queue. Return to Active Learning for another round.")
+                status = (f"End of batch — {counts.remaining} unreviewed. Close and resume to revisit them."
+                          if counts.remaining else "Review queue complete.")
             else:
                 status = "Prepare a classifier and run a learning round to review candidates."
             self.view.set_candidate_summary("Quick Review")
-            self.view.clear_chunk(status, can_skip=False)
+            self.view.clear_chunk(status, can_skip=False, busy=self.active_learning.is_busy)
             return
 
         position = model.review_position
@@ -98,89 +118,28 @@ class QuickReviewController(QObject):
             f"{candidate.ref.recording_id}  ·  chunk {candidate.ref.chunk_index}  ·  "
             f"score {candidate.probability:.3f}  ·  {disposition}"
         )
-        # Activation is asynchronous. Do not load or label a chunk from the
-        # previous Explorer context while the replacement is being prepared.
-        if self.pipeline.model.activation_pending:
-            self._reset_selection()
-            self.view.clear_chunk("Loading spectrogram and audio…", can_skip=True)
-            return
-
-        space, _ = self.explorer.current_embedding_selection()
-        explorer_model = self.explorer.model
-        key = (
-            model.selected_classifier_id, id(model.last_round_result),
-            model.embedding_space, candidate.ref,
-            id(explorer_model.audio_packets),
-        )
-        if key == self._selection_key and not force:
-            return
-
-        self._request_id += 1
-        self._selection_key = key
-        self.view.clear_chunk("Loading spectrogram and audio…", can_skip=True)
-        if space != model.embedding_space or explorer_model.audio_reader is None:
-            self.view.clear_chunk(
-                self.pipeline.explorer_activation_error or (
-                    "Activate the classifier's matching pipeline in Explorer "
-                    "once to make the review audio available."
-                ),
-                can_skip=True,
-            )
-            return
-
-        self._load_chunk(candidate.ref, explorer_model, can_skip=True)
+        self._request_chunk(model.bound_embedding_space, candidate.ref,
+                            model.review_session.identity,
+                            can_skip=True, force=force)
 
     def _refresh_detection(self, *, force=False):
         space, ref = self._detection
-        self.view.set_candidate_summary(
-            f"{ref.recording_id}  ·  chunk {ref.chunk_index}"
-        )
-        explorer_model = self.explorer.model
-        current_space, _ = self.explorer.current_embedding_selection()
-        if self.pipeline.model.activation_pending:
-            self._reset_selection()
-            self.view.clear_chunk("Loading spectrogram and audio…", can_skip=False)
-            return
-        if current_space != space or explorer_model.audio_reader is None:
-            self._reset_selection()
-            self.view.clear_chunk(
-                "Activate the matching pipeline to make detection audio available.",
-                can_skip=False,
-            )
-            return
-        key = ("detection", space, ref, id(explorer_model.audio_packets))
+        self.view.set_candidate_summary(f"{ref.recording_id}  ·  chunk {ref.chunk_index}")
+        self._request_chunk(space, ref, "detection", can_skip=False, force=force)
+
+    def _request_chunk(self, space, ref, selection, *, can_skip, force):
+        context = self.context
+        key = (selection, space, ref, id(context))
         if key == self._selection_key and not force:
             return
         self._request_id += 1
         self._selection_key = key
-        self.view.clear_chunk("Loading spectrogram and audio…", can_skip=False)
-        self._load_chunk(ref, explorer_model, can_skip=False)
-
-    def _load_chunk(self, ref, explorer_model, *, can_skip):
-        if self._recording_snapshot_id != id(explorer_model.audio_packets):
-            self._recording_snapshot_id = id(explorer_model.audio_packets)
-            self._recordings = {
-                str(packet.recording_id): packet
-                for packet in explorer_model.audio_packets
-                if packet.recording_id is not None
-            }
-        packet = self._recordings.get(ref.recording_id)
-        if packet is None:
-            self.view.clear_chunk(
-                "This recording is not present in the active dataset.",
-                can_skip=can_skip,
-            )
+        if context is None or context.space != space:
+            self.view.clear_chunk("The matching recording inventory is unavailable.",
+                                  can_skip=can_skip)
             return
-
-        self.jobs.submit(
-            self._request_id,
-            partial(
-                load_review_chunk,
-                ref=ref, packet=packet,
-                chunk_grid=explorer_model.chunk_grid,
-                audio_reader=explorer_model.audio_reader,
-            ),
-        )
+        self.view.clear_chunk("Loading spectrogram and audio…", can_skip=can_skip, busy=True)
+        self.jobs.submit(self._request_id, partial(context.load_chunk, ref))
 
     @Slot(int, object)
     def _chunk_ready(self, request_id, chunk):
@@ -188,14 +147,14 @@ class QuickReviewController(QObject):
             return
         if self._detection is not None:
             space, ref = self._detection
-            current_space, _ = self.explorer.current_embedding_selection()
             if (isinstance(chunk, ReviewChunk) and chunk.ref == ref
-                    and current_space == space and not self.pipeline.model.activation_pending):
+                    and self.context is not None and self.context.space == space):
                 self.view.set_chunk(chunk)
             return
         candidate = self.active_learning.model.current_candidate
         if (not isinstance(chunk, ReviewChunk) or candidate is None
-                or candidate.ref != chunk.ref):
+                or candidate.ref != chunk.ref or self.context is None
+                or self.context.space != self.active_learning.model.bound_embedding_space):
             return
         self.view.set_chunk(chunk)
 
@@ -214,33 +173,35 @@ class QuickReviewController(QObject):
         model = self.active_learning.model
         candidate = model.current_candidate
         return (
-            self.view.isVisible() and model.is_ready
-            and not model.round_running and candidate is not None
+            self.view.isVisible() and not self.active_learning.is_busy and candidate is not None
+            and self.context is not None and self.context.space == model.bound_embedding_space
             and self.view.loaded_ref == candidate.ref
         )
 
     @Slot()
     def label_positive(self):
         if self._can_label_loaded():
-            self.active_learning.label_current_candidate_positive()
+            self._report_edit(self.active_learning.label_current_candidate_positive())
 
     @Slot()
     def label_negative(self):
         if self._can_label_loaded():
-            self.active_learning.label_current_candidate_negative()
+            self._report_edit(self.active_learning.label_current_candidate_negative())
 
     @Slot()
     def skip(self):
         if self._detection is None and self.view.isVisible():
-            # Unlike merely stepping past an already-labelled queue entry,
-            # Quick Review Skip means "leave this example unlabelled".
-            self.active_learning.skip_current_candidate_as_unlabelled()
+            # Skipping never deletes a previously saved training label.
+            self._report_edit(self.active_learning.skip_current_candidate())
+
+    def _report_edit(self, result):
+        if result is not None and not result[0]:
+            QMessageBox.warning(self.view, 'Could not save review', result[1])
 
     @Slot()
     def back(self):
         model = self.active_learning.model
-        if (self._detection is None and self.view.isVisible() and model.is_ready
-                and not model.round_running and model.can_go_previous_candidate):
+        if (self._detection is None and self.view.isVisible() and not self.active_learning.is_busy and model.can_go_previous_candidate):
             # Do not clear a label just because the user revisits an example.
             self.active_learning.previous_candidate()
 
@@ -251,6 +212,10 @@ class QuickReviewController(QObject):
     def _reset_selection(self):
         self._request_id += 1
         self._selection_key = None
+
+    @property
+    def background_jobs(self):
+        return (self.jobs,)
 
     def shutdown(self):
         self._reset_selection()

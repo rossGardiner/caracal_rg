@@ -1,6 +1,6 @@
 """Explicit, bounded-memory detection scanning of an already fitted classifier."""
 
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 import hashlib
 import json
 
@@ -10,6 +10,7 @@ from src.BinaryEmbeddingClassifier import BinaryEmbeddingClassifier
 from src.Detection import Detection, DetectionRun
 from src.DetectionStore import DetectionStore
 from src.EmbeddingCorpus import EmbeddingCorpus
+from src.LearningMetrics import bounded_batch_size, MAX_SCORING_BATCH_BYTES
 
 
 @dataclass(frozen=True)
@@ -27,14 +28,14 @@ class DetectionScanCancelled(RuntimeError):
 def fingerprint_classifier_state(parameters, state):
     """Fingerprint saved weights without instantiating or fitting a network.
 
-    The hashing algorithm intentionally matches classifier_fingerprint from
-    Patches 1-3, so existing detection runs need no database migration.
+    Only architecture and fitted tensors affect inference; optimiser settings
+    and the device must not change a portable model identity.
     """
     if state is None:
         raise RuntimeError("Cannot fingerprint missing classifier weights")
     digest = hashlib.sha256()
     digest.update(
-        json.dumps(asdict(parameters), sort_keys=True).encode("utf-8")
+        json.dumps({"hidden_dimension": parameters.hidden_dimension}, sort_keys=True).encode("utf-8")
     )
     digest.update(str(state["embedding_dimension"]).encode("ascii"))
     for name, tensor in sorted(state["model_state"].items()):
@@ -123,7 +124,7 @@ class DetectionScanner:
                     ))
 
             for batch in self.corpus.iter_batches(
-                batch_size=self.batch_size,
+                batch_size=bounded_batch_size(self.batch_size, self.classifier.embedding_dimension, MAX_SCORING_BATCH_BYTES),
                 progress_callback=report_loaded if (progress_callback is not None
                                                     or cancel_event is not None) else None,
             ):
