@@ -1423,11 +1423,13 @@ class ProjectWorkspace(QWidget):
                            if can_refine else 'Classifier requires a different prepared embedding pipeline.'
                            if not self.active_learning.can_infer_here(selected) else 'No current fitted weights available for these recordings.')
         elif selected is not None and selected.weights_stale:
-            status_text = 'Retraining needed'
+            status_text = ('Retraining needed' if active.positive_label_count else
+                           'Target examples needed before retraining')
         elif selected is None:
             status_text = 'Create a classifier to begin.'
         elif fitted:
-            status_text = 'Model up to date'
+            status_text = ('Model up to date' if active.positive_label_count else
+                           'Starting model ready')
         elif self._learning_message:
             status_text = self._learning_message
         elif not has_seed:

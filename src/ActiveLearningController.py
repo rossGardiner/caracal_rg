@@ -265,12 +265,10 @@ class ActiveLearningController(QObject):
         if self.is_busy:
             raise RuntimeError('Finish the current learning operation first')
         context = self.recording_context
-        definition = self._definitions.get(PipelineController.GUIDED_PIPELINE_NAME)
         job = partial(import_shared_model, source, self.classifier_store,
                       self.model.classifier_definitions,
                       context_signature=context.signature if context else None,
-                      pipeline_definition=definition.copy() if definition else None,
-                      factory=self.pipeline_factory, working_name=working_name,
+                      working_name=working_name,
                       working_space=context.space if context else None,
                       working_pipeline=PipelineController.GUIDED_PIPELINE_NAME)
         self._submit_library("Importing classifier", job, self._publish_new)
@@ -278,10 +276,8 @@ class ActiveLearningController(QObject):
     def browse_model_library(self):
         from src.ModelLibrary import published_models
         context = self.recording_context
-        definition = self._definitions.get(PipelineController.GUIDED_PIPELINE_NAME)
         job = partial(published_models, self.model_library_root,
-                      context.signature if context else None,
-                      definition.copy() if definition else None, self.pipeline_factory)
+                      context.signature if context else None)
         self._submit_library('Reading model library', job, self._model_library_loaded)
 
     def _model_library_loaded(self, entries):

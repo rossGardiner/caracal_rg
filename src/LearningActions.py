@@ -10,30 +10,54 @@ class LearningActions:
     scan: bool
     remaining: int
     scan_reason: str
+    train_reason: str
+    find_reason: str
+    needs_target: bool
 
 
-def learning_actions(model, *, busy=False, can_prepare=False, saved=False,
+def learning_actions(model, *, busy=False, can_prepare=False, saved=None,
                      scan_blocker=None, review_available=True, compatible=True, inference_compatible=None):
     inference_compatible = compatible if inference_compatible is None else inference_compatible
     definition = model.selected_classifier
     idle = (not busy and not model.library_operation_running and not model.round_running
             and model.status.name != 'PREPARING' and definition is not None)
     ready = model.is_ready
-    fitted = (model.learner.classifier.is_fitted if ready else saved)
-    positive = model.positive_label_count
-    # A stale pretrained head with no positive labels can still propose
-    # examples so the user can acquire the first positive training label.
-    can_find = fitted and (not getattr(definition, 'weights_stale', False) or not positive)
+    runtime_fitted = ready and model.learner.classifier.is_fitted
+    # Scans use committed weights, never the current in-memory learner. Callers
+    # with a store snapshot explicitly supply saved, including False.
+    if saved is None:
+        saved = runtime_fitted
+    fitted = runtime_fitted if ready else saved
+    needs_target = not model.positive_label_count
+    stale = getattr(definition, 'weights_stale', False)
+    can_learn = compatible and (ready or can_prepare)
+    common_reason = ('Select a classifier.' if definition is None else
+                     'Wait for the current operation or recording preparation.' if not idle else
+                     'Prepare recordings with the classifier’s required pipeline.' if not compatible else
+                     'The training pipeline is unavailable.' if not (ready or can_prepare) else '')
+    train_reason = common_reason or ('Confirm at least one target sound or import target audio before training.'
+                                     if needs_target else '')
+    # A fitted head may propose examples even after negative-only edits, so a
+    # project can acquire its first confirmed target without pseudo-labelling.
+    find_reason = common_reason or ('Train using your target examples first.' if not fitted else
+                                    'Retrain on the latest labels before finding more examples.'
+                                    if stale and not needs_target else '')
+    scan_reason = (scan_blocker or ('Select a classifier.' if definition is None else
+                   'Wait for the current operation or recording preparation.' if not idle else
+                   'Prepare recordings with the classifier’s required pipeline.' if not inference_compatible else
+                   'Retrain on the latest labels before scanning.' if stale else
+                   'Train this classifier before scanning.' if not saved else ''))
     remaining = model.review_unreviewed_count if model.review_queue else 0
     return LearningActions(
-        train=bool(idle and compatible and (ready or can_prepare) and positive),
-        find=bool(idle and compatible and (ready or can_prepare) and can_find),
+        train=bool(idle and can_learn and not needs_target),
+        find=bool(idle and can_learn and fitted and (not stale or needs_target)),
         review=bool(idle and compatible and model.review_queue and review_available),
-        scan=bool(idle and inference_compatible and scan_blocker is None and fitted
-                  and not getattr(definition, 'weights_stale', False)),
+        scan=bool(idle and inference_compatible and scan_blocker is None and saved and not stale),
         remaining=remaining,
-        scan_reason=('Classifier does not match the prepared recordings.' if not inference_compatible else scan_blocker) or ('Wait for the current operation.' if not idle else
-                                    'Scan saved embeddings and open detection results.'),
+        scan_reason=scan_reason,
+        train_reason=train_reason,
+        find_reason=find_reason,
+        needs_target=needs_target,
     )
 
 
@@ -56,6 +80,8 @@ def recommended_action(state, *, stale, fitted, can_navigate):
         return 'review'
     if state.train and (stale or not fitted):
         return 'train'
+    if state.find and state.needs_target:
+        return 'find'
     if state.scan and can_navigate:
         return 'scan'
     if state.find:

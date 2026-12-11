@@ -9,7 +9,6 @@ from zipfile import ZipFile, ZIP_DEFLATED, BadZipFile
 import tempfile
 
 from src.BinaryEmbeddingClassifier import BinaryClassifierParameters, BinaryEmbeddingClassifier
-from src.ResourcePaths import resource_path
 from src.ApplicationIdentity import STORAGE_DIRECTORY
 from src.ProcessingIdentity import signature_key
 
@@ -74,7 +73,7 @@ class ModelLibrary:
             raise ValueError('Model metadata too large')
         data = json.loads(raw)
         if (not isinstance(data, dict) or data.get('format') != FORMAT
-                or data.get('version') not in (1, 2)
+                or data.get('version') != 2
                 or not isinstance(data.get('name'), str) or not data['name'].strip()
                 or 'hidden_dimension' not in data or type(data.get('embedding_dimension')) is not int):
             raise ValueError('Invalid shared classifier metadata')
@@ -82,7 +81,7 @@ class ModelLibrary:
         for key in ('author', 'description', 'model_id', 'revision'):
             if key in data and not isinstance(data[key], str):
                 raise ValueError('Invalid classifier metadata: ' + key)
-        if data['version'] == 2 and any(not re.fullmatch(r'[0-9a-f]{32}', data.get(key, ''))
+        if any(not re.fullmatch(r'[0-9a-f]{32}', data.get(key, ''))
                                         for key in ('model_id', 'revision')):
             raise ValueError('Invalid model or revision identity')
         return data
@@ -91,10 +90,8 @@ class ModelLibrary:
     def read_metadata(cls, source):
         """Read only package metadata; never deserialize model weights."""
         source = Path(source)
-        if source.is_dir():
-            path = source / 'metadata.json'
-            with path.open('rb') as handle:
-                return cls._metadata(handle.read(MAX_METADATA + 1))
+        if source.suffix.lower() != EXTENSION or not source.is_file():
+            raise ValueError('Choose a current .audioclassifier package')
         with ZipFile(source) as archive:
             if sorted(archive.namelist()) != ['metadata.json', 'weights.pt']:
                 raise ValueError('Unexpected classifier package members')
@@ -104,21 +101,17 @@ class ModelLibrary:
 
     @classmethod
     def load(cls, source):
-        """Read a single package or the previous two-file directory format."""
+        """Read a current portable package (no legacy directory or v1 support)."""
         import torch
         source = Path(source)
-        if source.is_dir():
-            metadata, weights = source / 'metadata.json', source / 'weights.pt'
-            if metadata.stat().st_size > MAX_METADATA or not 0 < weights.stat().st_size <= MAX_WEIGHTS:
+        if source.suffix.lower() != EXTENSION or not source.is_file():
+            raise ValueError('Choose a current .audioclassifier package')
+        with ZipFile(source) as archive:
+            if sorted(archive.namelist()) != ['metadata.json', 'weights.pt']:
+                raise ValueError('Unexpected classifier package members')
+            if archive.getinfo('metadata.json').file_size > MAX_METADATA or not 0 < archive.getinfo('weights.pt').file_size <= MAX_WEIGHTS:
                 raise ValueError('Invalid model package size')
-            data, raw = cls._metadata(metadata.read_bytes()), weights.read_bytes()
-        else:
-            with ZipFile(source) as archive:
-                if sorted(archive.namelist()) != ['metadata.json', 'weights.pt']:
-                    raise ValueError('Unexpected classifier package members')
-                if archive.getinfo('metadata.json').file_size > MAX_METADATA or not 0 < archive.getinfo('weights.pt').file_size <= MAX_WEIGHTS:
-                    raise ValueError('Invalid model package size')
-                data, raw = cls._metadata(archive.read('metadata.json')), archive.read('weights.pt')
+            data, raw = cls._metadata(archive.read('metadata.json')), archive.read('weights.pt')
         # Torch's ZIP serialization can itself contain compressed entries.
         with ZipFile(BytesIO(raw)) as weights_archive:
             if sum(item.file_size for item in weights_archive.infolist()) > MAX_WEIGHTS:
@@ -201,7 +194,7 @@ def refinement_definition(source, definitions, space, pipeline_name, *, revision
 
 
 def import_shared_model(source, store, definitions, *, context_signature=None,
-                        pipeline_definition=None, factory=None, working_name=None,
+                        working_name=None,
                         working_space=None, working_pipeline=None):
     """Load and commit an inference head without touching GUI or runtime state.
 
@@ -212,8 +205,6 @@ def import_shared_model(source, store, definitions, *, context_signature=None,
     print("Classifier import: reading and validating weights", flush=True)
     data, state = ModelLibrary.load(source)
     print("Classifier import: checking pipeline compatibility", flush=True)
-    if data['version'] == 1:
-        raise ValueError('Legacy model packages use the previous processing pipeline; retrain with the new pipeline')
     model_id, revision = data.get('model_id'), data.get('revision')
     if working_name is not None:
         from dataclasses import replace
@@ -264,26 +255,18 @@ def published_library_root():
     return root / STORAGE_DIRECTORY / 'models'
 
 
-def published_models(root, context_signature, pipeline_definition, factory, *, bundled=None):
-    """Discover shareable packages, not editable SQLite classifier definitions.
-
-    Called by a background worker. Reading metadata does not load model weights.
-    Legacy packages are displayed as incompatible with the new processing.
-    """
+def published_models(root, context_signature):
+    """Discover current packages in a background worker without loading weights."""
     root = Path(root)
     paths = []
     if root.exists():
         paths.extend(path for path in root.iterdir() if not path.name.startswith('.')
-                     and (path.is_dir() or path.suffix.lower() == EXTENSION))
-    bundled = resource_path('assets/models/lion') if bundled is None else Path(bundled)
-    if bundled.is_dir():
-        paths.append(bundled)
+                     and path.suffix.lower() == EXTENSION and path.is_file())
     entries = []
     for path in paths:
         try:
             data = ModelLibrary.read_metadata(path)
-            matches = bool(data['version'] != 1 and context_signature
-                           and signature_key(data['pipeline']) == context_signature)
+            matches = bool(context_signature and signature_key(data['pipeline']) == context_signature)
             entries.append(PublishedModel(path, data['name'], matches, data.get('revision', '')))
         except (OSError, ValueError, TypeError, KeyError, BadZipFile) as exc:
             print(f'Skipping invalid model library entry {path}: {exc}', flush=True)

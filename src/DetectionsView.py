@@ -243,6 +243,10 @@ class DetectionsView(QWidget):
         self.details_toggle.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         header.addWidget(self.details_toggle)
         layout.addLayout(header)
+        self.scan_blocker_label = QLabel()
+        self.scan_blocker_label.setWordWrap(True)
+        self.scan_blocker_label.hide()
+        layout.addWidget(self.scan_blocker_label)
         self._scan_clock = StageClock()
         self.scan_progress_bar = QProgressBar()
         self.scan_progress_bar.setObjectName("detections_scan_progress")
@@ -508,6 +512,12 @@ class DetectionsView(QWidget):
         self.set_filters_enabled(False)
         self.set_grouping_available(False)
         self.set_selection_state(0, available=False)
+
+    def set_scan_availability(self, blocker):
+        self.generate_button.setEnabled(blocker is None)
+        self.generate_button.setToolTip(blocker or "Scan saved embeddings with this classifier")
+        self.scan_blocker_label.setText(blocker or '')
+        self.scan_blocker_label.setVisible(blocker is not None)
 
     def _start_scan(self):
         self.generate_requested.emit(self.scan_threshold.value())

@@ -46,11 +46,8 @@ class NewClassifierDialog(ActiveLearningSettingsDialog):
         model_layout.addWidget(self.model_list)
         file_row = QHBoxLayout()
         open_package = QPushButton('Open model package…')
-        open_package.clicked.connect(lambda: self._choose_external(False))
-        open_legacy = QPushButton('Open legacy model folder…')
-        open_legacy.clicked.connect(lambda: self._choose_external(True))
+        open_package.clicked.connect(self._choose_external)
         file_row.addWidget(open_package)
-        file_row.addWidget(open_legacy)
         model_layout.addLayout(file_row)
         self.model_status = QLabel()
         self.model_status.setTextFormat(Qt.TextFormat.PlainText)
@@ -74,11 +71,8 @@ class NewClassifierDialog(ActiveLearningSettingsDialog):
         self._external_source = None
         self._update_creation()
 
-    def _choose_external(self, folder):
-        if folder:
-            path = QFileDialog.getExistingDirectory(self, 'Choose legacy model folder')
-        else:
-            path, _ = QFileDialog.getOpenFileName(self, 'Choose model package', '', FILTER)
+    def _choose_external(self):
+        path, _ = QFileDialog.getOpenFileName(self, 'Choose model package', '', FILTER)
         if path:
             self.model_list.setCurrentRow(-1)
             self._external_source = Path(path)

@@ -239,9 +239,10 @@ class DetectionsController(QObject):
         self._model_state = "error"
         self._show_provenance()
 
-    def _scan_definition(self):
-        return next((item for item in self._available_classifiers
-                     if item.classifier_id == self.model.classifier_id), None)
+    def _scan_definition(self, classifier_id):
+        # Read the same committed definitions for both readiness and execution.
+        return next((item for item in self.active_learning_model.classifier_definitions
+                     if item.classifier_id == classifier_id), None)
 
     def _scan_blocker(self):
         return self.scan_blocker_for(self.model.classifier_id)
@@ -249,8 +250,7 @@ class DetectionsController(QObject):
     def scan_blocker_for(self, classifier_id):
         """Check an explicit classifier without changing the selected results."""
         active = self.active_learning_model
-        definition = next((item for item in active.classifier_definitions
-                           if item.classifier_id == classifier_id), None)
+        definition = self._scan_definition(classifier_id)
         if self.model.scanning or self._exporting or self._verifying:
             return "Wait for the current operation to finish."
         if active.library_operation_running:
@@ -259,17 +259,19 @@ class DetectionsController(QObject):
             return "Wait for classifier preparation or training to finish."
         if definition is None:
             return "Select a classifier."
-        if (definition.weights_stale or
-                not self.classifier_store.cached_model_revision(definition.classifier_id)):
-            return "Train this classifier before scanning."
+        if definition.weights_stale:
+            if not definition.positive_count:
+                return "Find and confirm a target in Active Learning, then train before scanning."
+            return "Training labels have changed. Retrain in Active Learning before scanning."
+        if not self.classifier_store.cached_model_revision(definition.classifier_id):
+            return "Train this classifier in Active Learning before scanning."
         if self.scan_corpus_job is not None and self.scan_compatible is not None and self.scan_compatible(definition):
             return None
         return "Prepare recordings with the classifier's required embedding pipeline."
 
     def _update_scan_enabled(self):
         blocker = self._scan_blocker()
-        self.view.generate_button.setEnabled(blocker is None)
-        self.view.generate_button.setToolTip(blocker or "Scan saved embeddings with this classifier")
+        self.view.set_scan_availability(blocker)
         self.view.scan_threshold.setEnabled(not self.model.scanning)
         self.view.cancel_button.setVisible(bool(self.model.scanning))
         self.view.cancel_button.setEnabled(
@@ -293,7 +295,8 @@ class DetectionsController(QObject):
 
     @Slot(str)
     def select_classifier(self, classifier_id):
-        if classifier_id == self.model.classifier_id:
+        if (classifier_id or None) == self.model.classifier_id:
+            self._update_scan_enabled()
             return
         self.model.classifier_id = classifier_id or None
         self.view.set_classifiers(self._classifier_choices, self.model.classifier_id)
@@ -954,7 +957,7 @@ class DetectionsController(QObject):
                 self.view.show_status(blocker)
             self._update_scan_enabled()
             return
-        definition = self._scan_definition()
+        definition = self._scan_definition(self.model.classifier_id)
         classifier_id = definition.classifier_id
         parameters = definition.classifier_parameters
         try:

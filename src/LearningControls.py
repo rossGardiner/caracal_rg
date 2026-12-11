@@ -1,5 +1,5 @@
 """One shared action strip above the learning dashboard."""
-from PySide6.QtWidgets import QGroupBox, QHBoxLayout, QPushButton, QVBoxLayout
+from PySide6.QtWidgets import QGroupBox, QHBoxLayout, QLabel, QPushButton, QVBoxLayout
 from src.LearningActions import recommended_action
 
 
@@ -22,6 +22,10 @@ class LearningControls(QGroupBox):
         for button in (self.train_button, self.find_button, self.review_button, self.scan_button):
             row.addWidget(button, 1)
         layout.addLayout(row)
+        self.guidance = QLabel()
+        self.guidance.setWordWrap(True)
+        self.guidance.hide()
+        layout.addWidget(self.guidance)
         self._last_render = None
         self.setStyleSheet('QPushButton[recommended="true"] { background: #246c65; color: white; font-weight: 600; }')
 
@@ -34,12 +38,28 @@ class LearningControls(QGroupBox):
         self.find_button.setEnabled(state.find)
         self.review_button.setEnabled(state.review)
         self.train_button.setText('Retrain && find examples' if fitted else 'Train && find examples')
-        self.find_button.setText('Find more examples')
+        self.find_button.setText('Find examples' if state.needs_target else 'Find more examples')
+        self.train_button.setToolTip(state.train_reason or 'Train using current labels, then select a new review batch.')
+        self.find_button.setToolTip(state.find_reason or 'Select a review batch with existing weights (no training).')
         self.review_button.setText(f'Review ({state.remaining:,} left)' if state.remaining else
                                    'Revisit review' if state.review else 'Review sounds')
         self.scan_button.setEnabled(can_navigate)
-        self.scan_button.setToolTip('Open detections and configure a scan. ' +
-                                   (state.scan_reason if not state.scan else 'Classifier ready to scan.'))
+        self.scan_button.setText('Go to detections →' if state.scan else 'Browse detections →')
+        self.scan_button.setToolTip('Open detections and configure a scan.' if state.scan else
+                                   'Browse saved detections. ' + state.scan_reason)
+        message = ''
+        if state.find and state.needs_target:
+            message = ('Review the suggested sounds.' if state.review and state.remaining else
+                       'Find and review examples.')
+            message += ' Mark at least one sound as a target to enable training.'
+            if state.scan:
+                message += ' You can also scan now with the starting model.'
+        elif state.train and stale:
+            message = 'Labels have changed. Retrain before starting a new scan.'
+        elif can_navigate and not state.scan:
+            message = state.scan_reason
+        self.guidance.setText(message)
+        self.guidance.setVisible(bool(message))
         action = recommended_action(state, stale=stale, fitted=fitted, can_navigate=can_navigate)
         recommended = {'review': self.review_button, 'train': self.train_button,
                        'scan': self.scan_button, 'find': self.find_button}.get(action)
