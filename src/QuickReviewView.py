@@ -59,7 +59,9 @@ class QuickReviewView(QWidget):
         self.volume_slider.setToolTip("Adjust playback volume while listening; automatic levelling is always on")
         self.volume_slider.valueChanged.connect(self._volume_changed)
 
-        self.play_button = QPushButton("▶ Play  [Space]")
+        self.play_button = QPushButton("Play / Pause  [Space]")
+        self.playback_status = QLabel("Not playing")
+        self.playback_status.setMinimumWidth(self.playback_status.sizeHint().width())
         self.positive_button = QPushButton("✓ Target  [P]")
         self.negative_button = QPushButton("✗ Other  [N]")
         self.skip_button = QPushButton("Skip  [S]")
@@ -117,11 +119,12 @@ class QuickReviewView(QWidget):
         layout.addWidget(self.playback_time)
         layout.addWidget(self.status_label)
         volume_row = QHBoxLayout()
+        volume_row.addWidget(self.playback_status)
         volume_row.addWidget(self.volume_label)
         volume_row.addWidget(self.volume_slider, 1)
         layout.addLayout(volume_row)
         layout.addLayout(action_row)
-        self.finish_button = QPushButton("Finish learning")
+        self.finish_button = QPushButton("Close review")
         self.finish_button.clicked.connect(self.finish_requested.emit)
         layout.addWidget(self.finish_button)
         self.finish_button.hide()
@@ -180,10 +183,7 @@ class QuickReviewView(QWidget):
         )
         self.playback_time.setVisible(can_play)
         self._set_playback_frame(0)
-        self.status_label.setText(
-            f"{chunk.start_s:.2f}–{chunk.end_s:.2f} s · "
-            f"{chunk.audio_buffer.sample_rate:,} Hz · Space to play/pause · Click or drag to seek"
-        )
+        self._show_chunk_status(chunk)
         if not can_play:
             self.status_label.setText(f"Cannot play audio: {chunk.playback_error}")
         self.play_button.setEnabled(can_play)
@@ -191,6 +191,12 @@ class QuickReviewView(QWidget):
         self.negative_button.setEnabled(not self._detection_mode)
         self.skip_button.setEnabled(not self._detection_mode)
         self._set_shortcut_enabled(can_play=can_play, can_label=True, can_skip=True)
+
+    def _show_chunk_status(self, chunk):
+        self.status_label.setText(
+            f"{chunk.start_s:.2f}–{chunk.end_s:.2f} s · "
+            f"{chunk.audio_buffer.sample_rate:,} Hz · Space to play/pause · Click or drag to seek"
+        )
 
     def set_back_enabled(self, enabled: bool):
         """Allow Back from the end-of-queue state, even with no audio loaded."""
@@ -280,7 +286,7 @@ class QuickReviewView(QWidget):
         )
         sink.start(buffer)
         self._playback_timer.start()
-        self.play_button.setText("Ⅱ Pause  [Space]")
+        self.playback_status.setText("Playing")
         if chunk.playback_peak_limited:
             self.status_label.setText("Playing · listening gain reduced to prevent clipping")
 
@@ -301,6 +307,7 @@ class QuickReviewView(QWidget):
             self.status_label.setText("Audio playback failed")
 
     def _release_audio(self):
+        was_playing = self._audio_sink is not None
         self._playback_timer.stop()
         if self._audio_sink is not None:
             sink = self._audio_sink
@@ -312,7 +319,9 @@ class QuickReviewView(QWidget):
             self._audio_buffer = None
             buffer.close()
             buffer.deleteLater()
-        self.play_button.setText("▶ Play  [Space]")
+        self.playback_status.setText("Not playing")
+        if was_playing and self._audio_chunk is not None:
+            self._show_chunk_status(self._audio_chunk)
 
     def stop_audio(self):
         """Stop and reset when switching candidate, mode or project."""

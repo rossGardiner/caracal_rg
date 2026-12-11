@@ -195,7 +195,6 @@ class ProjectWorkspace(QWidget):
         self._transfer_progress = None
         self._coverage_progress = None
         self._previous_run_status = None
-        self._stop_and_train = False
         self._graph_definition = None
         self._training_prepare_clock = StageClock()
         self._training_round_clock = StageClock()
@@ -217,14 +216,23 @@ class ProjectWorkspace(QWidget):
         sidebar_heading.setStyleSheet("font-weight: 600;")
         step_bar.addWidget(sidebar_heading)
         self.step_buttons = []
+        self.step_statuses = []
         for step, name in enumerate(Text.STEP_NAMES):
             button = QPushButton(f"{step + 1}. {name}")
             button.setObjectName(f"guided_step_{step}")
             button.setProperty("guidedStep", True)
             button.setCheckable(True)
             button.clicked.connect(lambda checked=False, index=step: self.go_to(index))
-            step_bar.addWidget(button)
+            row = QHBoxLayout()
+            row.setSpacing(4)
+            status = QLabel()
+            status.setFixedWidth(18)
+            status.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            row.addWidget(button, 1)
+            row.addWidget(status)
+            step_bar.addLayout(row)
             self.step_buttons.append(button)
+            self.step_statuses.append(status)
         step_bar.addStretch()
         step_bar.addWidget(QLabel(Text.AUDIO_PREPARED))
         self.sidebar_coverage = _value()
@@ -255,7 +263,7 @@ class ProjectWorkspace(QWidget):
 
         navigation = QHBoxLayout()
         self.back_button = _button(Text.BACK, lambda: self.go_to(self.pages.currentIndex() - 1))
-        self.next_button = _button(Text.CONTINUE_PREPARATION, self._advance)
+        self.next_button = _button(Text.NEXT, self._advance)
         self.next_button.setObjectName("guided_next")
         navigation.addWidget(self.back_button)
         navigation.addStretch()
@@ -429,7 +437,7 @@ class ProjectWorkspace(QWidget):
         form.addRow(Text.ETA, self.embedding_eta)
         layout.addWidget(statistics)
         controls = QHBoxLayout()
-        self.embedding_start = _button(Text.START_PROCESSING, self._start_embeddings)
+        self.embedding_start = _button(Text.PREPARE_RECORDINGS, self._start_embeddings)
         self.embedding_stop = _button(Text.STOP_PROCESSING, self.pipeline.stop)
         controls.addWidget(self.embedding_start)
         controls.addWidget(self.embedding_stop)
@@ -788,11 +796,6 @@ class ProjectWorkspace(QWidget):
             self.recording_context_changed.emit(self.recording_context)
         else:
             self._coverage_error = str(result)
-        if self._stop_and_train:
-            self._stop_and_train = False
-            if (self._coverage is not None and self._coverage.chunks
-                    and self.pipeline.model.status is not PipelineRunStatus.FAILED):
-                self.go_to(2)
         self.refresh()
         print(f"Preparation UI: snapshot applied in {perf_counter() - started:.3f}s", flush=True)
 
@@ -805,21 +808,16 @@ class ProjectWorkspace(QWidget):
         committed = self._setup_committed()
         run = self.pipeline.model
         busy = run.status in _ACTIVE_RUN
-        guided_run = run.selected_pipeline == PipelineController.GUIDED_PIPELINE_NAME
         coverage = self._coverage_now()
         has_audio = coverage is not None and coverage.chunks > 0
         self.step_progress.setText(Text.STEP_PROGRESS.format(current=index + 1, total=self.pages.count()))
         learning = self._learning is not None or self._analysis_busy()
         self.back_button.setEnabled(index > 0 and not busy and not learning)
-        self.next_button.setText(Text.CONTINUE_PREPARATION if index == 0 else
-                                 (Text.STOP_AND_TRAIN if busy else Text.CONTINUE_TRAINING)
-                                 if index == 1 else "Next →")
         self.next_button.setVisible(index < 2)
         if index == 0:
             enabled = not busy and self._setup_ready() and (committed or self._can_configure())
         elif index == 1:
-            enabled = committed and has_audio and (not busy or (guided_run and run.status in {
-                PipelineRunStatus.RUNNING, PipelineRunStatus.PAUSED}))
+            enabled = committed and has_audio and not busy and not self._coverage_pending
         else:
             enabled = committed and has_audio and not busy
         self.next_button.setEnabled(enabled and not learning)
@@ -829,14 +827,13 @@ class ProjectWorkspace(QWidget):
             button.setChecked(step == index)
 
     def _advance(self):
+        if not self.next_button.isEnabled() or self.pipeline.model.status in _ACTIVE_RUN:
+            return
         self._restore_step = None
         index = self.pages.currentIndex()
         if index == 0:
             if self._save_setup():
                 self.go_to(1)
-        elif index == 1 and self.pipeline.model.status in _ACTIVE_RUN:
-            self._stop_and_train = True
-            self.pipeline.stop()
         else:
             self.go_to(index + 1)
 
@@ -986,7 +983,6 @@ class ProjectWorkspace(QWidget):
             return
         if self._analysis_busy() or self.pipeline.model.status in _ACTIVE_RUN:
             return
-        self._stop_and_train = False
         self.pipeline.select_pipeline(name)
         self.embedding_graph.begin()
         self.pipeline.start(incremental=True)
@@ -1303,11 +1299,8 @@ class ProjectWorkspace(QWidget):
             location = next((stage.parameters.get('cache_directory', 'cache/embeddings')
                              for stage in guided.stages if stage.stage_type == 'embedding_cache_loader'), '')
             self.embedding_database_button.setToolTip('Default embedding database' if location == 'cache/embeddings' else location)
-        self.embedding_start.setText(Text.RESUME_PROCESSING if has_audio else Text.START_PROCESSING)
-        self.embedding_start.setVisible(not busy and not complete)
-        self.embedding_stop.setVisible(busy and guided_run)
-        self.embedding_stop.setEnabled(run.status in {PipelineRunStatus.STARTING,
-                                                      PipelineRunStatus.RUNNING, PipelineRunStatus.PAUSED})
+        self.embedding_stop.setEnabled(guided_run and run.status in {
+            PipelineRunStatus.STARTING, PipelineRunStatus.RUNNING, PipelineRunStatus.PAUSED})
         error = self._coverage_error or (run.error if guided_run else None)
         preflight = None
         if self._embedding_transfer is not None:
@@ -1395,14 +1388,11 @@ class ProjectWorkspace(QWidget):
         learning = self._learning is not None
         self.new_classifier_button.setEnabled(available and self.recording_context is not None)
         self.classifier_name.setText(selected.name if selected is not None else 'No classifier selected')
-        self.resume_classifier_button.setVisible(any(item.classifier_id != active.selected_classifier_id
-                                                     for item in active.classifier_definitions))
-        self.resume_classifier_button.setEnabled(self._library_idle())
-        self.publish_classifier_button.setVisible(selected is not None)
+        self.resume_classifier_button.setEnabled(self._library_idle() and any(
+            item.classifier_id != active.selected_classifier_id for item in active.classifier_definitions))
         self.publish_classifier_button.setEnabled(bool(fitted and selected.pipeline_signature and self._library_idle()))
         self.learning_controls.setVisible(selected is not None)
         self.learning_dashboard.setVisible(selected is not None)
-        self.classifier_settings_button.setVisible(selected is not None)
         has_seed = selected is not None and (selected.positive_count > 0 or saved)
         self.learning_controls.render(actions, stale=bool(selected and selected.weights_stale),
                                       fitted=bool(saved), can_navigate=available)
@@ -1474,7 +1464,6 @@ class ProjectWorkspace(QWidget):
             "",  # Classifier and detection readiness will be addressed in later phases.
             "",
         )
-        for index, button in enumerate(self.step_buttons):
-            text = f"{index + 1}. {Text.STEP_NAMES[index]}  {statuses[index]}".rstrip()
-            if button.text() != text:
-                button.setText(text)
+        for label, status in zip(self.step_statuses, statuses):
+            label.setText(status)
+            label.setToolTip({"✓": "Complete", "◐": "Partially prepared"}.get(status, ""))

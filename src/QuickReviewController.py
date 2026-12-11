@@ -55,7 +55,6 @@ class QuickReviewController(QObject):
         if model.review_index != index:
             self.active_learning.move_review(index)
         self.view.set_detection_mode(False)
-        self.view.finish_button.setText("Close review")
         self.view.finish_button.show()
         self._show_window()
 

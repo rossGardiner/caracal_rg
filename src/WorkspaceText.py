@@ -4,6 +4,7 @@
 WORKFLOW = "Analysis workflow"
 STEP_NAMES = ("Select recordings", "Prepare recordings", "Active learning", "Find detections")
 BACK = "Back"
+NEXT = "Next"
 STEP_PROGRESS = "Step {current} of {total}"
 
 # Batch B — recording selection. Preserve the customer's wording with standard sentence capitalisation.
@@ -23,7 +24,6 @@ MODEL_READY = "Model ready"
 MODEL_MISSING = "The model could not be found."
 ADVANCED_SETTINGS = "Advanced settings"
 EMBEDDING_MODEL = "Embedding model"
-CONTINUE_PREPARATION = "Continue to preparation"
 ORIGINALS = "Your original recordings on disk will not be modified by this application."
 
 # Batch C — incremental preparation (approved as a batch).
@@ -36,11 +36,8 @@ RESUMABLE = "Processing can be stopped and resumed at any time."
 TOTAL_AUDIO = "Total audio"
 PREPARED_AUDIO = "Prepared audio"
 REMAINING_AUDIO = "Remaining audio"
-START_PROCESSING = "Start processing"
+PREPARE_RECORDINGS = "Prepare recordings"
 STOP_PROCESSING = "Stop processing"
-RESUME_PROCESSING = "Resume processing"
-CONTINUE_TRAINING = "Continue to training"
-STOP_AND_TRAIN = "Stop and continue to training"
 CHECKING_EMBEDDINGS = "Checking existing embeddings…"
 STARTING_PROCESSING = "Starting processing…"
 PROCESSING = "Processing recordings…"
