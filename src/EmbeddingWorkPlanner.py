@@ -31,7 +31,7 @@ def cached_indices(cache, recording_id, pipeline_hash, embedding_name, index_rea
 def canonical_links(pipeline):
     # Deliberately fail closed for edited/reordered pipelines: skipping stages
     # is safe only for this exact, known graph.
-    from src.CaracalStreamer import CaracalStreamer
+    from src.GenericAudioSource import GenericAudioSource
     from src.AudioBufferLoader import AudioBufferLoader
     from src.HighPassFilter import HighPassFilter
     from src.SpeedometerLink import SpeedometerLink
@@ -39,10 +39,17 @@ def canonical_links(pipeline):
     from src.EmbeddingCacheLoader import EmbeddingCacheLoader
     from src.EmbeddingsCreator import EmbeddingsCreator
     from src.EmbeddingCacheSaver import EmbeddingCacheSaver
-    expected = (CaracalStreamer, AudioBufferLoader, HighPassFilter, SpeedometerLink,
+    expected = (AudioBufferLoader, HighPassFilter, SpeedometerLink,
                 Resampler, EmbeddingCacheLoader, EmbeddingsCreator, EmbeddingCacheSaver)
     links = pipeline.links
-    if tuple(type(link) for link in links) != expected:
+    # Import the specialised source only for CARACAL projects.
+    if not links:
+        raise ValueError('Empty embedding pipeline')
+    source_type = GenericAudioSource
+    if type(links[0]) is not GenericAudioSource:
+        from src.CaracalStreamer import CaracalStreamer
+        source_type = CaracalStreamer
+    if type(links[0]) is not source_type or tuple(type(link) for link in links[1:]) != expected:
         raise ValueError('Incremental processing requires the canonical embedding pipeline')
     if links[5].cache.path != links[7].cache.path:
         raise ValueError('Incremental processing requires matching cache locations')

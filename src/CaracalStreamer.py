@@ -87,7 +87,7 @@ class CaracalStreamer(PipelineLink, AudioPacketSource):
 
         return syslogs, missing
 
-    def register_syslog_files(self) -> None:
+    def register_syslog_files(self, *, allow_empty=False) -> None:
         """Register available sessions; warn when recording folders lack logs."""
         self.syslog_files, self.missing_syslogs = self.discover_syslogs(
             self.rootpath
@@ -97,7 +97,7 @@ class CaracalStreamer(PipelineLink, AudioPacketSource):
                 "WARNING: CARACAL folders without syslog.txt will be skipped: "
                 + ", ".join(self.missing_syslogs)
             )
-        if not self.syslog_files:
+        if not self.syslog_files and not allow_empty:
             raise ValueError(
                 f"No syslog.txt found in {self.rootpath} or its immediate "
                 "session subdirectories."
@@ -108,6 +108,10 @@ class CaracalStreamer(PipelineLink, AudioPacketSource):
         """Return recording metadata, parsing only new or changed logs."""
         if not self._discovered or refresh:
             self.register_syslog_files()
+        return self.read_discovered_packets(progress_callback, refresh=refresh)
+
+    def read_discovered_packets(self, progress_callback=None, *, refresh=False):
+        """Read the already-discovered syslogs, including an empty inventory."""
         if self._inventory_cache is not None:
             return self._inventory_cache.get(
                 self.syslog_files, self._parse_syslog, progress_callback, refresh=refresh,

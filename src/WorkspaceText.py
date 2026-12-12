@@ -9,7 +9,7 @@ STEP_PROGRESS = "Step {current} of {total}"
 
 # Batch B — recording selection. Preserve the customer's wording with standard sentence capitalisation.
 SETUP_HEADING = "Select recordings"
-SETUP_INTRO = "Select the folder containing the recordings you wish to analyse."
+SETUP_INTRO = "Select and inspect the recordings you wish to analyse."
 RECORDING_FOLDER = "Recording folder"
 FOLDER_PLACEHOLDER = "Select a folder…"
 BROWSE = "Browse…"

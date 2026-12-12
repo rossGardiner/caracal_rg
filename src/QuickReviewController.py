@@ -69,6 +69,10 @@ class QuickReviewController(QObject):
         self.show_detection(space, ref)
         self.view.setWindowTitle("Training example audio")
 
+    def show_recording_preview(self, space, ref):
+        self.show_detection(space, ref)
+        self.view.setWindowTitle("Recording preview")
+
     def _show_window(self):
         self.view.show()
         self.view.raise_()

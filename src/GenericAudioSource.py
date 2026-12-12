@@ -47,7 +47,7 @@ class GenericAudioSource(PipelineLink, AudioPacketSource):
             raise ValueError(f'No supported audio files found in {root}')
         return root, files
 
-    def get_audio_packets(self, progress_callback=None):
+    def get_audio_packets(self, progress_callback=None, *, refresh=False):
         root, files = self._files()
         packets = []
         seen = set()

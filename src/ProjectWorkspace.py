@@ -1,13 +1,14 @@
 """Caracal project workflow: preparation, learning and detections."""
 
 from pathlib import Path
+from copy import deepcopy
 from functools import partial
 from time import perf_counter
 from threading import Event
 
 from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, QTimer, Signal, Slot
 from PySide6.QtWidgets import (
-    QFileDialog, QFormLayout,
+    QFileDialog, QFormLayout, QComboBox,
     QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QMenu, QInputDialog, QDialog,
     QProgressBar, QPushButton, QScrollArea, QStackedWidget, QVBoxLayout, QWidget,
 )
@@ -17,6 +18,9 @@ from src.PipelineDefinitions import DEFAULT_MODEL_PATH
 from src import WorkspaceText as Text
 from src.WorkspaceStyle import WORKSPACE_STYLE
 from src.RecordingSetup import SetupCheck, check_setup
+from src.RecordingInspector import RecordingInspector
+from src.RecordingInspection import InventoryInspection, inspect_packets
+from src.EmbeddingCorpus import EmbeddingRef
 from src.PipelineRunModel import PipelineRunStatus
 from src.ActiveLearningModel import ActiveLearningStatus
 from src.EmbeddingWorkPlanner import Coverage, canonical_links, inventory, discover_packets
@@ -43,32 +47,49 @@ class _SetupSignals(QObject):
 
 
 class _SetupWorker(QRunnable):
-    def __init__(self, generation, root, model):
+    def __init__(self, generation, root, model, source_kind, *, cache, recursive=False, refresh=False):
         super().__init__()
         self.generation = generation
         self.root = root
         self.model = model
+        self.source_kind = source_kind
+        self.cache = cache
+        self.recursive = recursive
+        self.refresh = refresh
+        self.cancelled = Event()
         self.signals = _SetupSignals()
+
+    def _check(self):
+        if self.cancelled.is_set():
+            raise InterruptedError('Recording discovery superseded')
 
     def run(self):
         try:
-            result = check_setup(self.root, self.model)
+            reporter = PreparationReporter(lambda state: self.signals.progress.emit(self.generation, state))
+            reporter.update('Discovering recordings')
+            result = check_setup(self.root, self.model, source_kind=self.source_kind,
+                                 recursive=self.recursive, inventory_cache=self.cache,
+                                 reporter=reporter, check=self._check, refresh=self.refresh)
+        except InterruptedError:
+            result = SetupCheck(self.root, self.model, source_kind=self.source_kind)
         except Exception:
             # Ensure the UI does not remain stuck checking after an unexpected
             # discovery failure. Log technical details outside the main GUI.
             import traceback
             traceback.print_exc()
-            result = SetupCheck(self.root, self.model)
+            result = SetupCheck(self.root, self.model, source_kind=self.source_kind,
+                                error="Could not discover recordings; see terminal for details.")
         self.signals.finished.emit(self.generation, result)
 
 
 class _CoverageWorker(QRunnable):
-    def __init__(self, generation, factory, definition, *, refresh_inventory=False):
+    def __init__(self, generation, factory, definition, *, refresh_inventory=False, packets=None):
         super().__init__()
         self.generation = generation
         self.factory = factory
         self.definition = definition
         self.refresh_inventory = refresh_inventory
+        self.packets = packets
         self.signals = _SetupSignals()
         self.cancelled = Event()
 
@@ -86,7 +107,8 @@ class _CoverageWorker(QRunnable):
             links = canonical_links(pipeline)
             print(f"Preparation metadata graph: {perf_counter() - started:.3f}s", flush=True)
             started = perf_counter()
-            packets = discover_packets(links[0], self._check, reporter, refresh=self.refresh_inventory)
+            packets = (deepcopy(self.packets) if self.packets is not None
+                       else discover_packets(links[0], self._check, reporter, refresh=self.refresh_inventory))
             self._check()
             print(f"Preparation recording inventory: {perf_counter() - started:.3f}s "
                   f"({len(packets)} recordings)", flush=True)
@@ -96,7 +118,7 @@ class _CoverageWorker(QRunnable):
             reporter.update('Loading recording context')
             context = RecordingContext.from_pipeline(links[1], links[6], packets,
                 signature=signature_key(links[6].processing_signature))
-            result = (result, context)
+            result = (result, context, inspect_packets(packets, identified=True, check=self._check))
             print(f"Preparation embedding coverage: {perf_counter() - started:.3f}s", flush=True)
         except Exception:
             import traceback
@@ -161,9 +183,10 @@ class ProjectWorkspace(QWidget):
     """Single project workspace with four navigable workflow steps."""
 
     recording_context_changed = Signal(object)
+    pipeline_settings_requested = Signal()
 
     def __init__(self, *, pipeline, active_learning, detections,
-                 detections_view, quick_review, review_view=None, preview_audio=None, parent=None):
+                 detections_view, quick_review, review_view=None, preview_audio=None, preview_recording=None, parent=None):
         super().__init__(parent)
         self.setObjectName("guided_mode")
         self.pipeline = pipeline
@@ -173,6 +196,7 @@ class ProjectWorkspace(QWidget):
         self._quick_review = quick_review
         self._review_view = review_view
         self._preview_audio = preview_audio
+        self._preview_recording = preview_recording
         self._learning = None
         self._learning_message = ''
         self._last_definition = None
@@ -182,6 +206,9 @@ class ProjectWorkspace(QWidget):
         self._setup_result = None
         self._setup_worker = None
         self._setup_pending = False
+        self._setup_refresh_requested = False
+        self._setup_progress = None
+        self._inventory_packets = None
         self._coverage = None
         self.recording_context = None
         self._refresh_inventory_requested = False
@@ -276,6 +303,7 @@ class ProjectWorkspace(QWidget):
         self._setup_timer.setSingleShot(True)
         self._setup_timer.setInterval(300)
         self._setup_timer.timeout.connect(self._start_setup_check)
+        self.source_kind.currentIndexChanged.connect(self._source_changed)
         self.data_path.textChanged.connect(self._queue_setup_check)
         self.model_path.textChanged.connect(self._queue_setup_check)
 
@@ -316,6 +344,8 @@ class ProjectWorkspace(QWidget):
             self._setup_pending = False
             self.setup_activity.hide()
             self._setup_generation += 1
+            if self._setup_worker is not None:
+                self._setup_worker.cancelled.set()
             if self._embedding_transfer is not None:
                 self._embedding_transfer.cancelled.set()
             self._worker_pool.clear()
@@ -366,15 +396,24 @@ class ProjectWorkspace(QWidget):
     def _setup_page(self):
         page, layout = self._page(Text.SETUP_HEADING, Text.SETUP_INTRO)
         form = QFormLayout()
+        self.source_kind = QComboBox()
+        self.source_kind.addItem('CARACAL data', 'caracal_streamer')
+        self.source_kind.addItem('Generic audio', 'generic_audio_source')
+        form.addRow('Source type', self.source_kind)
         self.data_path = QLineEdit()
         self.data_path.setObjectName("guided_data_path")
-        self.data_path.setPlaceholderText(Text.FOLDER_PLACEHOLDER)
+        self.data_path.setPlaceholderText("Select a source…")
         data_row = QHBoxLayout()
         data_row.addWidget(self.data_path, 1)
-        data_row.addWidget(_button(Text.BROWSE, self._browse_data))
-        form.addRow(Text.RECORDING_FOLDER, data_row)
+        self.browse_folder_button = _button('Browse folder…', self._browse_data)
+        self.browse_file_button = _button('Browse file…', self._browse_audio_file)
+        self.setup_refresh_button = _button('Refresh', self._refresh_setup)
+        for button in (self.browse_folder_button, self.browse_file_button, self.setup_refresh_button):
+            data_row.addWidget(button)
+        form.addRow('Source path', data_row)
         layout.addLayout(form)
-        layout.addWidget(_explainer(Text.FOLDER_GUIDANCE, page))
+        self.source_guidance = _explainer(Text.FOLDER_GUIDANCE, page)
+        layout.addWidget(self.source_guidance)
 
         self.setup_status = _value(Text.NO_SELECTION)
         self.setup_status.setTextFormat(Qt.TextFormat.PlainText)
@@ -385,6 +424,14 @@ class ProjectWorkspace(QWidget):
         layout.addWidget(self.setup_activity)
         self.setup_model_status = _value("")
         layout.addWidget(self.setup_model_status)
+        self.recording_inspector = RecordingInspector(page)
+        self.recording_inspector.preview_requested.connect(self._listen_to_recording)
+        layout.addWidget(self.recording_inspector, 1)
+        actions = QHBoxLayout()
+        self.pipeline_settings_button = _button('Pipeline settings', lambda: self.pipeline_settings_requested.emit())
+        actions.addWidget(self.pipeline_settings_button)
+        actions.addStretch()
+        layout.addLayout(actions)
         layout.addWidget(_explainer(Text.ORIGINALS, page))
 
         self.advanced_settings = QGroupBox(Text.ADVANCED_SETTINGS)
@@ -564,21 +611,52 @@ class ProjectWorkspace(QWidget):
         return page
 
     def _setup_inputs(self):
-        return self.data_path.text().strip(), self.model_path.text().strip()
+        return self.data_path.text().strip(), self.model_path.text().strip(), self.source_kind.currentData()
 
     def _configured_inputs(self):
         definition = self.pipeline.pipeline_definitions.get(PipelineController.GUIDED_PIPELINE_NAME)
         if definition is None:
             return None
-        return tuple(next((stage.parameters.get(key) for stage in definition.stages
-                           if stage.stage_type == kind), None)
-                     for kind, key in (("caracal_streamer", "rootpath"),
-                                       ("embeddings_creator", "model_path")))
+        source = definition.stages[0]
+        key = 'rootpath' if source.stage_type == 'caracal_streamer' else 'path'
+        model = next((stage.parameters.get('model_path') for stage in definition.stages
+                      if stage.stage_type == 'embeddings_creator'), None)
+        return source.parameters.get(key), model, source.stage_type
+
+    def _source_changed(self, *_):
+        self._queue_setup_check()
+
+    def _refresh_setup(self):
+        if not self.data_path.text().strip() or not self._can_configure() or self._analysis_busy():
+            return
+        self._queue_setup_check(refresh=True)
+        self.refresh()
+
+    def _listen_to_recording(self, recording_id):
+        context = self.recording_context
+        if (self._preview_recording is not None and self._setup_committed() and context is not None
+                and recording_id in context.packets and not self.is_busy):
+            self._preview_recording(context.space, EmbeddingRef(recording_id, 0))
+
+    def _refresh_inspector_controls(self, busy):
+        idle = not busy and not self._analysis_busy() and self._learning is None
+        generic = self.source_kind.currentData() == 'generic_audio_source'
+        self.source_guidance.setText('Choose one audio file or a folder of audio files.' if generic else Text.FOLDER_GUIDANCE)
+        self.source_kind.setEnabled(idle)
+        self.data_path.setEnabled(idle)
+        self.model_path.setEnabled(idle)
+        self.browse_folder_button.setEnabled(idle)
+        self.browse_file_button.setEnabled(idle and generic)
+        self.setup_refresh_button.setEnabled(idle and bool(self.data_path.text().strip()) and not self._coverage_pending and self._setup_worker is None)
+        self.pipeline_settings_button.setEnabled(idle and self._setup_committed())
+        self.recording_inspector.set_preview_allowed(idle and self._setup_committed()
+                                                     and self.recording_context is not None
+                                                     and self._preview_recording is not None)
 
     def _setup_ready(self):
         result = self._setup_result
         return (result is not None and result.ready
-                and (result.root, result.model) == self._setup_inputs())
+                and (result.root, result.model, result.source_kind) == self._setup_inputs())
 
     def _setup_committed(self):
         return self._setup_ready() and self._configured_inputs() == self._setup_inputs()
@@ -586,17 +664,26 @@ class ProjectWorkspace(QWidget):
     def _can_configure(self):
         return self.pipeline.model.status not in _ACTIVE_RUN
 
-    def _queue_setup_check(self, *_args):
+    def _queue_setup_check(self, *_args, refresh=False):
         self._setup_generation += 1
+        if self._setup_worker is not None:
+            self._setup_worker.cancelled.set()
+        self._setup_refresh_requested = refresh
+        self._setup_progress = None
+        self._invalidate_coverage()
+        self._inventory_packets = None
+        self.recording_inspector.replace(InventoryInspection())
         self._setup_result = None
         self._setup_pending = True
-        root, _ = self._setup_inputs()
-        self.setup_status.setText(Text.CHECKING if root else Text.NO_SELECTION)
+        root, _, _ = self._setup_inputs()
+        self.setup_status.setText("Discovering recordings…" if root else Text.NO_SELECTION)
+        self.setup_activity.setRange(0, 0)
         self.setup_activity.setVisible(bool(root) and self._coverage_enabled)
         self.setup_model_status.clear()
         if self._coverage_enabled:
             self._setup_timer.start()
         self._refresh_navigation()
+        self._refresh_inspector_controls(self.pipeline.is_busy)
 
     def _start_setup_check(self):
         # At most one filesystem scan per view. A later edit replaces the
@@ -604,10 +691,28 @@ class ProjectWorkspace(QWidget):
         if not self._coverage_enabled or self._setup_worker is not None or not self._setup_pending:
             return
         self._setup_pending = False
-        worker = _SetupWorker(self._setup_generation, *self._setup_inputs())
+        source = self._last_definition.stages[0] if self._last_definition else None
+        recursive = bool(source and source.stage_type == 'generic_audio_source' and source.parameters.get('recursive'))
+        worker = _SetupWorker(self._setup_generation, *self._setup_inputs(),
+                              cache=self.pipeline.pipeline_factory.recording_inventory_cache,
+                              recursive=recursive, refresh=self._setup_refresh_requested)
+        worker.signals.progress.connect(self._setup_advanced, Qt.ConnectionType.QueuedConnection)
         worker.signals.finished.connect(self._finish_setup_check, Qt.ConnectionType.QueuedConnection)
         self._setup_worker = worker
         self._worker_pool.start(worker)
+
+    @Slot(int, object)
+    def _setup_advanced(self, generation, progress):
+        if generation != self._setup_generation or not self._coverage_enabled:
+            return
+        self._setup_progress = progress
+        self.setup_status.setText(progress.status)
+        self.schedule_progress_refresh()
+        if progress.total:
+            self.setup_activity.setRange(0, progress.total)
+            self.setup_activity.setValue(progress.completed)
+        else:
+            self.setup_activity.setRange(0, 0)
 
     @Slot(int, object)
     def _finish_setup_check(self, generation, result):
@@ -615,16 +720,21 @@ class ProjectWorkspace(QWidget):
         if not self._coverage_enabled:
             return
         if generation == self._setup_generation:
+            self._setup_progress = None
             self.setup_activity.hide()
             self._setup_result = result
-            if not result.root:
+            self._inventory_packets = result.packets if result.ready else None
+            self.recording_inspector.replace(result.inspection)
+            if result.error:
+                message = result.error
+            elif not result.root:
                 message = Text.NO_SELECTION
             elif not result.folder_accessible:
-                message = Text.INVALID_FOLDER
+                message = "The selected source could not be found or accessed."
             elif result.session_count:
-                message = Text.SESSIONS_FOUND.format(count=result.session_count)
+                message = f"{result.session_count:,} recordings discovered."
             else:
-                message = Text.NO_RECORDINGS
+                message = "No recordings were discovered in this source."
             if result.missing_count:
                 message += "\n" + Text.MISSING_SYSLOGS.format(count=result.missing_count)
             self.setup_status.setText(message)
@@ -633,6 +743,11 @@ class ProjectWorkspace(QWidget):
                 self.advanced_settings.setChecked(True)
             if not self._setup_committed() and self.pages.currentIndex() > 0:
                 self.pages.setCurrentIndex(0)
+            elif self._setup_committed() and self._setup_refresh_requested:
+                # The preflight has already refreshed the logs. Reuse its packets
+                # but resample audio fingerprints for an explicit refresh.
+                self._request_coverage(self.pipeline.pipeline_definitions[PipelineController.GUIDED_PIPELINE_NAME],
+                                       refresh_inventory=True)
         if self._setup_pending and not self._setup_timer.isActive():
             self._start_setup_check()
         self.refresh()
@@ -748,10 +863,7 @@ class ProjectWorkspace(QWidget):
         if (not self._setup_committed() or self._analysis_busy() or not self._can_configure()
                 or self._coverage_pending):
             return
-        self._request_coverage(
-            self.pipeline.pipeline_definitions[PipelineController.GUIDED_PIPELINE_NAME],
-            refresh_inventory=True)
-        self.refresh()
+        self._refresh_setup()
 
     def _request_coverage(self, definition, *, refresh_inventory=False):
         self._invalidate_coverage()
@@ -768,8 +880,10 @@ class ProjectWorkspace(QWidget):
             return
         worker = _CoverageWorker(self._coverage_generation, self.pipeline.pipeline_factory,
                                  self._coverage_definition.copy(),
-                                 refresh_inventory=self._refresh_inventory_requested)
+                                 refresh_inventory=self._refresh_inventory_requested,
+                                 packets=self._inventory_packets)
         self._refresh_inventory_requested = False
+        self._inventory_packets = None
         worker.signals.finished.connect(self._coverage_finished, Qt.ConnectionType.QueuedConnection)
         worker.signals.progress.connect(self._coverage_advanced, Qt.ConnectionType.QueuedConnection)
         self._coverage_worker = worker
@@ -794,7 +908,8 @@ class ProjectWorkspace(QWidget):
         started = perf_counter()
         print("Preparation UI: applying inventory snapshot", flush=True)
         if isinstance(result, tuple) and isinstance(result[0], Coverage):
-            self._coverage, self.recording_context = result
+            self._coverage, self.recording_context, inspection = result
+            self.recording_inspector.replace(inspection)
             self.recording_context_changed.emit(self.recording_context)
         else:
             self._coverage_error = str(result)
@@ -888,8 +1003,18 @@ class ProjectWorkspace(QWidget):
 
     def _browse_data(self):
         chosen = QFileDialog.getExistingDirectory(
-            self, "Select CARACAL recordings", self.data_path.text() or str(Path.home())
+            self, "Select recording folder", self.data_path.text() or str(Path.home())
         )
+        if chosen:
+            if chosen == self.data_path.text():
+                self._queue_setup_check()
+            else:
+                self.data_path.setText(chosen)
+            self.commit_setup()
+
+    def _browse_audio_file(self):
+        chosen, _ = QFileDialog.getOpenFileName(self, 'Select audio file', self.data_path.text(),
+                                               'Audio files (*.wav *.wave *.flac *.mp3 *.ogg *.opus *.aif *.aiff *.au *.caf);;All files (*)')
         if chosen:
             if chosen == self.data_path.text():
                 self._queue_setup_check()
@@ -915,7 +1040,8 @@ class ProjectWorkspace(QWidget):
         self._last_definition = definition.copy() if definition is not None else None
         self._invalidate_coverage()
         configured = self._configured_inputs()
-        root, model = configured if configured is not None else ("", DEFAULT_MODEL_PATH)
+        root, model, kind = configured if configured is not None else ("", DEFAULT_MODEL_PATH, "caracal_streamer")
+        self.source_kind.setCurrentIndex(max(0, self.source_kind.findData(kind)))
         self.data_path.setText(root or "")
         self.model_path.setText(model if model is not None else DEFAULT_MODEL_PATH)
         self._loaded_inputs = self._setup_inputs()
@@ -942,18 +1068,14 @@ class ProjectWorkspace(QWidget):
         if old != self._last_definition:
             # The pipeline editor is authoritative when it changes this definition.
             self._load_configuration()
-        root, model = self._setup_inputs()
+        root, model, kind = self._setup_inputs()
         configured = self._configured_inputs()
-        if configured == (root, model) or self._loaded_inputs == (root, model):
+        if configured == (root, model, kind) or self._loaded_inputs == (root, model, kind):
             return True  # No pending edit; preserve custom pipeline settings.
         if not self._can_configure() or self._analysis_busy():
             return False
         if old is not None:
-            old_root = next((stage.parameters.get("rootpath") for stage in old.stages
-                             if stage.stage_type == "caracal_streamer"), None)
-            old_model = next((stage.parameters.get("model_path") for stage in old.stages
-                              if stage.stage_type == "embeddings_creator"), None)
-            if old_root != root or old_model != model:
+            if configured != (root, model, kind):
                 bound = [item.name for item in self.active_learning.model.classifier_definitions
                          if item.embedding_space is not None
                          and item.pipeline_name == PipelineController.GUIDED_PIPELINE_NAME]
@@ -967,7 +1089,7 @@ class ProjectWorkspace(QWidget):
                 ) != QMessageBox.StandardButton.Yes:
                     return False
         try:
-            name = self.pipeline.configure_guided_pipeline(root, model)
+            name = self.pipeline.configure_guided_pipeline(root, model, source_kind=kind)
         except (OSError, RuntimeError, TypeError, ValueError) as exc:
             QMessageBox.warning(self, "Could not save setup", str(exc))
             self.setup_status.setText(str(exc))
@@ -1289,6 +1411,7 @@ class ProjectWorkspace(QWidget):
         has_audio = coverage is not None and coverage.chunks > 0
         complete = coverage is not None and coverage.complete
         self._refresh_navigation()
+        self._refresh_inspector_controls(busy)
         self.embedding_start.setEnabled(self._setup_committed() and not busy
                                         and not self._analysis_busy()
                                         and not self._coverage_pending and not complete)
@@ -1309,6 +1432,8 @@ class ProjectWorkspace(QWidget):
         preflight = None
         if self._embedding_transfer is not None:
             preflight = self._transfer_progress or PreparationProgress('Starting embedding transfer')
+        elif (self._setup_pending or self._setup_worker is not None) and self.data_path.text().strip():
+            preflight = self._setup_progress or PreparationProgress("Discovering recordings")
         elif self._coverage_pending:
             preflight = self._coverage_progress or PreparationProgress('Checking recording inventory')
         elif busy and guided_run and run.incremental and run.initial_coverage is None:
@@ -1327,6 +1452,22 @@ class ProjectWorkspace(QWidget):
         else:
             status = Text.REUSE_EMBEDDINGS if has_audio else Text.NO_EMBEDDINGS
         self.embedding_status.setText(status)
+        if self._setup_committed():
+            self.setup_activity.setVisible(preflight is not None)
+            if preflight is not None:
+                self.setup_status.setText(preflight.status)
+                if preflight.total:
+                    self.setup_activity.setRange(0, preflight.total)
+                    self.setup_activity.setValue(preflight.completed)
+                else:
+                    self.setup_activity.setRange(0, 0)
+            else:
+                message = f'{len(self.recording_inspector.model.snapshot.recordings):,} recordings discovered.'
+                if self._setup_result.missing_count:
+                    message += '\n' + Text.MISSING_SYSLOGS.format(count=self._setup_result.missing_count)
+                if self._coverage_error:
+                    message += '\nCould not check embeddings. See preparation for details.'
+                self.setup_status.setText(message)
         self.embedding_guidance.setText(Text.PARTIAL_COMPLETE if has_audio else Text.NO_EMBEDDINGS)
         self.embedding_guidance.setVisible(not complete and not busy)
         self.detection_coverage_warning.setVisible(not complete)

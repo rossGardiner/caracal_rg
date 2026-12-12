@@ -236,6 +236,7 @@ class ProjectSession(QObject):
             quick_review=self.review.show,
             review_view=self.review_view,
             preview_audio=self.review.show_training_example,
+            preview_recording=self.review.show_recording_preview,
             parent=self.window,
         )
 
@@ -248,6 +249,7 @@ class ProjectSession(QObject):
         self.connect_external(self.window.log_action.triggered, self.show_log)
         self.connect_external(self.window.pipeline_editor_action.triggered, self.open_pipeline_editor)
         self.connect_external(self.workspace.recording_context_changed, self.apply_recording_context)
+        self.connect_external(self.workspace.pipeline_settings_requested, self.open_pipeline_editor)
         self.detections.open_detection_requested.connect(self.open_detection)
         self.detections.training_examples_requested.connect(self.add_detection_training_examples)
         self._pending_detection_training = False
