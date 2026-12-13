@@ -119,7 +119,7 @@ def verify_dummy_data(root: Path) -> None:
             )
 
 
-def verify_classifier_models(root: Path, expected: tuple[str, ...] = ("lion",)) -> tuple[str, ...]:
+def verify_classifier_models(root: Path, expected: tuple[str, ...] = ("Lion.audioclassifier",)) -> tuple[str, ...]:
     """Check the shared classifier assets using the application's own loader."""
     from src.ModelLibrary import ModelLibrary
 
