@@ -265,13 +265,6 @@ class ProjectWorkspace(QWidget):
             self.step_buttons.append(button)
             self.step_statuses.append(status)
         step_bar.addStretch()
-        step_bar.addWidget(QLabel(Text.AUDIO_PREPARED))
-        self.sidebar_coverage = _value()
-        step_bar.addWidget(self.sidebar_coverage)
-        self.sidebar_progress = QProgressBar()
-        self.sidebar_progress.setRange(0, 1000)
-        self.sidebar_progress.setTextVisible(False)
-        step_bar.addWidget(self.sidebar_progress)
         workspace.addWidget(sidebar)
 
         content = QVBoxLayout()
@@ -1657,8 +1650,6 @@ class ProjectWorkspace(QWidget):
         self.embedding_error.setText(error or "")
         if not error:
             self.embedding_error.hide()
-        if preflight is None:
-            self.sidebar_progress.setRange(0, 1000)
         if coverage is not None and coverage.total > 0:
             remaining = max(0., coverage.total - coverage.prepared)
             percentage = min(1000, round(1000 * coverage.prepared / coverage.total))
@@ -1666,9 +1657,6 @@ class ProjectWorkspace(QWidget):
                 self.embedding_progress.setRange(0, 1000)
                 self.embedding_progress.setValue(percentage)
                 self.embedding_progress.setFormat("%p%")
-                self.sidebar_progress.setValue(percentage)
-                self.sidebar_coverage.setText(Text.COVERAGE_FORMAT.format(
-                    prepared=f"{coverage.prepared / 3600:.2f}", total=f"{coverage.total / 3600:.2f}"))
             self.embedding_total.setText(f"{coverage.total / 3600:.2f} h")
             self.embedding_audio.setText(f"{coverage.prepared / 3600:.2f} h")
             self.embedding_remaining.setText(f"{remaining / 3600:.2f} h")
@@ -1680,22 +1668,16 @@ class ProjectWorkspace(QWidget):
             if preflight is None:
                 self.embedding_progress.setRange(0, 0 if busy else 1000)
                 self.embedding_progress.setValue(0)
-                self.sidebar_progress.setValue(0)
-                self.sidebar_coverage.setText("—")
             for label in (self.embedding_total, self.embedding_audio, self.embedding_remaining, self.embedding_eta):
                 label.setText("—")
-        # During preflight the existing bars show the current operation, not
-        # the stale percentage of audio prepared by an earlier run.
         if preflight is not None:
             self.embedding_progress_note.setText('Progress for the current preparation operation.')
-            self.sidebar_coverage.setText(status)
-            for bar in (self.embedding_progress, self.sidebar_progress):
-                if preflight.total is None or preflight.total == 0:
-                    bar.setRange(0, 0)
-                else:
-                    bar.setRange(0, 1000)
-                    bar.setValue(round(1000 * preflight.completed / preflight.total))
-                    bar.setFormat('%p%')
+            if not preflight.total:
+                self.embedding_progress.setRange(0, 0)
+            else:
+                self.embedding_progress.setRange(0, 1000)
+                self.embedding_progress.setValue(round(1000 * preflight.completed / preflight.total))
+                self.embedding_progress.setFormat('%p%')
             self.embedding_eta.setText(format_duration(preflight.remaining)
                                        if preflight.remaining is not None else Text.CALCULATING)
         else:
