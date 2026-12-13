@@ -176,13 +176,7 @@ class AudioBufferLoader(PipelineLink):
             self._warn_missing_audio(packet, exc)
             return
 
-        buffer_samples = max(
-            1,
-            round(
-                self.chunk_grid.chunk_duration_s
-                * sample_rate
-            ),
-        )
+        buffer_samples = self.chunk_grid.samples_per_chunk(sample_rate)
 
         # ======================================================
         # Packet start
@@ -282,8 +276,8 @@ class AudioBufferLoader(PipelineLink):
                 samples_remaining,
             )
 
-            # Cached chunks must be skipped before any waveform read.
-            if work is not None and work.is_cached(chunk_index):
+            # Cached and unselected chunks must be skipped before any waveform read.
+            if work is not None and work.should_skip(chunk_index):
                 emitted_samples += samples_to_read
                 chunk_index += 1
                 continue
@@ -394,7 +388,7 @@ class AudioBufferLoader(PipelineLink):
         delta = max(1, (file_ends[last_file] - current_start) // buffer_samples)
         candidate = current_start + delta * buffer_samples
         while candidate < stop_sample:
-            if work is None or not work.is_cached(chunk_index + delta):
+            if work is None or not work.should_skip(chunk_index + delta):
                 target = max(last_file + 1, bisect_right(file_ends, candidate))
                 # Skip zero-length files as the range reader does.
                 while target < len(file_ends) and file_ends[target] == file_ends[target - 1]:

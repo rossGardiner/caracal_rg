@@ -55,7 +55,6 @@ class QuickReviewController(QObject):
         if model.review_index != index:
             self.active_learning.move_review(index)
         self.view.set_detection_mode(False)
-        self.view.finish_button.setText("Close review")
         self.view.finish_button.show()
         self._show_window()
 
@@ -69,6 +68,10 @@ class QuickReviewController(QObject):
     def show_training_example(self, space, ref):
         self.show_detection(space, ref)
         self.view.setWindowTitle("Training example audio")
+
+    def show_recording_preview(self, space, ref):
+        self.show_detection(space, ref)
+        self.view.setWindowTitle("Recording preview")
 
     def _show_window(self):
         self.view.show()
@@ -113,10 +116,12 @@ class QuickReviewController(QObject):
             disposition = "Skipped"
         else:
             disposition = "Unreviewed"
+        score = ('Random example' if candidate.probability is None else
+                 f'score {candidate.probability:.3f}')
         self.view.set_candidate_summary(
             f"Candidate {position[0]} / {position[1]}  ·  "
             f"{candidate.ref.recording_id}  ·  chunk {candidate.ref.chunk_index}  ·  "
-            f"score {candidate.probability:.3f}  ·  {disposition}"
+            f"{score}  ·  {disposition}"
         )
         self._request_chunk(model.bound_embedding_space, candidate.ref,
                             model.review_session.identity,
@@ -124,7 +129,15 @@ class QuickReviewController(QObject):
 
     def _refresh_detection(self, *, force=False):
         space, ref = self._detection
-        self.view.set_candidate_summary(f"{ref.recording_id}  ·  chunk {ref.chunk_index}")
+        catalog = self.active_learning.model.partitions
+        try:
+            number = catalog.membership(self.context).get(ref, 0) if self.context and self.context.space == space else None
+        except ValueError:
+            number = None
+        if isinstance(number, tuple):
+            number = ", ".join(map(str, number))
+        suffix = f"  ·  partition {number}" if number is not None else ""
+        self.view.set_candidate_summary(f"{ref.recording_id}  ·  chunk {ref.chunk_index}{suffix}")
         self._request_chunk(space, ref, "detection", can_skip=False, force=force)
 
     def _request_chunk(self, space, ref, selection, *, can_skip, force):

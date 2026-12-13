@@ -17,6 +17,7 @@ from src.EmbeddingCorpus import (
 )
 
 
+from src.Partitions import PartitionCatalog
 from src.ReviewSession import ReviewSession, decode_review_sessions
 from src.LearningMetrics import total_review, ReviewCounts
 
@@ -59,6 +60,7 @@ class ActiveLearningModel:
     round_error: str | None = None
     review_sessions: dict[str, ReviewSession] = field(default_factory=dict)
     last_round_result: ActiveLearningRoundResult | None = None
+    partitions: PartitionCatalog = field(default_factory=PartitionCatalog)
 
     def __post_init__(self):
         self.set_available_pipelines(
@@ -299,6 +301,7 @@ class ActiveLearningModel:
             if item.classifier_id != classifier_id
         )
         self.review_sessions.pop(classifier_id, None)
+        self.partitions = self.partitions.without_classifier(classifier_id)
         if self.selected_classifier_id == classifier_id:
             self.clear_classifier_selection()
 

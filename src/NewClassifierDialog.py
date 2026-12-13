@@ -1,4 +1,4 @@
-"""Create an editable classifier from reference audio or a published model."""
+"""Create an editable classifier from audio, a published model or a random start."""
 from pathlib import Path
 from collections import Counter
 
@@ -21,6 +21,7 @@ class NewClassifierDialog(ActiveLearningSettingsDialog):
         self.existing_names = set(existing_names)
         self.result_name = None
         self.model_source = None
+        self.random_start = False
         self._external_source = None
         self._library_entries = tuple(library_entries)
         self.tabs.removeTab(0)
@@ -54,6 +55,14 @@ class NewClassifierDialog(ActiveLearningSettingsDialog):
         self.model_status.setWordWrap(True)
         model_layout.addWidget(self.model_status)
         self.tabs.addTab(self.model_tab, 'From model library')
+        self.random_tab = QWidget()
+        random_layout = QVBoxLayout(self.random_tab)
+        instructions = QLabel('Start without a trained model or example audio. Use Find examples to '
+                              'review random sounds until you identify a target, then train.')
+        instructions.setWordWrap(True)
+        random_layout.addWidget(instructions)
+        random_layout.addStretch()
+        self.tabs.addTab(self.random_tab, 'Random start')
         self.settings_note.hide()
         self.name_edit = QLineEdit()
         self.name_edit.setPlaceholderText('e.g. Lion')
@@ -96,7 +105,8 @@ class NewClassifierDialog(ActiveLearningSettingsDialog):
     def _update_creation(self, *_):
         from_model = self.tabs.currentWidget() is self.model_tab
         source, model_name = self._selected_model()
-        suggested = model_name if from_model else (
+        from_random = self.tabs.currentWidget() is self.random_tab
+        suggested = '' if from_random else model_name if from_model else (
             Path(self.imported_examples[0].filename).stem if self.imported_examples else '')
         current = self.name_edit.text().strip()
         if suggested and (not current or current == self._suggested_name):
@@ -111,7 +121,8 @@ class NewClassifierDialog(ActiveLearningSettingsDialog):
             self.name_edit.blockSignals(False)
         self.model_status.setText('Selected: ' + model_name if source else 'Select a compatible model or open a package.')
         self.tabs.setTabEnabled(1, not self._importing)
-        valid_source = source is not None if from_model else bool(self.imported_examples)
+        self.tabs.setTabEnabled(self.tabs.indexOf(self.random_tab), not self._importing)
+        valid_source = from_random or (source is not None if from_model else bool(self.imported_examples))
         name = self.name_edit.text().strip()
         self.buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(
             not self._importing and valid_source and bool(name) and name not in self.existing_names)
@@ -123,6 +134,7 @@ class NewClassifierDialog(ActiveLearningSettingsDialog):
         if not self.buttons.button(QDialogButtonBox.StandardButton.Ok).isEnabled():
             return
         self.result_name = self.name_edit.text().strip()
+        self.random_start = self.tabs.currentWidget() is self.random_tab
         if self.tabs.currentWidget() is self.model_tab:
             self.model_source = self._selected_model()[0]
         if self._job is not None:

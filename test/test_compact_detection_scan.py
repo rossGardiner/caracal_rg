@@ -15,6 +15,7 @@ from src.BinaryEmbeddingClassifier import BinaryEmbeddingClassifier, BinaryClass
 from src.DetectionScanner import DetectionScanner, DetectionScanProgress
 from src.DetectionStore import DetectionStore
 from src.DetectionsModel import DetectionsModel
+from src.Partitions import PartitionCatalog
 from embedding_fixtures import make_store
 from src.EmbeddingStore import EmbeddingStore
 from src.EmbeddingCorpus import EmbeddingSpaceKey
@@ -24,7 +25,7 @@ from src.CachedEmbeddingSource import open_embedding_corpus
 @pytest.fixture
 def controller():
     source = Path(__file__).resolve().parents[1] / 'src' / 'DetectionsController.py'
-    tree = ast.parse(source.read_text())
+    tree = ast.parse(source.read_text(encoding="utf-8"))
     original = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'DetectionsController')
     methods = [n for n in original.body if isinstance(n, ast.FunctionDef) and n.name in (
         '_scan_definition', '_scan_blocker', 'scan_blocker_for', 'generate',
@@ -52,6 +53,8 @@ def configure(controller, tmp_path, *, stale=False):
     controller.active_learning_model = SimpleNamespace(classifier_definitions=(definition,), library_operation_running=False,
         round_running=False, status=ActiveLearningStatus.SELECTED,
         is_ready=False, selected_classifier_id='different', available_pipelines=('Pipeline',))
+    controller.active_learning_model.partitions = PartitionCatalog()
+    controller.recording_context = None
     controller.classifier_store = SimpleNamespace(cached_model_revision=lambda _: "revision", load_model_state=lambda _: classifier.export_state())
     controller.scan_compatible = lambda _: True
     controller.scan_corpus_job = Mock(return_value=lambda: corpus)
@@ -65,6 +68,7 @@ def configure(controller, tmp_path, *, stale=False):
     controller._update_export_enabled = Mock()
     controller.view = SimpleNamespace(show_status=Mock(), start_scan_progress=Mock(),
         update_scan_progress=Mock(), finish_scan_progress=Mock())
+    controller.view.scan_scope = SimpleNamespace(currentData=lambda: 'all', currentText=lambda: 'All data')
     controller.refresh_runs = Mock()
     return definition, corpus
 
@@ -130,3 +134,26 @@ def test_scan_progress_hides_on_failure_and_ignores_cancelled_updates(controller
     controller._scan_failed(request_id, 'DetectionScanCancelled: cancelled')
     controller.view.finish_scan_progress.assert_called_once()
     assert not controller.model.scanning
+
+
+@pytest.mark.parametrize('scope, expected', [
+    ('all', {0, 1, 2, 3, 4}), ('train', {0, 1, 4}), ('test', {2, 3}),
+    (0, {4}), (1, {0, 1}), (2, {2, 3}),
+])
+def test_scan_partitions_created_after_caching(controller, tmp_path, scope, expected):
+    from src.CanonicalChunkGrid import CanonicalChunkGrid
+    _, corpus = configure(controller, tmp_path)
+    ctx = SimpleNamespace(space=corpus.space, grid=CanonicalChunkGrid(5), packets={
+        'recording': SimpleNamespace(duration=25, audio_content_id='audio', audio_paths=['/a.wav'])})
+    catalog = PartitionCatalog().create(ctx, 'Block', start=0, end=10, usage='Train')
+    catalog = catalog.create(ctx, 'Lion', start=10, end=20).with_training('chosen', [1])
+    controller.recording_context = ctx
+    controller.active_learning_model.partitions = catalog
+    title = dict(catalog.scan_choices())[scope]
+    controller.view.scan_scope = SimpleNamespace(currentData=lambda: scope, currentText=lambda: title)
+    controller.generate(0.0)
+    _, job = controller.scan_jobs.submit.call_args.args
+    run = job()
+    store = DetectionStore(tmp_path / 'detections.sqlite3')
+    assert store.get_run(run.run_id).scope == title
+    assert {d.ref.chunk_index for d in store.iter_detections(run.run_id)} == expected

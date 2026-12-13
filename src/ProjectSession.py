@@ -188,6 +188,8 @@ class ProjectSession(QObject):
         # Restore all batches before recording the saved-state baseline. A
         # batch contains references only and needs no prepared runtime learner.
         self.learning_model.review_sessions = review_sessions
+        from src.Partitions import PartitionCatalog
+        self.learning_model.partitions = PartitionCatalog.from_dict(self.snapshot.get("partitions", {}))
         self.learning = ActiveLearningController(
             model=self.learning_model,
             dialog_parent=self.window,
@@ -215,6 +217,7 @@ class ProjectSession(QObject):
             scan_corpus_job=self.learning.scan_corpus_job,
             scan_compatible=self.learning.can_infer_here,
         )
+        self.detections.metadata.set_partitions(self.learning_model.partitions)
         self.own_controller(self.detections)
         self.connect_external(self.learning.workspace_state_changed,
                               self.detections.refresh_from_active_learning)
@@ -236,6 +239,7 @@ class ProjectSession(QObject):
             quick_review=self.review.show,
             review_view=self.review_view,
             preview_audio=self.review.show_training_example,
+            preview_recording=self.review.show_recording_preview,
             parent=self.window,
         )
 
@@ -248,6 +252,7 @@ class ProjectSession(QObject):
         self.connect_external(self.window.log_action.triggered, self.show_log)
         self.connect_external(self.window.pipeline_editor_action.triggered, self.open_pipeline_editor)
         self.connect_external(self.workspace.recording_context_changed, self.apply_recording_context)
+        self.connect_external(self.workspace.pipeline_settings_requested, self.open_pipeline_editor)
         self.detections.open_detection_requested.connect(self.open_detection)
         self.detections.training_examples_requested.connect(self.add_detection_training_examples)
         self._pending_detection_training = False
@@ -304,8 +309,10 @@ class ProjectSession(QObject):
             "classifier_selected": active.selected_classifier_id,
             "classifier_pipeline": active.selected_pipeline_name,
             "review_sessions": tuple(active.review_sessions.values()),
+            "partitions": active.partitions,
             "detections": {
                 "classifier_id": detections.classifier_id,
+                "scope": self.detections_view.scan_scope.currentData(),
                 "run_id": detections.run.run_id if detections.run is not None else None,
                 "min_score": detections.min_score,
                 "recording_id": detections.recording_id,
@@ -340,6 +347,7 @@ class ProjectSession(QObject):
             detection_store=self.detections_store,
             review_sessions=tuple(self.learning_model.review_sessions.values()),
             classifier_generation=self.classifier_store.generation,
+            partitions=self.learning_model.partitions,
         )
 
     def needs_save(self):
@@ -468,6 +476,8 @@ class ProjectSession(QObject):
 
         detection_state = self.snapshot.get("detections", {})
         if isinstance(detection_state, dict):
+            scope = self.detections_view.scan_scope
+            scope.setCurrentIndex(max(0, scope.findData(detection_state.get("scope", "all"))))
             cls_id = detection_state.get("classifier_id")
             if (any(item.classifier_id == cls_id for item in self.learning_model.classifier_definitions)
                     or cls_id in self.detections_store.cached_classifier_ids()):

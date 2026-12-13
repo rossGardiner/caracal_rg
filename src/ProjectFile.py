@@ -23,7 +23,8 @@ from src.ApplicationIdentity import (
 
 
 class ProjectFile:
-    VERSION = 3
+    VERSION = 10
+    PARTITIONS = "partitions.json"
     EXTENSION = PROJECT_EXTENSION
     FORMAT = PROJECT_FORMAT
     OPEN_FILTER = f"Project files (*{EXTENSION});;All files (*)"
@@ -40,7 +41,7 @@ class ProjectFile:
     def _validate_manifest(cls, payload):
         if not isinstance(payload, dict) or payload.get("format") != cls.FORMAT:
             raise ValueError("Not a supported project file")
-        if payload.get("version") != cls.VERSION:
+        if payload.get("version") not in (3, 4, 5, 6, 7, 8, 9, cls.VERSION):
             raise ValueError(f"Unsupported project version: {payload.get('version')!r}")
         if "classifiers" in payload:
             raise ValueError("Classifier definitions belong in the project classifier database")
@@ -53,6 +54,8 @@ class ProjectFile:
             raise ValueError("Project pipeline names must be unique")
         # Detection history can outlive a deleted working classifier.
         decode_review_sessions(payload["session"].get("review_sessions", ()))
+        from src.Partitions import PartitionCatalog
+        PartitionCatalog.from_dict(payload["session"].get("partitions", {}))
         return pipelines
 
     @classmethod
@@ -71,9 +74,15 @@ class ProjectFile:
                 "are referenced by IDs or paths and are NOT bundled."
             ),
             "pipelines": [item.to_dict() for item in pipelines],
-            "session": session,
+            "session": dict(session),
         }
         cls._validate_manifest(payload)
+        partitions = None
+        if "partitions" in session:
+            partitions = json.dumps(session["partitions"], separators=(",", ":"), ensure_ascii=False).encode()
+            if len(partitions) > cls.MAX_MANIFEST_BYTES:
+                raise ValueError("Project partition metadata is too large to save")
+            payload["session"]["partitions"] = cls.PARTITIONS
         # Encode before creating the temporary archive so validation errors
         # never leave a partial file behind.
         manifest = (json.dumps(payload, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
@@ -105,6 +114,8 @@ class ProjectFile:
                 with ZipFile(temp_path, "w", compression=ZIP_DEFLATED,
                              allowZip64=True) as archive:
                     archive.writestr(cls.MANIFEST, manifest)
+                    if partitions is not None:
+                        archive.writestr(cls.PARTITIONS, partitions)
                     for member in sources:
                         asset = Path(temporary) / member
                         with asset.open('rb') as source, archive.open(member, 'w', force_zip64=True) as target:
@@ -148,8 +159,18 @@ class ProjectFile:
         if archive.getinfo(cls.MANIFEST).file_size > cls.MAX_MANIFEST_BYTES:
             raise ValueError("Project manifest is too large")
         payload = json.loads(archive.read(cls.MANIFEST))
+        expected = {cls.MANIFEST, *cls.DATABASES}
+        if isinstance(payload, dict) and payload.get("version") in (4, 5, 6, 7, 8, 9, cls.VERSION):
+            session = payload.get("session")
+            if isinstance(session, dict) and "partitions" in session:
+                if session["partitions"] != cls.PARTITIONS or cls.PARTITIONS not in names:
+                    raise ValueError("Invalid or missing project partition data")
+                expected.add(cls.PARTITIONS)
+                if archive.getinfo(cls.PARTITIONS).file_size > cls.MAX_MANIFEST_BYTES:
+                    raise ValueError("Project partition metadata is too large")
+                session["partitions"] = json.loads(archive.read(cls.PARTITIONS))
         cls._validate_manifest(payload)
-        if set(names) != {cls.MANIFEST, *cls.DATABASES}:
+        if set(names) != expected:
             raise ValueError("Project contains missing or unexpected files")
         for member in cls.DATABASES:
             if archive.getinfo(member).file_size > cls.MAX_ASSET_BYTES:

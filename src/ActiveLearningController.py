@@ -246,14 +246,23 @@ class ActiveLearningController(QObject):
         return item.classifier_id
 
     def create_classifier_from_audio(self, name, pipeline_name, examples):
-        """Publish a new bound classifier only after its imported data is saved."""
+        """Create a classifier seeded with positive audio."""
+        examples = tuple(examples)
+        if not examples:
+            raise ValueError('Import positive audio first')
+        self._create_untrained_classifier(name, pipeline_name, examples)
+
+    def create_classifier_random(self, name, pipeline_name):
+        """Create an untrained classifier for random review, without seed audio."""
+        self._create_untrained_classifier(name, pipeline_name, ())
+
+    def _create_untrained_classifier(self, name, pipeline_name, examples):
         self._require_idle()
         if any(item.name == name.strip() for item in self.model.classifier_definitions):
             raise ValueError('Classifier name already exists')
-        examples = tuple(examples)
-        if not examples or self.recording_context is None:
-            raise ValueError('Prepare recordings and import positive audio first')
         context = self.recording_context
+        if context is None:
+            raise ValueError('Prepare recordings first')
         item = ActiveLearningClassifierDefinition.create(name).with_binding(
             pipeline_name=pipeline_name, embedding_space=context.space)
         item = replace(item, imported_examples=examples, pipeline_signature=context.signature)
@@ -500,9 +509,18 @@ class ActiveLearningController(QObject):
             self.refresh_view()
             return
         learner = self.model.learner
-        if not train and (not learner.classifier.is_fitted or
-                          (self.model.selected_classifier.weights_stale and self.model.positive_label_count)):
+        if not train and self.model.positive_label_count and (
+                not learner.classifier.is_fitted or self.model.selected_classifier.weights_stale):
             self.model.round_error = "Train the latest labels before finding examples."
+            self.refresh_view()
+            return
+        try:
+            catalog = self.model.partitions
+            held_out = catalog.training_exclusions(self.model.selected_classifier_id, self.recording_context)
+            partition_number = dict(catalog.stability).get(self.model.selected_classifier_id)
+            reference = catalog.get(partition_number).refs if partition_number is not None else ()
+        except ValueError as exc:
+            self.model.round_error = str(exc)
             self.refresh_view()
             return
         self._round_request_id += 1
@@ -513,6 +531,8 @@ class ActiveLearningController(QObject):
         self._round_learner = learner
         working = copy(learner)
         working.classifier = copy(learner.classifier)
+        working.excluded_refs = held_out
+        working.reference_partition = reference
         self._working_learner = working
         self.model.start_round()
         self.refresh_view()
@@ -520,7 +540,7 @@ class ActiveLearningController(QObject):
         job = partial(
             operations.run_and_commit_round, self.classifier_store, self.model.classifier_definitions,
             self.model.selected_classifier, working,
-            find_examples=find_examples, train=train,
+            find_examples=find_examples, train=train, test_partitions=catalog.tests,
             progress_callback=partial(self.round_jobs.report_progress, request_id),
         )
         try:
@@ -660,6 +680,13 @@ class ActiveLearningController(QObject):
     def _start_label_edit(self, args, *, advance_review=False):
         if self.is_busy:
             return False, 'Wait for the current learning operation to finish.'
+        if args is not None and args[3] is not None:
+            try:
+                held_out = self.model.partitions.training_exclusions(args[0], self.recording_context)
+                if any(ref in held_out for ref in args[1]):
+                    return False, 'Choose chunks from the classifier’s selected Train partitions.'
+            except ValueError as exc:
+                return False, str(exc)
         snapshot = copy(self.model)
         snapshot.review_sessions = dict(self.model.review_sessions)
         original_learner = snapshot.learner
@@ -676,7 +703,7 @@ class ActiveLearningController(QObject):
 
         try:
             self._submit_library("Saving review decision", partial(operations.edit_snapshot, snapshot,
-                self.classifier_store, args, advance_review=advance_review), publish)
+                self.classifier_store, args, advance_review=advance_review, context=self.recording_context), publish)
         except Exception as exc:
             return False, str(exc)
         return True, 'Saving review decision…'

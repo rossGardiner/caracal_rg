@@ -18,7 +18,7 @@ def commit_definition(model, store, updated):
         model.replace_classifier(updated)
 
 
-def set_labels(model, store, classifier_id, refs, embedding_space, label, *, advance_review=False):
+def set_labels(model, store, classifier_id, refs, embedding_space, label, *, advance_review=False, context=None):
     """One durable label-editing path for review, training examples and detections.
 
     Do not publish labels, review statistics or navigation until the save
@@ -45,6 +45,12 @@ def set_labels(model, store, classifier_id, refs, embedding_space, label, *, adv
                            or model.current_candidate is None
                            or selected != {model.current_candidate.ref}):
         return False, False, 'The review selection has changed.'
+    if label is not None and selected.intersection(definition.learning_probes.global_refs):
+        return False, False, 'Selection contains reserved reference samples. They must remain unlabelled for comparable learning metrics.'
+    if label is not None:
+        excluded = model.partitions.training_exclusions(classifier_id, context)
+        if any(ref in excluded for ref in selected):
+            return False, False, "Choose chunks from the classifier’s selected Train partitions."
     previous = {item.ref: item.label for item in definition.labels}
     changed = tuple(ref for ref in selected if previous.get(ref) is not label)
     updated = definition.with_labels_bulk(changed, label)

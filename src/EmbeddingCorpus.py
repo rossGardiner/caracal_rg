@@ -1,6 +1,6 @@
 from dataclasses import dataclass
 import random
-from typing import Iterable, Iterator, Protocol
+from typing import Container, Iterable, Iterator, Protocol
 
 import numpy as np
 
@@ -67,6 +67,16 @@ class EmbeddingRef:
             "chunk_index",
             chunk_index,
         )
+
+
+@dataclass(frozen=True)
+class RefExclusions:
+    """Combine trusted membership lookups without enumerating held-out data."""
+    first: Container[EmbeddingRef]
+    second: Container[EmbeddingRef]
+
+    def __contains__(self, ref):
+        return ref in self.first or ref in self.second
 
 
 @dataclass(frozen=True)
@@ -293,25 +303,28 @@ class EmbeddingCorpus:
         choosing bootstrap negatives from datasets much larger than RAM.
         """
 
+        refs = self.sample_refs(count, seed=seed, exclude_refs=exclude_refs,
+                                progress_callback=progress_callback, progress_interval=progress_interval)
+        if int(count) == 0:
+            return EmbeddingBatch(refs=(), vectors=np.empty((0, 0), dtype=np.float32))
+        return self.load_refs(refs)
+
+    def sample_refs(self, count, *, seed=None, exclude_refs=(), progress_callback=None,
+                    progress_interval=128):
+        """Sample references uniformly without reading embedding vectors."""
         count = int(count)
         if count < 0:
             raise ValueError("count cannot be negative")
 
-        excluded = set(exclude_refs)
-        for ref in excluded:
-            if not isinstance(ref, EmbeddingRef):
-                raise TypeError(
-                    "exclude_refs must contain only EmbeddingRef objects"
-                )
+        if isinstance(exclude_refs, RefExclusions):
+            excluded = exclude_refs
+        else:
+            excluded = set(exclude_refs)
+            if any(not isinstance(ref, EmbeddingRef) for ref in excluded):
+                raise TypeError("exclude_refs must contain only EmbeddingRef objects")
 
         if count == 0:
-            return EmbeddingBatch(
-                refs=(),
-                vectors=np.empty(
-                    (0, 0),
-                    dtype=np.float32,
-                ),
-            )
+            return ()
 
         progress_interval = int(progress_interval)
         if progress_interval <= 0:
@@ -347,7 +360,7 @@ class EmbeddingCorpus:
             progress_callback(scanned)
 
         reservoir.sort()
-        return self.load_refs(reservoir)
+        return tuple(reservoir)
 
     @staticmethod
     def _check_dimension(

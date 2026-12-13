@@ -63,6 +63,9 @@ class ActiveLearningSettingsDialog(QDialog):
         training.addRow("Hidden units:", self.hidden_dimension)
         self.epochs = self._integer(model.epochs, 1, 1000000)
         training.addRow("Epochs:", self.epochs)
+        self.recall_threshold = self._decimal(policy.recall_threshold, 0, 1, 2, 0.05)
+        self.recall_threshold.setToolTip("Applies on the next Train run. Earlier results retain their original threshold.")
+        training.addRow("Recall threshold:", self.recall_threshold)
         self.learning_rate = self._decimal(model.learning_rate, 0.00000001, 10.0, 8, 0.0001)
         training.addRow("Learning rate:", self.learning_rate)
         self.batch_size = self._integer(model.batch_size, 1, 1000000)
@@ -260,6 +263,7 @@ class ActiveLearningSettingsDialog(QDialog):
             )
             policy = ActiveLearningParameters(
                 review_queue_size=self.queue_size.value(),
+                recall_threshold=self.recall_threshold.value(),
                 uncertainty_fraction=self.uncertainty_fraction.value(),
                 likely_positive_fraction=self.positive_fraction.value(),
                 random_fraction=self.random_fraction.value(),

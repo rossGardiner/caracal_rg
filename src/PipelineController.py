@@ -187,7 +187,8 @@ class PipelineController(QObject):
         self.select_pipeline(replacement.name)
         self._emit_pipeline_definitions_changed()
 
-    def configure_guided_pipeline(self, data_root: str, model_path: str) -> str:
+    def configure_guided_pipeline(self, data_root: str, model_path: str, *,
+                                  source_kind="caracal_streamer") -> str:
         """Accept a conventional embedding pipeline for the project.
 
         The definition is a project-owned copy of the built-in template.  No
@@ -199,27 +200,28 @@ class PipelineController(QObject):
         data_root = str(data_root).strip()
         model_path = str(model_path).strip()
         if not data_root or not model_path:
-            raise ValueError("Select both a data directory and an embedding model")
+            raise ValueError("Select both a recording source and an embedding model")
 
+        from src.PipelineDefinitions import canonical_stage_sequence, with_recording_source
         template = self._new_pipeline_template
         # Do not overwrite an unrelated user pipeline that happens to have
         # chosen the reserved project pipeline name.
         existing = self.pipeline_definitions.get(self.GUIDED_PIPELINE_NAME)
         if existing is not None and (
             existing.name in self._builtin_pipeline_names
-            or tuple(stage.stage_type for stage in existing.stages)
-            != tuple(stage.stage_type for stage in template.stages)
+            or not canonical_stage_sequence(existing)
         ):
             raise ValueError("A different pipeline already uses the project pipeline name")
 
         # Keep custom preprocessing parameters when changing recording inputs.
         source = existing if existing is not None else template
+        recursive = (source.stages[0].parameters.get('recursive', False)
+                     if source.stages[0].stage_type == source_kind else False)
+        source = with_recording_source(source, data_root, source_kind, recursive=recursive)
         stages = []
         for stage in source.stages:
             parameters = dict(stage.parameters)
-            if stage.stage_type == "caracal_streamer":
-                parameters["rootpath"] = data_root
-            elif stage.stage_type == "embeddings_creator":
+            if stage.stage_type == "embeddings_creator":
                 parameters["model_path"] = model_path
             stages.append(StageDefinition(stage.stage_type, stage.label, parameters))
         definition = PipelineDefinition(
@@ -431,7 +433,7 @@ class PipelineController(QObject):
         self._move_stage(index, index + 1)
 
     @Slot()
-    def start(self, *, incremental=False):
+    def start(self, *, incremental=False, selection_factory=None):
         """Start a fresh instance of the selected pipeline."""
 
         if self.is_busy:
@@ -449,7 +451,7 @@ class PipelineController(QObject):
                 self.pipeline_factory.build,
                 definition,
             ),
-            incremental=incremental,
+            incremental=incremental, selection_factory=selection_factory,
         ):
             self.model.status = PipelineRunStatus.FAILED
             self._show_model_error("A pipeline is already running")

@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from time import perf_counter, sleep
 
 from src.PreparationProgress import PreparationReporter
+from src.EmbeddingCorpus import EmbeddingRef
 
 
 @dataclass(frozen=True)
@@ -31,7 +32,7 @@ def cached_indices(cache, recording_id, pipeline_hash, embedding_name, index_rea
 def canonical_links(pipeline):
     # Deliberately fail closed for edited/reordered pipelines: skipping stages
     # is safe only for this exact, known graph.
-    from src.CaracalStreamer import CaracalStreamer
+    from src.GenericAudioSource import GenericAudioSource
     from src.AudioBufferLoader import AudioBufferLoader
     from src.HighPassFilter import HighPassFilter
     from src.SpeedometerLink import SpeedometerLink
@@ -39,10 +40,17 @@ def canonical_links(pipeline):
     from src.EmbeddingCacheLoader import EmbeddingCacheLoader
     from src.EmbeddingsCreator import EmbeddingsCreator
     from src.EmbeddingCacheSaver import EmbeddingCacheSaver
-    expected = (CaracalStreamer, AudioBufferLoader, HighPassFilter, SpeedometerLink,
+    expected = (AudioBufferLoader, HighPassFilter, SpeedometerLink,
                 Resampler, EmbeddingCacheLoader, EmbeddingsCreator, EmbeddingCacheSaver)
     links = pipeline.links
-    if tuple(type(link) for link in links) != expected:
+    # Import the specialised source only for CARACAL projects.
+    if not links:
+        raise ValueError('Empty embedding pipeline')
+    source_type = GenericAudioSource
+    if type(links[0]) is not GenericAudioSource:
+        from src.CaracalStreamer import CaracalStreamer
+        source_type = CaracalStreamer
+    if type(links[0]) is not source_type or tuple(type(link) for link in links[1:]) != expected:
         raise ValueError('Incremental processing requires the canonical embedding pipeline')
     if links[5].cache.path != links[7].cache.path:
         raise ValueError('Incremental processing requires matching cache locations')
@@ -154,7 +162,9 @@ def inventory(pipeline, check=lambda: None, *, links=None, packets=None, indices
 
 class IncrementalWork:
     """Generate only missing independently processed chunks."""
-    def __init__(self, pipeline, check):
+    def __init__(self, pipeline, check, selection_factory=None):
+        self.selection_factory = selection_factory
+        self.selection = None
         self.links = canonical_links(pipeline)
         pipeline.enable_preparation_timings()
         _, self.loader, self.filter, _, _, self.lookup, self.creator, _ = self.links
@@ -173,7 +183,14 @@ class IncrementalWork:
         packets = discover_packets(self.links[0], self.check, reporter)
         coverage = inventory(pipeline, self.check, links=self.links, packets=packets,
                              indices_by_recording=self.indices_by_recording, reporter=reporter)
-        return [p for p in packets if p.audio_content_id is not None], coverage
+        available = [p for p in packets if p.audio_content_id is not None]
+        if self.selection_factory is not None:
+            # Resolve aliases and validate the fixed grid against this run's inventory.
+            from src.RecordingContext import RecordingContext
+            context = RecordingContext.from_pipeline(self.loader, self.creator, packets)
+            self.selection = self.selection_factory(context)
+            available = [p for p in available if self.selection.includes_recording(p.recording_id)]
+        return available, coverage
 
     def begin(self, packet, buffer_samples, requested_samples, first_index):
         self.check()
@@ -181,19 +198,27 @@ class IncrementalWork:
         if packet.recording_id not in self.indices_by_recording:
             self.indices_by_recording[packet.recording_id] = cached_indices(
                 self.cache, packet.recording_id, self.hash, self.name)
+        self.recording_id = packet.recording_id
         self.indices = self.indices_by_recording[packet.recording_id]
         count = (requested_samples + buffer_samples - 1) // buffer_samples
         first_missing = next((i for i in range(count)
-                              if first_index + i not in self.indices), count)
+                              if self._required(first_index + i, i)), count)
         if first_missing == count:
             return requested_samples, first_index + count, requested_samples
         last_missing = next(i for i in range(count - 1, -1, -1)
-                            if first_index + i not in self.indices)
+                            if self._required(first_index + i, i))
         return (first_missing * buffer_samples, first_index + first_missing,
                 min(requested_samples, (last_missing + 1) * buffer_samples))
 
-    def is_cached(self, chunk_index):
-        return chunk_index in self.indices
+    def _required(self, index, offset):
+        if offset % 1024 == 0:
+            self.check()
+        return not self.should_skip(index)
+
+    def should_skip(self, chunk_index):
+        return chunk_index in self.indices or (
+            self.selection is not None and
+            EmbeddingRef(self.recording_id, chunk_index) not in self.selection)
 
     def process(self, buffer):
         self.loader.callback.next_audio(buffer)

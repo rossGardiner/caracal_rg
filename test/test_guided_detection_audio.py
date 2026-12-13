@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 from src.EmbeddingCorpus import EmbeddingRef
+from src.Partitions import PartitionCatalog
 
 ROOT = Path(__file__).resolve().parents[1] / 'src'
 
@@ -17,7 +18,7 @@ class ReviewChunk:
 
 
 def extract(filename, name, **namespace):
-    tree = ast.parse((ROOT / filename).read_text())
+    tree = ast.parse((ROOT / filename).read_text(encoding="utf-8"))
     node = next(n for n in ast.walk(tree)
                 if isinstance(n, (ast.ClassDef, ast.FunctionDef)) and n.name == name)
     exec(compile(ast.Module(body=[node], type_ignores=[]), filename, 'exec'), namespace)
@@ -34,6 +35,7 @@ def make_controller():
     c.view = Mock()
     c.view.isVisible.return_value = True
     c.active_learning = Mock()
+    c.active_learning.model.partitions = PartitionCatalog()
     c.context = SimpleNamespace(space='space', load_chunk=load)
     c.jobs = Mock()
     c._request_id = 0

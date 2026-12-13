@@ -90,23 +90,39 @@ def _embedding_pipeline_definition(
 DEFAULT_EMBEDDING_PIPELINE = _embedding_pipeline_definition()
 
 
-def project_pipeline_from_template(template, current):
-    """Copy a saved template into the project's pipeline, preserving its source.
-
-    Incremental preparation supports the canonical stage graph; researchers
-    can edit other templates, but they cannot activate an unsupported graph.
-    The runtime factory performs the remaining parameter/cache validation.
-    """
+def canonical_stage_sequence(definition):
     expected = tuple(stage.stage_type for stage in DEFAULT_EMBEDDING_PIPELINE.stages)
-    if tuple(stage.stage_type for stage in template.stages) != expected:
+    kinds = tuple(stage.stage_type for stage in definition.stages)
+    return kinds[0] in {'caracal_streamer', 'generic_audio_source'} and kinds[1:] == expected[1:]
+
+
+def with_recording_source(definition, path, source_kind, *, recursive=False):
+    """Preserve processing settings; change only the source and matching decoder."""
+    if not canonical_stage_sequence(definition):
         raise ValueError("Project preparation requires the canonical embedding stage sequence")
-    root = next((stage.parameters.get("rootpath") for stage in current.stages
-                 if stage.stage_type == "caracal_streamer"), None)
-    if not root:
-        raise ValueError("The project recording source is missing")
-    replacement = template.copy(name=current.name)
-    replacement.stages[0].parameters["rootpath"] = root
+    replacement = definition.copy()
+    stages = list(replacement.stages)
+    if source_kind == 'caracal_streamer':
+        stages[0] = StageDefinition(source_kind, 'CARACAL audio source', {'rootpath': path})
+    elif source_kind == 'generic_audio_source':
+        stages[0] = StageDefinition(source_kind, 'Generic audio source',
+                                    {'path': path, 'recursive': recursive})
+    else:
+        raise ValueError('Unsupported recording source')
+    if source_kind == 'generic_audio_source' or definition.stages[0].stage_type != source_kind:
+        stages[1].parameters['is_caracal'] = source_kind == 'caracal_streamer'
+    replacement.stages = tuple(stages)
     return replacement
+
+
+def project_pipeline_from_template(template, current):
+    """Copy processing settings without changing the selected recording source."""
+    source = current.stages[0]
+    path = source.parameters.get('rootpath' if source.stage_type == 'caracal_streamer' else 'path')
+    if not path:
+        raise ValueError("The project recording source is missing")
+    return with_recording_source(template.copy(name=current.name), path, source.stage_type,
+                                 recursive=source.parameters.get('recursive', False))
 
 
 def build_embedding_pipeline(

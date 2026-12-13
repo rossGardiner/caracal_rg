@@ -85,7 +85,7 @@ def test_failed_and_changed_during_load_not_cached(tmp_path):
 
 def test_prepare_page_navigation_does_not_invalidate_coverage():
     source = Path(__file__).resolve().parents[1] / 'src' / 'ProjectWorkspace.py'
-    tree = ast.parse(source.read_text())
+    tree = ast.parse(source.read_text(encoding="utf-8"))
     guide = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == 'ProjectWorkspace')
     method = next(node for node in guide.body if isinstance(node, ast.FunctionDef) and node.name == 'go_to')
     namespace = {'_ACTIVE_RUN': set()}
