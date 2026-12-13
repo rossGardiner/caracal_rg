@@ -4,7 +4,6 @@
 # AudioBuffers are assumed to already contain mono float audio at the sample rate and length required by the configured model.
 
 from dataclasses import dataclass
-from pathlib import Path
 from hashlib import sha256
 import threading
 
@@ -13,7 +12,7 @@ import onnxruntime as ort
 
 from src.AudioBuffer import AudioBuffer
 from src.PipelineLink import PipelineLink
-from src.ResourcePaths import resource_path
+from src.ProcessingIdentity import model_path as resolve_model_path
 from src.ONNXRuntimeDiagnostics import embedding_providers
 
 ort.preload_dlls(directory="")
@@ -121,12 +120,7 @@ class EmbeddingsCreator(PipelineLink):
         model_path,
         use_cuda,
     ):
-        # Resolve only our bundled model; user-specified paths keep their
-        # existing meaning (absolute or relative to the working directory).
-        if str(model_path).replace("\\", "/") == "assets/perch_v2.onnx":
-            model_path_object = resource_path("assets/perch_v2.onnx")
-        else:
-            model_path_object = Path(model_path).expanduser()
+        model_path_object = resolve_model_path(model_path)
 
         if not model_path_object.is_file():
             raise FileNotFoundError(

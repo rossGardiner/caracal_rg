@@ -2,8 +2,8 @@
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from src.PipelineDefinitions import DEFAULT_MODEL_PATH
-from src.ResourcePaths import resource_path
+from src.ProcessingIdentity import model_path
+from src.ResourcePaths import recording_root
 from src.RecordingInspection import InventoryInspection, inspect_packets
 
 
@@ -37,7 +37,7 @@ def check_setup(root: str, model: str, *, source_kind='caracal_streamer', recurs
             if source_kind == 'caracal_streamer':
                 from src.CaracalStreamer import CaracalStreamer
                 from src.RecordingInventoryCache import RecordingInventoryCache
-                path = str(resource_path(root)) if root.replace('\\', '/') == 'assets/dummy_data' else root
+                path = recording_root(root)
                 source = CaracalStreamer(path, inventory_cache=inventory_cache or RecordingInventoryCache(),
                                           defer_discovery=True)
                 source.register_syslog_files(allow_empty=True)
@@ -67,9 +67,7 @@ def check_setup(root: str, model: str, *, source_kind='caracal_streamer', recurs
     model_exists = False
     if model:
         try:
-            path = (resource_path(DEFAULT_MODEL_PATH)
-                    if model.replace('\\', '/') == DEFAULT_MODEL_PATH else Path(model).expanduser())
-            model_exists = path.is_file()
+            model_exists = model_path(model).is_file()
         except (OSError, ValueError, RuntimeError):
             pass
     return SetupCheck(root, model, accessible, len(packets), missing, model_exists,

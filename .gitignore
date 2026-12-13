@@ -2,6 +2,9 @@
 !src/
 !src/**/
 !src/**/*.py
+!src/styles/application.qss
+!assets/models/
+!assets/models/*.audioclassifier
 
 !assets/
 !assets/* 

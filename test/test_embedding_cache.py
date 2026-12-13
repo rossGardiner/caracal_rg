@@ -15,10 +15,13 @@ def populated(tmp_path):
     return store, space.pipeline_hash, space.embedding_name
 
 
-def test_default_store_uses_os_cache_location(monkeypatch, tmp_path):
+def test_default_store_reuses_existing_os_cache(monkeypatch, tmp_path):
     import sys
     monkeypatch.setattr(sys, "platform", "linux")
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    legacy = tmp_path / "audio-analysis/embeddings/embeddings.sqlite3"
+    legacy.parent.mkdir(parents=True)
+    legacy.touch()
     assert EmbeddingStore().path == tmp_path / "audio-analysis/embeddings/embeddings.sqlite3"
 
 

@@ -6,14 +6,12 @@ from the source logs. Only successfully parsed, unchanged logs are published.
 import json
 import logging
 import math
-import os
 from pathlib import Path
 import sqlite3
-import sys
 from threading import Lock
 from dataclasses import fields
 
-from src.ApplicationIdentity import STORAGE_DIRECTORY
+from src.ResourcePaths import cache_path
 from src.AudioPacket import AudioPacket
 
 _LOG = logging.getLogger(__name__)
@@ -22,13 +20,7 @@ _TABLE = "recording_inventory_v1"
 
 
 def default_catalogue_path():
-    if sys.platform == "win32":
-        base = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
-    elif sys.platform == "darwin":
-        base = Path.home() / "Library" / "Caches"
-    else:
-        base = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
-    return base / STORAGE_DIRECTORY / "recordings.sqlite3"
+    return cache_path("recordings.sqlite3")
 
 
 def _scalar(value):
