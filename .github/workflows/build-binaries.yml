@@ -31,10 +31,6 @@ jobs:
           - label: macOS Apple Silicon
             runner: macos-26
             platform: macos-arm64
-          - label: macOS Intel
-            runner: macos-26-intel
-            platform: macos-x64
-
     steps:
       - name: Checkout
         uses: actions/checkout@v6
