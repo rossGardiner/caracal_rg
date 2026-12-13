@@ -126,16 +126,16 @@ def verify_classifier_models(root: Path, expected: tuple[str, ...] = ("lion",)) 
     if not root.is_dir():
         raise SystemExit(f"Missing bundled classifier library: {root}")
     names = tuple(sorted(p.name for p in root.iterdir()
-                         if p.is_dir() and not p.name.startswith(".")))
+                         if p.is_file() and p.suffix.lower() == ".audioclassifier" and not p.name.startswith(".")))
     for name in expected:
         if name not in names:
             raise SystemExit(f"Missing bundled classifier: {root / name}")
     for name in names:
-        directory = root / name
+        package = root / name
         try:
-            ModelLibrary.load(directory)
+            ModelLibrary.load(package)
         except Exception as exc:
-            raise SystemExit(f"Invalid bundled classifier at {directory}: {exc}") from exc
+            raise SystemExit(f"Invalid bundled classifier at {package}: {exc}") from exc
     return names
 
 
