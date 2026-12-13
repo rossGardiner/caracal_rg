@@ -18,7 +18,7 @@ class ReviewChunk:
 
 
 def extract(filename, name, **namespace):
-    tree = ast.parse((ROOT / filename).read_text())
+    tree = ast.parse((ROOT / filename).read_text(encoding="utf-8"))
     node = next(n for n in ast.walk(tree)
                 if isinstance(n, (ast.ClassDef, ast.FunctionDef)) and n.name == name)
     exec(compile(ast.Module(body=[node], type_ignores=[]), filename, 'exec'), namespace)

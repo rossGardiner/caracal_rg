@@ -25,7 +25,7 @@ from src.CachedEmbeddingSource import open_embedding_corpus
 @pytest.fixture
 def controller():
     source = Path(__file__).resolve().parents[1] / 'src' / 'DetectionsController.py'
-    tree = ast.parse(source.read_text())
+    tree = ast.parse(source.read_text(encoding="utf-8"))
     original = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'DetectionsController')
     methods = [n for n in original.body if isinstance(n, ast.FunctionDef) and n.name in (
         '_scan_definition', '_scan_blocker', 'scan_blocker_for', 'generate',

@@ -50,7 +50,7 @@ def preparation(monkeypatch):
     monkeypatch.setattr(creator, '_create_runtime', staticmethod(build_runtime))
     # Extract the actual controller method and result type; Qt is not needed
     # by either, and this avoids mocking the entire controller/view graph.
-    tree = ast.parse((SRC / 'ActiveLearningController.py').read_text())
+    tree = ast.parse((SRC / 'ActiveLearningController.py').read_text(encoding="utf-8"))
     result = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == '_PreparedContext')
     controller = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == 'ActiveLearningController')
     methods = [node for node in controller.body if isinstance(node, ast.FunctionDef) and node.name in ('_prepare_definition', '_resolve_classifier_corpus', 'scan_corpus_job')]

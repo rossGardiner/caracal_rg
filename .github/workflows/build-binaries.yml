@@ -52,7 +52,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libegl1 libgl1 libasound2 libpulse0 libxcb-cursor0
+          sudo apt-get install -y libegl1 libgl1 libasound2 libpulse0 libxcb-cursor0 libva-drm2
 
       # The latest Numba/llvmlite releases lack Intel macOS wheels.
       # Resolve the whole requirements set using the supported versions;

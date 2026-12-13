@@ -166,8 +166,9 @@ class CaracalStreamer(PipelineLink, AudioPacketSource):
                 
     def build_audio_packet_from_session(self, session, syslog_file: str) -> AudioPacket:
 
+        session_dir = Path(syslog_file).parent
         audio_paths = [
-            os.path.join(os.path.dirname(syslog_file), audio_file.subpath)
+            str(session_dir / audio_file.subpath)
             for audio_file in session.audioFiles
         ]
 

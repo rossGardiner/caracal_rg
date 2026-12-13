@@ -1,6 +1,7 @@
 """Partition membership, held-out learning and annotation regression tests."""
 import json
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -279,15 +280,16 @@ def test_partition_folder_choices_contain_whole_recordings():
     ctx = context()
     ctx.packets['c'] = SimpleNamespace(audio_content_id='multi', duration=20,
         audio_paths=['/data/one/nested/a.wav', '/data/one/other/b.wav'])
-    assert dict(partition_folders(ctx)) == {'/data': 4, '/data/one': 2, '/data/two': 2}
+    root = Path('/data').absolute()
+    assert dict(partition_folders(ctx)) == {str(root): 4, str(root / 'one'): 2, str(root / 'two'): 2}
     part = PartitionCatalog().create(ctx, 'Folder', folder='/data/one').get(1)
     assert {ref.recording_id for ref in part.refs} == {'a', 'c'}
     assert partition_folders(SimpleNamespace(packets={})) == ()
     ctx.packets['d'] = SimpleNamespace(audio_content_id='nested', duration=10,
         audio_paths=['/data/one/nested/deep/d.wav'])
     assert dict(partition_folders(ctx)) == {
-        '/data': 5, '/data/one': 3, '/data/one/nested': 1,
-        '/data/one/nested/deep': 1, '/data/two': 2}
+        str(root): 5, str(root / 'one'): 3, str(root / 'one/nested'): 1,
+        str(root / 'one/nested/deep'): 1, str(root / 'two'): 2}
 
 
 def test_large_random_selection_and_complement():
