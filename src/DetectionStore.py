@@ -93,6 +93,7 @@ class DetectionStore:
                     created_at TEXT NOT NULL,
                     scored_count INTEGER NOT NULL,
                     detection_count INTEGER NOT NULL,
+                    scope TEXT NOT NULL DEFAULT 'All data',
                     verification_revision INTEGER NOT NULL DEFAULT 0
                 );
                 CREATE INDEX IF NOT EXISTS idx_detection_runs_classifier
@@ -166,6 +167,8 @@ class DetectionStore:
             with connection:
                 if 'verification' not in {row[1] for row in connection.execute('PRAGMA table_info(detections)')}:
                     connection.execute("ALTER TABLE detections ADD COLUMN verification TEXT NOT NULL DEFAULT 'Unreviewed' CHECK (verification IN ('Unreviewed', 'Confirmed', 'Rejected', 'Uncertain'))")
+                if 'scope' not in {row[1] for row in connection.execute('PRAGMA table_info(detection_runs)')}:
+                    connection.execute("ALTER TABLE detection_runs ADD COLUMN scope TEXT NOT NULL DEFAULT 'All data'")
                 if 'verification_revision' not in {row[1] for row in connection.execute('PRAGMA table_info(detection_runs)')}:
                     connection.execute('ALTER TABLE detection_runs ADD COLUMN verification_revision INTEGER NOT NULL DEFAULT 0')
 
@@ -225,7 +228,7 @@ class DetectionStore:
         with self._run_write_lock, self._connect() as connection:
             with connection:
                 connection.execute(
-                    "INSERT INTO detection_runs (run_id, classifier_id, model_id, pipeline_hash, embedding_name, threshold, created_at, scored_count, detection_count) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0)",
+                    "INSERT INTO detection_runs (run_id, classifier_id, model_id, pipeline_hash, embedding_name, threshold, created_at, scope, scored_count, detection_count) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0)",
                     (
                         run.run_id,
                         run.classifier_id,
@@ -234,6 +237,7 @@ class DetectionStore:
                         run.embedding_space.embedding_name,
                         run.threshold,
                         run.created_at,
+                        run.scope,
                     ),
                 )
                 writer = _DetectionRunWriter(connection, run)
@@ -808,6 +812,7 @@ class DetectionStore:
                 embedding_name=row["embedding_name"],
             ),
             threshold=row["threshold"],
+            scope=row["scope"],
             created_at=row["created_at"],
             scored_count=row["scored_count"],
             detection_count=row["detection_count"],

@@ -82,3 +82,39 @@ def test_atomic_save_failure_preserves_archive(project, monkeypatch):
         save((definition("Changed"),))
     assert path.read_bytes() == original
     assert not list(path.parent.glob(".audio-project-*.tmp"))
+
+
+def test_partition_archive_roundtrip_and_legacy_import(tmp_path):
+    from src.Partitions import PartitionCatalog
+    from src.EmbeddingCorpus import EmbeddingRef
+    path = tmp_path / 'large.audioproj'
+    data = {'next_number': 2, 'space': {'pipeline_hash': 'p', 'embedding_name': 'm'}, 'chunk_duration': 5,
+            'partitions': [{'number': 1, 'name': 'Large', 'blocks': [['r', 'c', [0, 350000]]]}]}
+    session = {'partitions': data}
+    ProjectFile.save(path, pipelines=[], session=session,
+                     detection_store=DetectionStore(tmp_path / 'd.sqlite3'),
+                     classifier_store=ActiveLearningClassifierStore(tmp_path / 'c.sqlite3'))
+    assert session['partitions'] == data
+    opened = ProjectFile.open_into(path, tmp_path / 'opened')
+    assert PartitionCatalog.from_dict(opened['session']['partitions']).get(1).members[-1].ref == EmbeddingRef('r', 349999)
+    with ZipFile(path) as archive:
+        assert archive.getinfo(ProjectFile.PARTITIONS).file_size < 1000
+        databases = {k: archive.read(k) for k in ProjectFile.DATABASES}
+        manifest = json.loads(archive.read(ProjectFile.MANIFEST))
+    with ZipFile(path, 'w') as archive:
+        archive.writestr(ProjectFile.MANIFEST, json.dumps(manifest))
+        for key, value in databases.items():
+            archive.writestr(key, value)
+    with pytest.raises(ValueError, match='partition'):
+        ProjectFile.inspect(path)
+    manifest['version'] = 3
+    manifest['session'] = session
+    part = data['partitions'][0]
+    del part['blocks']
+    part['members'] = [{'ref': {'recording_id': 'r', 'chunk_index': 5}, 'content_id': 'c'}]
+    with ZipFile(path, 'w') as archive:
+        archive.writestr(ProjectFile.MANIFEST, json.dumps(manifest))
+        for key, value in databases.items():
+            archive.writestr(key, value)
+    legacy = ProjectFile.inspect(path)
+    assert PartitionCatalog.from_dict(legacy['session']['partitions']).get(1).refs == (EmbeddingRef('r', 5),)

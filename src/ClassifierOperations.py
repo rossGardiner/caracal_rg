@@ -4,26 +4,30 @@ Inputs are snapshots; no widget or live application model is mutated here.
 """
 from dataclasses import replace
 
-from src.ActiveLearner import ActiveLearningRoundResult, ActiveLearningProgress, ActiveLearningStage
+from src.ActiveLearner import ActiveLearningRoundResult
 from src.LearningEdits import set_labels, skip_candidate
-from src.LearningMetrics import LearningRound, evaluate_partition
+from src.LearningMetrics import LearningRound, EpochRecall, positive_sets
 from src.ReviewSession import ReviewSession
 from src.ModelLibrary import ModelLibrary, refinement_definition, validate_state
 
 
-def run_and_commit_round(store, definitions, definition, learner, *, find_examples, train, progress_callback, evaluation_partition=None):
+def run_and_commit_round(store, definitions, definition, learner, *, find_examples, train, progress_callback, test_partitions=()):
     store.assert_current()
     result = learner.run_round(find_examples=find_examples, train=train,
                                probe_refs=definition.learning_probes, progress_callback=progress_callback)
     if not isinstance(result, ActiveLearningRoundResult):
         raise TypeError("Invalid learning round result")
-    if evaluation_partition is not None:
-        evaluation = evaluate_partition(learner.corpus, learner.classifier, evaluation_partition, definition.name,
-            lambda completed, total: progress_callback(ActiveLearningProgress(ActiveLearningStage.EVALUATION, completed, total)) if progress_callback else None)
-        result = replace(result, evaluation=evaluation)
+    row = LearningRound.from_result(definition, result)
     trained = result.training is not None
+    if test_partitions and learner.classifier.is_fitted:
+        threshold = definition.active_learning_parameters.recall_threshold
+        metrics = []
+        for sample in positive_sets(test_partitions):
+            hits = sample.detected(learner.corpus, learner.classifier, threshold)
+            metrics.append(EpochRecall(sample.key, len(sample.refs), (hits,), threshold))
+        row = replace(row, tests=tuple(metrics))
     updated = replace(definition,
-                      learning_history=definition.learning_history + (LearningRound.from_result(definition, result),),
+                      learning_history=definition.learning_history + (row,),
                       learning_probes=result.probe_refs,
                       learning_label_edits=0 if trained else definition.learning_label_edits,
                       weights_stale=False if trained else definition.weights_stale)
@@ -63,7 +67,7 @@ def export(store, item, filename, *, overwrite=True):
     return ModelLibrary.export(filename, item, state, revision, overwrite=overwrite)
 
 
-def edit_snapshot(snapshot, store, args=None, *, advance_review=False):
+def edit_snapshot(snapshot, store, args=None, *, advance_review=False, context=None):
     """Only the detached state is edited. Publish it after the durable save."""
     if snapshot.learner is not None:
         snapshot.learner = snapshot.learner.fork_for_edit()
@@ -71,7 +75,7 @@ def edit_snapshot(snapshot, store, args=None, *, advance_review=False):
         success, message = skip_candidate(snapshot, store)
         changed = False
     else:
-        success, changed, message = set_labels(snapshot, store, *args, advance_review=advance_review)
+        success, changed, message = set_labels(snapshot, store, *args, advance_review=advance_review, context=context)
     if not success:
         raise ValueError(message)
     return snapshot, changed, message

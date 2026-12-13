@@ -1,12 +1,12 @@
-"""One plot and one table of committed learning rounds."""
+"""Training diagnostics and independent test recall."""
 import pyqtgraph as pg
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QAbstractItemView, QGroupBox, QHeaderView, QSizePolicy, QHBoxLayout,
-    QTableWidget, QTableWidgetItem,
+    QWidget, QVBoxLayout, QTabWidget, QLabel, QComboBox, QTableWidget, QTableWidgetItem,
 )
 
-from src.LearningMetrics import finite_curve_data
+from src.LearningMetrics import finite_curve_data, positive_sets
 
 
 def _number(value):
@@ -39,10 +39,12 @@ def _curve(widget, name, color):
                        symbolSize=5, symbolPen=None, symbolBrush=color, connect='finite')
 
 
-def _update_curve(curve, values):
+def _update_curve(curve, values, runs=None):
     # Never give ScatterPlotItem NaN coordinates, even when every round is
     # missing a measurement. Cache the series, not the entire review state.
     x, y, connect = finite_curve_data(values)
+    if runs is not None:
+        x = [runs[i-1] for i in x]
     key = (tuple(x), tuple(y))
     if getattr(curve, '_learning_data_key', None) == key:
         return
@@ -84,10 +86,17 @@ class LearningDashboard(QGroupBox):
     def __init__(self, parent=None):
         super().__init__('Learning progress', parent)
         self._last_key = None
-        layout = QHBoxLayout(self)
+        self._catalog = None
+        self._history = ()
+        self._samples = {}
+        self.tabs = QTabWidget()
+        QVBoxLayout(self).addWidget(self.tabs)
+        training = QWidget()
+        self.tabs.addTab(training, 'Training')
+        layout = QHBoxLayout(training)
         self.metrics_plot = _plot('Prediction stability and uncertainty', 'Metric', 'Run')
         self.metrics_plot.setToolTip(
-            'Fixed held-out reference pool (automatic random sample or a selected partition). '
+            'Fixed reference sample. '
             'Kappa compares consecutive runs using a fixed 0.5 decision threshold. '
             'Blank means no comparison, missing references or undefined agreement. '
             'Entropy is normalised binary predictive entropy. Neither measures accuracy.')
@@ -101,6 +110,69 @@ class LearningDashboard(QGroupBox):
         self.history.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         layout.addWidget(self.history, 1)
 
+        page = QWidget()
+        self.tabs.addTab(page, 'Test')
+        column = QVBoxLayout(page)
+        bar = QHBoxLayout()
+        bar.addWidget(QLabel('Test partition'))
+        self.partition = QComboBox()
+        self.partition.setMinimumContentsLength(14)
+        self.partition.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        bar.addWidget(self.partition, 1)
+        self.status = QLabel()
+        self.status.setWordWrap(True)
+        bar.addWidget(self.status, 2)
+        column.addLayout(bar)
+        panels = QHBoxLayout()
+        column.addLayout(panels, 1)
+        self.recall_plot = _plot('Recall on labelled positive chunks', 'Recall (%)', 'Run')
+        self.recall_plot.setYRange(0, 100, padding=.03)
+        self.recall_curve = _curve(self.recall_plot, 'Recall', '#6bdfcb')
+        panels.addWidget(self.recall_plot, 1)
+        self.results = _table(('Run', 'Recall', 'Detected', 'Missed', 'Cutoff'), 170)
+        self.results.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.results.setToolTip('Detected counts labelled positives with scores at or above the recorded cutoff.')
+        panels.addWidget(self.results, 1)
+        self.partition.currentIndexChanged.connect(self._show_test)
+        self.tabs.currentChanged.connect(self._show_test)
+
+    def _show_test(self):
+        if self.tabs.currentIndex() != 1:
+            return
+        sample = self._samples.get(self.partition.currentData())
+        runs, hits, thresholds = [], [], []
+        if sample:
+            for number, row in enumerate(self._history, 1):
+                if not row.epochs and not row.tests:
+                    continue
+                metric = next((m for m in row.tests if m.key == sample.key), None)
+                runs.append(number)
+                hits.append(metric.hits[-1] if metric else None)
+                thresholds.append(metric.threshold if metric else None)
+        self._display(sample, runs, hits, thresholds)
+
+    def _display(self, sample, runs, hits, thresholds):
+        total = len(sample.refs) if sample else 0
+        recall = [None if n is None else 100 * n / total for n in hits]
+        _update_curve(self.recall_curve, recall, runs)
+        self.recall_plot.setXRange(.5, max(1.5, len(self._history) + .5), padding=0)
+        self.results.setRowCount(len(hits))
+        for i, n in enumerate(reversed(hits)):
+            threshold = thresholds[-1-i]
+            values = ('—', '—', '—') if n is None else (f'{100*n/total:.1f}%', n, total-n)
+            cutoff = '—' if threshold is None else f'{threshold:.2f}'
+            number = runs[-1-i]
+            action = 'Train' if self._history[number - 1].epochs else 'Find'
+            _set_row(self.results, i, (f'{number} · {action}', *values, cutoff))
+        if not sample:
+            self.status.setText('No Test partitions with labelled positives.')
+        elif not hits or thresholds[-1] is None:
+            self.status.setText('Train or use Find with a fitted model to measure recall.')
+        elif hits[-1] is None:
+            self.status.setText('Score unavailable. Check cached embeddings.')
+        else:
+            self.status.setText(f'{hits[-1]:,} of {total:,} labelled positives detected at ≥ {thresholds[-1]:.2f}')
+
     def render(self, model):
         definition = model.selected_classifier
         self.setVisible(definition is not None)
@@ -108,20 +180,28 @@ class LearningDashboard(QGroupBox):
             self._last_key = None
             return
         history = definition.learning_history
-        key = (definition.classifier_id, tuple(
-            (row.timestamp, row.positives, row.negatives, row.imported, row.epochs,
-             row.bootstrap, row.kappa, row.entropy, row.evaluation) for row in history),
-            dict(model.partitions.evaluation).get(definition.classifier_id))
-        if key == self._last_key:
+        # Review edits replace the history tuple without changing measured results.
+        key = (definition.classifier_id, tuple((r.timestamp, r.epochs, r.tests, r.kappa, r.entropy,
+                                               r.positives, r.negatives, r.imported, r.bootstrap)
+                                              for r in history))
+        if key == self._last_key and model.partitions is self._catalog:
             return
         self._last_key = key
+        self._history = history
+        if self._catalog is not model.partitions:
+            self._catalog = model.partitions
+            self._samples = {s.key: s for s in positive_sets(self._catalog.tests)}
+            previous = self.partition.currentData()
+            self.partition.blockSignals(True)
+            self.partition.clear()
+            for sample in self._samples.values():
+                self.partition.addItem(sample.title, sample.key)
+            self.partition.setCurrentIndex(max(0, self.partition.findData(previous)))
+            self.partition.blockSignals(False)
+        self._show_test()
         _update_curve(self.kappa_curve, [row.kappa for row in history])
         _update_curve(self.entropy_curve, [row.entropy for row in history])
         self.metrics_plot.setXRange(.5, max(1.5, len(history) + .5), padding=0)
-        validation = key[-1] is not None or any(row.evaluation is not None for row in history)
-        headers = ("Run", "Positive", "Negative", "Kappa", "Entropy") + (("Validation F1",) if validation else ())
-        self.history.setColumnCount(len(headers))
-        self.history.setHorizontalHeaderLabels(headers)
         self.history.setRowCount(len(history))
         for index, row in enumerate(reversed(history)):
             run = f"{len(history) - index} · {'Train' if row.epochs else 'Find'}"
@@ -130,12 +210,3 @@ class LearningDashboard(QGroupBox):
                      (row.timestamp + (' · Training' if row.epochs else ' · Find only'),
                       f'{row.positives} labelled + {row.imported} imported',
                       f'{row.negatives} human labels; {row.bootstrap} bootstrap negatives used', '', ''))
-            if validation:
-                result = row.evaluation
-                cell = QTableWidgetItem(_number(result.f1 if result else None))
-                if result is not None:
-                    cell.setToolTip(f'Partition {result.number} — {result.name} ({result.target})\n'
-                                    f'Positive: {result.positives}; negative: {result.negatives}\n'
-                                    f'True positive: {result.true_positive}; true negative: {result.true_negative}\n'
-                                    'Repeated validation is not an independent final test.')
-                self.history.setItem(index, 5, cell)

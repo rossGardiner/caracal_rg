@@ -137,9 +137,11 @@ class PipelineRunner(QObject):
         self._chunks_processed = 0
         self._audio_seconds_processed = 0.0
 
-    def start(self, pipeline_builder: Callable[[], Pipeline], *, incremental=False) -> bool:
+    def start(self, pipeline_builder: Callable[[], Pipeline], *, incremental=False, selection_factory=None) -> bool:
         """Build and run a fresh pipeline on a daemon thread."""
 
+        if selection_factory is not None and not incremental:
+            raise ValueError("Partition selection requires incremental processing")
         if not callable(pipeline_builder):
             raise TypeError("pipeline_builder must be callable")
 
@@ -154,7 +156,7 @@ class PipelineRunner(QObject):
 
             self._thread = threading.Thread(
                 target=self._run,
-                args=(pipeline_builder, incremental),
+                args=(pipeline_builder, incremental, selection_factory),
                 name="pipeline-runner",
                 daemon=True,
             )
@@ -218,7 +220,7 @@ class PipelineRunner(QObject):
 
         self.stop()
 
-    def _run(self, pipeline_builder: Callable[[], Pipeline], incremental=False):
+    def _run(self, pipeline_builder: Callable[[], Pipeline], incremental=False, selection_factory=None):
         run_started = False
         terminal = self.finished
         terminal_args = ()
@@ -244,7 +246,7 @@ class PipelineRunner(QObject):
 
             if incremental:
                 from src.EmbeddingWorkPlanner import IncrementalWork
-                work = IncrementalWork(pipeline, lambda: gate.next_audio(None))
+                work = IncrementalWork(pipeline, lambda: gate.next_audio(None), selection_factory)
                 work.loader.incremental_work = work
             pipeline.append(benchmark)
             if not incremental:

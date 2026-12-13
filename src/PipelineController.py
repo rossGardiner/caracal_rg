@@ -433,7 +433,7 @@ class PipelineController(QObject):
         self._move_stage(index, index + 1)
 
     @Slot()
-    def start(self, *, incremental=False):
+    def start(self, *, incremental=False, selection_factory=None):
         """Start a fresh instance of the selected pipeline."""
 
         if self.is_busy:
@@ -451,7 +451,7 @@ class PipelineController(QObject):
                 self.pipeline_factory.build,
                 definition,
             ),
-            incremental=incremental,
+            incremental=incremental, selection_factory=selection_factory,
         ):
             self.model.status = PipelineRunStatus.FAILED
             self._show_model_error("A pipeline is already running")

@@ -11,9 +11,9 @@ from src.BinaryEmbeddingClassifier import (
     BinaryClassifierTrainingResult,
     BinaryEmbeddingClassifier,
 )
-from src.EmbeddingCorpus import EmbeddingCorpus, EmbeddingRef
+from src.EmbeddingCorpus import EmbeddingCorpus, EmbeddingRef, RefExclusions
 from src.LearningMetrics import (ProbeRefs, select_probe_refs, evaluate_probe,
-                                 bounded_batch_size, MAX_SCORING_BATCH_BYTES, PartitionEvaluation)
+                                 bounded_batch_size, MAX_SCORING_BATCH_BYTES)
 
 
 class BinaryLabel(Enum):
@@ -42,7 +42,6 @@ class ActiveLearningStage(Enum):
     RANDOM_REVIEW = "Selecting random review examples"
     REFERENCE_POOL = "Selecting reference samples"
     METRICS = "Measuring prediction stability"
-    EVALUATION = "Evaluating held-out partition"
 
 
 @dataclass(frozen=True)
@@ -86,6 +85,7 @@ class ActiveLearningParameters:
     uncertainty_decision_boundary: float = 0.5
     scoring_batch_size: int = 8192
     random_seed: int = 0
+    recall_threshold: float = 0.5
 
     def __post_init__(self):
         queue_size = int(self.review_queue_size)
@@ -95,6 +95,10 @@ class ActiveLearningParameters:
             float(self.likely_positive_fraction),
             float(self.random_fraction),
         )
+        threshold = float(self.recall_threshold)
+        if not 0 <= threshold <= 1:
+            raise ValueError("Recall threshold must be between 0 and 1")
+        object.__setattr__(self, "recall_threshold", threshold)
         boundary = float(self.uncertainty_decision_boundary)
 
         if queue_size <= 0:
@@ -154,7 +158,6 @@ class ActiveLearningRoundResult:
     probe_refs: ProbeRefs = ProbeRefs()
     kappa: Optional[float] = None
     entropy: Optional[float] = None
-    evaluation: Optional[PartitionEvaluation] = None
 
 
 class ActiveLearner:
@@ -277,8 +280,8 @@ class ActiveLearner:
         random_start = not train and find_examples and not self.classifier.is_fitted and not self.positive_count
         if not train and (not find_examples or (not self.classifier.is_fitted and not random_start)):
             raise RuntimeError("Finding examples without training requires fitted weights or a random start")
-        if self.labelled_refs & self.excluded_refs:
-            raise ValueError("Existing training labels overlap held-out partitions.")
+        if any(ref in self.excluded_refs for ref in self.labelled_refs):
+            raise ValueError("Existing labels overlap audio outside the selected Train partitions.")
         if self.reference_partition:
             if probe_refs.global_refs and probe_refs.global_refs != self.reference_partition:
                 raise ValueError("Reference partition differs from the saved metric baseline.")
@@ -302,11 +305,11 @@ class ActiveLearner:
         if not probe_refs.global_refs and (self.positive_count or self.classifier.is_fitted or random_start):
             self._emit_progress(progress_callback, ActiveLearningStage.REFERENCE_POOL, completed=0, total=total)
             probe_refs = select_probe_refs(
-                self.corpus, self.labelled_refs | self.excluded_refs,
+                self.corpus, RefExclusions(self.labelled_refs, self.excluded_refs),
                 lambda scanned: self._emit_progress(progress_callback, ActiveLearningStage.REFERENCE_POOL,
                     completed=scanned, total=total if total and scanned <= total else None))
-        reserved = frozenset(probe_refs.global_refs) | self.excluded_refs
-        if reserved & self.labelled_refs:
+        reserved = RefExclusions(frozenset(probe_refs.global_refs), self.excluded_refs)
+        if any(ref in reserved for ref in self.labelled_refs):
             raise ValueError("Reference samples must remain unlabelled")
 
         if random_start:
@@ -314,7 +317,7 @@ class ActiveLearner:
             # Sample only references, leaving the fixed metric pool untouched.
             self._emit_progress(progress_callback, ActiveLearningStage.RANDOM_REVIEW, completed=0, total=total)
             refs = self.corpus.sample_refs(
-                self.parameters.review_queue_size, exclude_refs=self.labelled_refs | reserved,
+                self.parameters.review_queue_size, exclude_refs=RefExclusions(self.labelled_refs, reserved),
                 progress_callback=lambda scanned: self._emit_progress(
                     progress_callback, ActiveLearningStage.RANDOM_REVIEW,
                     completed=scanned, total=total if total and scanned <= total else None))
@@ -431,7 +434,7 @@ class ActiveLearner:
         bootstrap_batch = self.corpus.sample(
             bootstrap_count,
             seed=self.parameters.random_seed,
-            exclude_refs=self.labelled_refs | frozenset(reserved),
+            exclude_refs=RefExclusions(self.labelled_refs, reserved),
             progress_callback=(
                 None
                 if bootstrap_count == 0
@@ -446,7 +449,7 @@ class ActiveLearner:
 
     def _score_corpus(self, progress_callback=None, *, total=None, reserved=()):
         selector = _ReviewSelector(self.parameters)
-        labelled = self.labelled_refs | frozenset(reserved)
+        labelled = RefExclusions(self.labelled_refs, reserved)
 
         self._emit_progress(
             progress_callback,

@@ -1,12 +1,13 @@
 """Small project partition manager; playback uses the existing shared viewer."""
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
     QDoubleSpinBox, QFormLayout, QHBoxLayout, QHeaderView,
-    QLabel, QLineEdit, QInputDialog, QMenu, QMessageBox, QPushButton, QSpinBox, QStackedWidget, QTableWidget, QToolButton,
+    QLabel, QLineEdit, QListWidget, QListWidgetItem, QInputDialog, QMenu, QMessageBox, QPushButton, QSpinBox, QStackedWidget, QTableWidget, QToolButton,
     QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
-from src.Partitions import MAX_PARTITION_CHUNKS, MainChunkIndex, partition_folders
+from src.Partitions import MainChunkIndex, partition_folders
 from src.DetectionMetadata import DetectionMetadata
 from src.DetectionsView import DetectionTableModel, DetectionTableView
 from src.RecordingInspection import duration_text
@@ -47,6 +48,9 @@ class CreatePartitionDialog(QDialog):
         layout.addLayout(form)
         self.name = QLineEdit()
         form.addRow('Name', self.name)
+        self.usage = QComboBox()
+        self.usage.addItems(['Test', 'Train'])
+        form.addRow('Usage', self.usage)
         self.scope = QComboBox()
         self.scope.addItem('Entire dataset', 'all')
         if selected:
@@ -88,7 +92,7 @@ class CreatePartitionDialog(QDialog):
         self.percentage.setSuffix(' %')
         self.percentage.setValue(5)
         self.count = QSpinBox()
-        self.count.setRange(1, MAX_PARTITION_CHUNKS)
+        self.count.setRange(1, min(2**31 - 1, max(1, MainChunkIndex(context).count)))
         self.count.setValue(100)
         self.sample_size = QStackedWidget()
         self.sample_size.addWidget(self.percentage)
@@ -135,7 +139,7 @@ class CreatePartitionDialog(QDialog):
                 end=self.end.value() if self.restrict.isChecked() else None,
                 random_count=self.count.value() if random and unit == 'count' else None,
                 random_percentage=self.percentage.value() if random and unit == 'percentage' else None,
-                seed=self.seed.value())
+                seed=self.seed.value(), usage=self.usage.currentText())
         except ValueError as exc:
             QMessageBox.warning(self, 'Could not create partition', str(exc))
             return
@@ -160,13 +164,13 @@ class PartitionPanel(QWidget):
         self.can_edit = can_edit
         self._parts = ()
         self._page = 0
-        self._main = MainChunkIndex(context)
+        self._main = MainChunkIndex(context, catalog.partitions)
         self._metadata = DetectionMetadata()
         self._metadata.set_context(context)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        note = QLabel('Main shows all audio. Numbered partitions are held out of learning. '
-                      'Merge into Main to return audio to learning; ground truth is not a training label.')
+        note = QLabel('Main and other Train partitions are available for learning. '
+                      'Test partitions are excluded from learning and may share chunks across species.')
         note.setWordWrap(True)
         layout.addWidget(note)
         self.parts = _table(('ID', 'Name', 'Chunks', 'Duration', 'Usage', 'Annotations for target'))
@@ -174,13 +178,14 @@ class PartitionPanel(QWidget):
         layout.addWidget(self.parts, 1)
         row = QHBoxLayout()
         self.create = _button('Create partition…', self._create, row)
+        self.import_labels = _button('Import ground truth…', self._import_labels, row)
         self.merge = _button('Merge partition…', self._merge, row)
         self.delete = _button('Delete partition', self._delete, row)
         row.addStretch()
         layout.addLayout(row)
         self.target = QComboBox()
         self.target.setEditable(True)
-        self.target.addItems([item.name for item in classifiers])
+        self._sync_targets()
         self.target.setPlaceholderText('Enter target class')
         self.target.lineEdit().setPlaceholderText('Enter target class')
         form = QFormLayout()
@@ -201,7 +206,7 @@ class PartitionPanel(QWidget):
         layout.addWidget(self.chunks, 2)
         row = QHBoxLayout()
         self.listen = _button('Listen', self._listen, row)
-        self.all_chunks = _button('Select all chunks', self.chunks.selectAll, row)
+        self.all_chunks = _button('Select page', self.chunks.selectAll, row)
         self.label_buttons = []
         for value, label in (('present', 'Present'), ('absent', 'Absent'), ('uncertain', 'Uncertain'), (None, 'Clear label')):
             self.label_buttons.append(_button(label, lambda checked=False, v=value: self._annotate(v), row))
@@ -231,6 +236,17 @@ class PartitionPanel(QWidget):
         self.chunks.selectionModel().selectionChanged.connect(self._update_actions)
         self._refresh()
 
+    def _sync_targets(self):
+        current = self.target.currentText()
+        names = [item.name for item in self.classifiers]
+        names.extend(part.species for part in self.catalog.partitions if part.species)
+        self.target.blockSignals(True)
+        self.target.clear()
+        self.target.addItems(list(dict.fromkeys(names)))
+        if current and (current in names or not any(p.species == current for p in self._parts)):
+            self.target.setEditText(current)
+        self.target.blockSignals(False)
+
     def _current(self):
         row = self.parts.currentRow()
         return self._parts[row - 1] if 0 < row <= len(self._parts) else None
@@ -240,18 +256,11 @@ class PartitionPanel(QWidget):
         self._parts = self.catalog.partitions
         self._metadata.set_partitions(self.catalog)
         self.parts.blockSignals(True)
-        rows = [(0, 'Main', self._main.count, duration_text(self._main.duration), 'All data', '—')]
-        references = set(dict(self.catalog.stability).values())
-        validations = set(dict(self.catalog.evaluation).values())
+        rows = [(0, 'Main', self._main.count, duration_text(self._main.duration), 'Train', '—')]
         for p in self._parts:
-            duration = sum(self.context.grid.chunk_bounds(m.ref.chunk_index,
-                self.context.packets[m.ref.recording_id].duration)[1] -
-                self.context.grid.chunk_bounds(m.ref.chunk_index,
-                self.context.packets[m.ref.recording_id].duration)[0] for m in p.members)
-            usage = ' / '.join(role for role, assigned in (('Reference', references), ('Validation', validations))
-                               if p.number in assigned) or 'Held out'
-            rows.append((p.number, p.name, len(p.members), duration_text(duration), usage,
-                         f'{len(p.labels_for(self.target.currentText()))}/{len(p.members)}'))
+            duration = p.members.duration(self.context)
+            rows.append((p.number, p.name, len(p.members), duration_text(duration), p.usage,
+                         f'{len(p.labels_for(p.species or self.target.currentText()))}/{len(p.members)}'))
         _fill(self.parts, rows)
         row = next((i+1 for i,p in enumerate(self._parts) if previous and p.number == previous.number), 0)
         self.parts.setCurrentCell(row, 0)
@@ -265,29 +274,32 @@ class PartitionPanel(QWidget):
 
     def _show_chunks(self):
         p = self._current()
+        self.target.setEnabled(not (p and p.species))
+        if p and p.species and self.target.currentText() != p.species:
+            self.target.blockSignals(True)
+            self.target.setEditText(p.species)
+            self.target.blockSignals(False)
+        count = self._main.count if p is None else len(p.members)
+        self._page = min(self._page, max(0, (count - 1) // self.PAGE_SIZE))
+        offset = self._page * self.PAGE_SIZE
         if p is None:
-            self._page = min(self._page, max(0, (self._main.count - 1) // self.PAGE_SIZE))
-            offset = self._page * self.PAGE_SIZE
             refs = self._main.page(offset, self.PAGE_SIZE)
             labels = self.catalog.main_labels(self.context, self.target.currentText())
             def label(ref):
                 return labels.get((self.context.packets[ref.recording_id].audio_content_id, ref.chunk_index))
-            self.page_status.setText(f'{offset+1 if refs else 0:,}–{offset+len(refs):,} of {self._main.count:,} chunks')
-            self.prev.setEnabled(offset > 0)
-            self.next.setEnabled(offset + len(refs) < self._main.count)
         else:
-            refs = p.refs
+            refs = tuple(m.ref for m in p.members[offset:offset + self.PAGE_SIZE])
             labels = p.labels_for(self.target.currentText())
             label = labels.get
-            self.page_status.setText(f'{len(refs):,} chunks')
-            self.prev.setEnabled(False)
-            self.next.setEnabled(False)
+        self.page_status.setText(f'{offset+1 if refs else 0:,}–{offset+len(refs):,} of {count:,} chunks')
+        self.prev.setEnabled(offset > 0)
+        self.next.setEnabled(offset + len(refs) < count)
         self.chunk_model.set_page(refs, [dict(self._metadata.resolve_ref(self.context.space, ref),
                                 ground_truth=(label(ref) or 'Unlabelled').capitalize()) for ref in refs])
         self._update_actions()
 
     def _change_page(self, delta, *, keyboard=False):
-        if self._current() is not None or not (self.prev.isEnabled() if delta < 0 else self.next.isEnabled()):
+        if not (self.prev.isEnabled() if delta < 0 else self.next.isEnabled()):
             return
         self._page += delta
         self._show_chunks()
@@ -300,13 +312,15 @@ class PartitionPanel(QWidget):
         p = self._current()
         chosen = bool(self._selected_refs())
         self.create.setEnabled(not self.classifiers)
+        self.import_labels.setEnabled(not self.classifiers)
+        self.import_labels.setToolTip('Import before creating classifiers to keep Test data independent.')
         self.delete.setEnabled(not self.classifiers and p is not None)
         fixed = p is not None and p.number in dict(self.catalog.stability).values()
         self.merge.setEnabled(p is not None and not fixed)
         self.merge.setToolTip('A fixed stability reference must remain held out.' if fixed else
                               'Combine partitions, or return audio to Main while retaining ground truth.')
         self.create.setToolTip('Create partitions before creating classifiers.' if self.classifiers else
-                               'Select and hold out a subset of Main.')
+                               'Assign unpartitioned chunks to Train or Test.')
         self.delete.setToolTip('Delete the partition and its ground truth, not the audio or embeddings.')
         self.listen.setEnabled(chosen and self.preview is not None)
         self.all_chunks.setEnabled(p is not None)
@@ -320,10 +334,20 @@ class PartitionPanel(QWidget):
             QMessageBox.warning(self, 'Partitions', str(exc))
             return
         self.catalog = updated
+        self._sync_targets()
+        self._main = MainChunkIndex(self.context, updated.partitions)
         self._refresh()
         if select is not None:
             row = next((i+1 for i,p in enumerate(self._parts) if p.number == select), 0)
             self.parts.setCurrentCell(row, 0)
+
+    def _import_labels(self):
+        if self.classifiers or not self.can_edit():
+            return
+        from src.GroundTruthDialog import GroundTruthDialog
+        dialog = GroundTruthDialog(self.catalog, self.context, self)
+        if dialog.exec() == QDialog.DialogCode.Accepted and dialog.result_catalog is not None:
+            self._apply(dialog.result_catalog, select=self.catalog.next_number)
 
     def _create(self):
         if not self.can_edit():
@@ -336,20 +360,26 @@ class PartitionPanel(QWidget):
         p = self._current()
         if p is None or not self.can_edit():
             return
-        fixed = set(dict(self.catalog.stability).values()) | set(dict(self.catalog.evaluation).values())
-        targets = [(0, '0 — Main (return to learning)')]
+        fixed = set(dict(self.catalog.stability).values())
+        targets = [(0, '0 — Main (Train)')]
         if p.number not in fixed:
             targets.extend((other.number, f'{other.number} — {other.name}') for other in self._parts
-                           if other.number != p.number and other.number not in fixed
-                           and len(other.members) + len(p.members) <= MAX_PARTITION_CHUNKS)
+                           if other.usage == p.usage and bool(other.species) == bool(p.species)
+                           and other.number != p.number and other.number not in fixed)
         names = [name for _, name in targets]
         choice, ok = QInputDialog.getItem(self, 'Merge partition', f'Merge {p.name} into:', names, 0, False)
         if not ok:
             return
         destination = targets[names.index(choice)][0]
-        message = (f'Return {len(p.members):,} chunks to learning and end any future validation on this partition? '
+        message = ('Release this partition and end future testing? Shared chunks stay held out. '
                    'Ground truth and historical results are retained. Released audio is no longer independent test data.'
                    if destination == 0 else 'Combine the selected partitions and retain their ground truth?')
+        if destination and p.species:
+            target = self.catalog.get(destination)
+            message = (f'Merge “{p.species}” into “{target.species}”? The combined Test partition will use '
+                       f'“{target.species}” for scoring. Shared chunks count once. Original event labels are kept.')
+        if destination == 0 and p.usage == 'Train':
+            message = 'Move these chunks back to Main and retain their annotations?'
         if QMessageBox.question(self, 'Merge partition', message) != QMessageBox.StandardButton.Yes:
             return
         try:
@@ -384,7 +414,7 @@ class PartitionPanel(QWidget):
         refs = self._selected_refs()
         if p is None or not refs or not self.can_edit():
             return
-        target = self.target.currentText().strip()
+        target = p.species or self.target.currentText().strip()
         if not target:
             QMessageBox.warning(self, 'Ground truth', 'Enter a target class first.')
             return
@@ -392,3 +422,55 @@ class PartitionPanel(QWidget):
                 f'Apply {value or "clear"} to {len(refs):,} chunks for {target}?') != QMessageBox.StandardButton.Yes:
             return
         self._apply(self.catalog.replace_partition(p.label(refs, target, value)))
+
+
+class ClassifierDataDialog(QDialog):
+    """Choose training sources independently of the progress display."""
+
+    def __init__(self, catalog, classifier, context, parent=None):
+        super().__init__(parent)
+        self.catalog, self.classifier, self.context = catalog, classifier, context
+        self.result_catalog = None
+        self.setWindowTitle(f'Training data — {classifier.name}')
+        self.setMinimumWidth(410)
+        layout = QVBoxLayout(self)
+        layout.addWidget(QLabel('Training data'))
+        self.training = QListWidget()
+        self.training.setMaximumHeight(200)
+        selected = catalog.training_for(classifier.classifier_id)
+        choices = [(0, 'Main')] + [(p.number, f'{p.number} — {p.name}')
+                                   for p in catalog.partitions if p.usage == 'Train']
+        for number, name in choices:
+            item = QListWidgetItem(name, self.training)
+            item.setData(Qt.ItemDataRole.UserRole, number)
+            item.setCheckState(Qt.CheckState.Checked if number in selected else Qt.CheckState.Unchecked)
+        layout.addWidget(self.training)
+        locked = bool(classifier.learning_history)
+        self.training.setEnabled(not locked)
+        note = QLabel('Selections are fixed after the first learning round.' if locked else
+                      'Select one or more training sources. Test audio is always excluded from training. '
+                      'View recall under Learning progress → Test.')
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close if locked else
+                                   QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.rejected.connect(self.reject)
+        if not locked:
+            buttons.accepted.connect(self._save)
+        layout.addWidget(buttons)
+
+    def _save(self):
+        ids = [self.training.item(i).data(Qt.ItemDataRole.UserRole) for i in range(self.training.count())
+               if self.training.item(i).checkState() == Qt.CheckState.Checked]
+        cid = self.classifier.classifier_id
+        try:
+            updated = self.catalog.with_training(cid, ids)
+            if self.classifier.labels:
+                excluded = updated.training_exclusions(cid, self.context)
+                if any(label.ref in excluded for label in self.classifier.labels):
+                    raise ValueError('The selection excludes existing training labels. Include their partitions first.')
+            self.result_catalog = updated
+        except ValueError as exc:
+            QMessageBox.warning(self, 'Training data', str(exc))
+            return
+        self.accept()

@@ -129,6 +129,9 @@ def test_navigation_and_live_session_sharing(session, monkeypatch):
 def test_preparation_progress_reports_current_operation(session, monkeypatch):
     from src.EmbeddingWorkPlanner import Coverage
     workspace, pipeline = session.workspace, session.pipeline
+    # A committed setup always has a completed inventory check.
+    from src.RecordingSetup import SetupCheck
+    workspace._setup_result = SetupCheck('root', 'model', True, 1, 0, True)
     # Render deterministic progress, without scheduling inventory I/O.
     monkeypatch.setattr(workspace, "_setup_committed", lambda: True)
     monkeypatch.setattr(workspace, "_request_coverage", lambda *a, **kw: None)
@@ -226,3 +229,69 @@ def test_inspector_refresh_defers_coverage_until_requested(session, tmp_path, mo
         assert workspace._partition_panel is None
         assert workspace._defer_coverage
         request.assert_called_once()
+
+
+def test_partition_controls_in_project_pages(qapp, monkeypatch):
+    from src.ProjectSession import ProjectSession
+    window = MainWindow()
+    session = ProjectSession(window)
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(session.save_jobs, 'submit', lambda _, job: session.open(job()))
+            session.prepare_open()
+        window.show()
+        pages = session.workspace.pages
+        # Inspect the pages directly without requiring a computed project.
+        pages.setCurrentIndex(2)
+        qapp.processEvents()
+        assert session.workspace.data_button.isVisible()
+        assert session.workspace.data_button.parent() is session.workspace.classifier_settings_button.parent()
+        assert not any("Reference partition" in action.text() for action in session.workspace.classifier_settings_button.menu().actions())
+        assert not session.workspace.data_button.isEnabled()
+        pages.setCurrentIndex(3)
+        qapp.processEvents()
+        assert session.detections_view.scan_scope.isVisible()
+    finally:
+        session.shutdown()
+        if session.drained:
+            session.dispose()
+        window.close()
+
+
+def test_embeddings_page_selects_named_partition(qapp, monkeypatch):
+    from src.ProjectSession import ProjectSession
+    from src.CanonicalChunkGrid import CanonicalChunkGrid
+    from src.EmbeddingCorpus import EmbeddingSpaceKey, EmbeddingRef
+    from src.Partitions import PartitionCatalog
+    from unittest.mock import Mock
+
+    window = MainWindow()
+    session = ProjectSession(window)
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(session.save_jobs, 'submit', lambda _, job: session.open(job()))
+            session.prepare_open()
+        window.show()
+        workspace = session.workspace
+        workspace.pages.setCurrentIndex(1)
+        qapp.processEvents()
+        ctx = SimpleNamespace(space=EmbeddingSpaceKey('pipeline', 'model'), grid=CanonicalChunkGrid(5),
+                              packets={'a': SimpleNamespace(audio_content_id='audio', duration=25)})
+        workspace.active_learning.model.partitions = PartitionCatalog().create(ctx, 'Lion', start=5, end=10)
+        workspace._refresh_embedding_scope(False)
+        combo = workspace.embedding_scope
+        assert combo.isVisible() and combo.currentData() == 'all'
+        combo.setCurrentIndex(combo.findData(1))
+        assert 'Lion' in combo.currentText()
+        monkeypatch.setattr(workspace, '_setup_committed', lambda: True)
+        monkeypatch.setattr(workspace, 'refresh', Mock())
+        monkeypatch.setattr(workspace.pipeline, 'select_pipeline', Mock())
+        monkeypatch.setattr(workspace.pipeline, 'start', Mock())
+        workspace._start_embeddings()
+        selection = workspace.pipeline.start.call_args.kwargs['selection_factory'](ctx)
+        assert EmbeddingRef('a', 1) in selection and EmbeddingRef('a', 0) not in selection
+    finally:
+        session.shutdown()
+        if session.drained:
+            session.dispose()
+        window.close()

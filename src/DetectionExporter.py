@@ -13,7 +13,7 @@ from src.EmbeddingCorpus import EmbeddingRef
 
 
 COLUMNS = (
-    "run_id", "classifier_id", "model_id", "scan_created_at_utc", "scan_threshold",
+    "run_id", "classifier_id", "model_id", "scan_created_at_utc", "scan_threshold", "scan_scope",
     "pipeline_hash", "embedding_name", "recording_id", "recording_name",
     "chunk_index", "score", "start_s", "end_s", "duration_s",
     "device_id", "card_id", "recording_capture_time_utc", "latitude",
@@ -128,6 +128,7 @@ class DetectionExporter:
                         "model_id": run.model_id,
                         "scan_created_at_utc": run.created_at,
                         "scan_threshold": run.threshold,
+                        "scan_scope": run.scope,
                         "pipeline_hash": run.embedding_space.pipeline_hash,
                         "embedding_name": run.embedding_space.embedding_name,
                         "recording_id": detection.ref.recording_id,

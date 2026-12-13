@@ -65,9 +65,10 @@ class DetectionRun:
     created_at: str
     scored_count: int = 0
     detection_count: int = 0
+    scope: str = "All data"
 
     def __post_init__(self):
-        for field in ("run_id", "classifier_id", "model_id", "created_at"):
+        for field in ("run_id", "classifier_id", "model_id", "created_at", "scope"):
             object.__setattr__(self, field, _identity(getattr(self, field), field))
         if not isinstance(self.embedding_space, EmbeddingSpaceKey):
             raise TypeError("embedding_space must be an EmbeddingSpaceKey")
@@ -81,12 +82,13 @@ class DetectionRun:
             raise ValueError("detection_count cannot exceed scored_count")
 
     @classmethod
-    def create(cls, *, classifier_id, model_id, embedding_space, threshold=0.5):
+    def create(cls, *, classifier_id, model_id, embedding_space, threshold=0.5, scope="All data"):
         return cls(
             run_id=uuid4().hex,
             classifier_id=classifier_id,
             model_id=model_id,
             embedding_space=embedding_space,
             threshold=threshold,
+            scope=scope,
             created_at=datetime.now(timezone.utc).isoformat(),
         )

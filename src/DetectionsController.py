@@ -46,6 +46,8 @@ class DetectionsController(QObject):
         self.scan_corpus_job = scan_corpus_job
         self.scan_compatible = scan_compatible
         self.metadata = DetectionMetadata()
+        self.recording_context = None
+        self.view.set_scan_scopes(active_learning_model.partitions.scan_choices())
         self._available_classifiers = ()
         self._classifier_choices = ()
         self._historical_classifier_ids = self.store.cached_classifier_ids()
@@ -273,6 +275,7 @@ class DetectionsController(QObject):
         blocker = self._scan_blocker()
         self.view.set_scan_availability(blocker)
         self.view.scan_threshold.setEnabled(not self.model.scanning)
+        self.view.scan_scope.setEnabled(not self.model.scanning)
         self.view.cancel_button.setVisible(bool(self.model.scanning))
         self.view.cancel_button.setEnabled(
             self.model.scanning
@@ -929,6 +932,8 @@ class DetectionsController(QObject):
         space = context.space if context is not None else None
         grid = context.grid if context is not None else None
         old_space, old_grid = self.metadata.space, self.metadata.grid
+        self.recording_context = context
+        self.view.set_scan_scopes(self.active_learning_model.partitions.scan_choices())
         self.metadata.set_context(context)
         self._update_scan_enabled()
         if self.model.run is None:
@@ -964,6 +969,9 @@ class DetectionsController(QObject):
             # Always resolve the current project pipeline, not the training
             # directory used to train the classifier.
             corpus_job = self.scan_corpus_job(definition)
+            key = self.view.scan_scope.currentData()
+            scope = self.view.scan_scope.currentText()
+            selection = active.partitions.detection_selection(self.recording_context, key)
         except Exception as exc:
             self.view.show_status(f"Could not prepare scan: {exc}")
             return
@@ -992,7 +1000,7 @@ class DetectionsController(QObject):
                 store=store, classifier_id=classifier_id,
             )
             return scanner.scan(
-                threshold=threshold,
+                threshold=threshold, selection=selection, scope=scope,
                 progress_callback=partial(self.scan_jobs.report_progress, request_id),
                 cancel_event=cancel_event,
             )

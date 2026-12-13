@@ -55,13 +55,11 @@ def test_changed_recording_or_grid_fails_closed():
 def test_ground_truth_and_project_snapshot():
     catalog = PartitionCatalog().create(context(), 'Validation', recording_ids=['a'], start=0, end=15)
     part = catalog.get(1)
-    with pytest.raises(ValueError, match='Annotate every'):
-        catalog.with_evaluation('classifier', 1, 'Lion')
     a, b, c = part.refs
     part = part.label([a], 'Lion', 'present').label([b], 'lion', 'absent').label([c], 'LION', 'uncertain')
     part = part.label([a], 'Hyena', 'absent')
     assert part.labels_for('lion') == {a:'present', b:'absent', c:'uncertain'}
-    catalog = catalog.replace_partition(part).with_stability('classifier', 1).with_evaluation('classifier', 1, 'Lion')
+    catalog = catalog.replace_partition(part).with_stability('classifier', 1)
     encoded = encode_session_snapshot({'partitions': catalog, 'review_sessions': (), 'detections': {'selected_refs': ()}})
     assert PartitionCatalog.from_dict(json.loads(json.dumps(encoded))['partitions']) == catalog
     store = SimpleNamespace(cached_run_signature=())
@@ -159,11 +157,12 @@ def test_invalid_random_percentage(percentage):
         PartitionCatalog().create(context(), 'Invalid', random_percentage=percentage)
 
 
-def test_percentage_respects_existing_partition_size_limit():
+def test_percentage_supports_large_selections():
     ctx = context()
     ctx.packets['b'].duration = 2_000_000
-    with pytest.raises(ValueError, match='10,000'):
-        PartitionCatalog().create(ctx, 'Too large', random_percentage=5)
+    catalog = PartitionCatalog().create(ctx, 'Large', random_percentage=5)
+    assert len(catalog.get(1).members) == 20_001
+    assert PartitionCatalog.from_dict(catalog.to_dict()) == catalog
     with pytest.raises(ValueError, match='either'):
         PartitionCatalog().create(ctx, 'Ambiguous', random_percentage=5, random_count=10)
     with pytest.raises(ValueError, match='eligible'):
@@ -190,11 +189,10 @@ def test_merge_validation_into_main_releases_audio_and_preserves_gt():
     original = PartitionCatalog().create(ctx, 'Validation', recording_ids=['a'], start=0, end=10)
     a, b = original.get(1).refs
     original = original.replace_partition(original.get(1).label([a], 'Lion', 'present').label([b], 'Lion', 'absent'))
-    original = original.with_evaluation('id', 1, 'Lion')
     classifier = SimpleNamespace(classifier_id='id', name='Lion')
     released = original.merge(1)
     original.validate_update(released, [classifier])
-    assert not released.partitions and not released.evaluation and not released.membership(ctx)
+    assert not released.partitions and not released.membership(ctx)
     assert released.main_labels(ctx, 'Lion') == {('same', 0): 'present', ('same', 1): 'absent'}
     assert PartitionCatalog.from_dict(json.loads(json.dumps(released.to_dict()))) == released
     reselected = released.create(ctx, 'Again', recording_ids=['alias'], start=0, end=10)
@@ -290,3 +288,198 @@ def test_partition_folder_choices_contain_whole_recordings():
     assert dict(partition_folders(ctx)) == {
         '/data': 5, '/data/one': 3, '/data/one/nested': 1,
         '/data/one/nested/deep': 1, '/data/two': 2}
+
+
+def test_large_random_selection_and_complement():
+    ctx = context()
+    ctx.packets['b'].duration = 700000 * 5
+    first = PartitionCatalog().create(ctx, 'Sample', recording_ids=['b'], random_count=350000)
+    members = first.get(1).members
+    assert len(members) == 350000
+    assert len(json.dumps(first.to_dict())) < 4_000_000
+    restored = PartitionCatalog.from_dict(json.loads(json.dumps(first.to_dict())))
+    assert restored == first
+    combined = restored.create(ctx, 'Complement', recording_ids=['b'])
+    assert len(combined.get(2).members) == 350000
+    assert len(combined.membership(ctx)) == 700000
+    assert combined.membership(ctx)[members[-1].ref] == 1
+    assert combined.membership(ctx)[combined.get(2).members[-1].ref] == 2
+
+
+def test_duplicate_and_invalid_compact_blocks_rejected():
+    data = PartitionCatalog().create(context(), 'A', recording_ids=['a']).to_dict()
+    blocks = data['partitions'][0]['blocks']
+    blocks.append(['alias', 'same', [0, 5]])
+    with pytest.raises(ValueError):
+        PartitionCatalog.from_dict(data)
+    blocks[-1] = ['other', 'other', 'invalid!']
+    with pytest.raises(ValueError):
+        PartitionCatalog.from_dict(data)
+
+
+def test_learning_does_not_enumerate_large_exclusions():
+    from src.ActiveLearner import ActiveLearner
+    from src.BinaryEmbeddingClassifier import BinaryEmbeddingClassifier
+
+    class HeldOut:
+        def __contains__(self, ref):
+            return ref.chunk_index < 40
+
+        def __iter__(self):
+            raise AssertionError('Held-out chunks must stay lazy')
+
+    learner = ActiveLearner(corpus=EmbeddingCorpus(space=SPACE, source=Source()), classifier=BinaryEmbeddingClassifier())
+    learner.excluded_refs = HeldOut()
+    result = learner.run_round(train=False)
+    assert result.review_queue
+    assert all(c.ref not in learner.excluded_refs for c in result.review_queue)
+    assert all(ref not in learner.excluded_refs for ref in result.probe_refs.global_refs)
+
+
+def test_training_selection_is_per_classifier_and_respects_aliases():
+    ctx = context()
+    catalog = PartitionCatalog().create(ctx, 'Block', recording_ids=['a'], start=0, end=10, usage='Train')
+    catalog = catalog.create(ctx, 'Test block', recording_ids=['a'], start=10, end=20)
+    with pytest.raises(ValueError):
+        catalog.with_training('lion', [])
+    with pytest.raises(ValueError):
+        catalog.with_training('lion', [2])
+    catalog = catalog.with_training('lion', [1]).with_training('cat', [0])
+    restored = PartitionCatalog.from_dict(json.loads(json.dumps(catalog.to_dict())))
+    for cid, expected in [('lion', {2, 3, 4}), ('cat', {0, 1, 2, 3}), ('other', {2, 3})]:
+        excluded = restored.training_exclusions(cid, ctx)
+        assert {i for i in range(5) if EmbeddingRef('alias', i) in excluded} == expected
+
+
+def test_one_recall_per_partition_for_twenty_epochs(tmp_path, monkeypatch):
+    from src.ActiveLearner import ActiveLearner
+    from src.ActiveLearningClassifierDefinition import ActiveLearningClassifierDefinition
+    from src.ActiveLearningClassifierStore import ActiveLearningClassifierStore
+    from src.BinaryEmbeddingClassifier import BinaryEmbeddingClassifier, BinaryClassifierParameters
+    from src.ClassifierOperations import run_and_commit_round
+    from src.LearningMetrics import positive_sets
+
+    ctx = context()
+    catalog = PartitionCatalog()
+    for i, name in enumerate(('Lion', 'Leopard')):
+        catalog = catalog.create(ctx, name, recording_ids=['a'], start=i*15, end=i*15+15)
+        part = catalog.get(i+1)
+        catalog = catalog.replace_partition(part.label(part.refs[:2], name, 'present')
+                                             .label(part.refs[2:], name, 'absent'))
+    source = Source()
+    params = BinaryClassifierParameters(epochs=20)
+    learner = ActiveLearner(corpus=EmbeddingCorpus(space=SPACE, source=source),
+                            classifier=BinaryEmbeddingClassifier(params))
+    learner.excluded_refs = catalog.training_exclusions('id', ctx)
+    learner.label_positive(source.refs[99])
+    learner.label_negative(source.refs[98])
+    definition = ActiveLearningClassifierDefinition('id', 'Unrelated', pipeline_name='P',
+        embedding_space=SPACE, classifier_parameters=params)
+    store = ActiveLearningClassifierStore(tmp_path / 'models.sqlite')
+    store.save((definition,))
+    from src.LearningMetrics import PositiveSet
+    calls = []
+    original = PositiveSet.detected
+    def counted(self, *args):
+        calls.append(self.key)
+        return original(self, *args)
+    monkeypatch.setattr(PositiveSet, 'detected', counted)
+    run_and_commit_round(store, (definition,), definition, learner, train=True, find_examples=False,
+                         progress_callback=None, test_partitions=catalog.tests)
+    metrics = store.load()[0].learning_history[0].tests
+    assert len(metrics) == 2
+    assert calls == [m.key for m in metrics]
+    for sample, result in zip(positive_sets(catalog.tests), metrics):
+        assert result.key == sample.key and result.total == 2
+        assert len(result.hits) == 1
+        assert result.hits[-1] == sample.detected(learner.corpus, learner.classifier)
+    source.refs = source.refs[1:]
+    assert positive_sets(catalog.tests)[0].detected(learner.corpus, learner.classifier) is None
+
+
+@pytest.mark.parametrize('threshold', [.5, .73])
+def test_final_recall_agrees_with_saved_detection_scan(tmp_path, threshold):
+    from src.ActiveLearner import ActiveLearner, ActiveLearningParameters
+    from src.ActiveLearningClassifierDefinition import ActiveLearningClassifierDefinition
+    from src.ActiveLearningClassifierStore import ActiveLearningClassifierStore
+    from src.BinaryEmbeddingClassifier import BinaryEmbeddingClassifier, BinaryClassifierParameters
+    from src.ClassifierOperations import run_and_commit_round
+    from src.DetectionScanner import DetectionScanner
+    from src.DetectionStore import DetectionStore
+    from src.CachedEmbeddingSource import open_embedding_corpus
+    from embedding_fixtures import make_store, packet
+
+    cache, space = make_store(tmp_path / 'cache', [packet('a', 'same'), packet('alias', 'same')])
+    for i in range(100):
+        cache.save('a', i, space.pipeline_hash, space.embedding_name,
+                   np.array([i % 2 * 2 - 1, .1], dtype=np.float32))
+    ctx = context()
+    ctx.space = space
+    catalog = PartitionCatalog().create(ctx, 'Lion', recording_ids=['a'], start=0, end=30)
+    part = catalog.get(1)
+    catalog = catalog.replace_partition(part.label(part.refs, 'Lion', 'present'))
+    corpus = open_embedding_corpus(cache, space)
+    params = BinaryClassifierParameters(epochs=3)
+    learner = ActiveLearner(corpus=corpus, classifier=BinaryEmbeddingClassifier(params))
+    learner.excluded_refs = catalog.training_exclusions('id', ctx)
+    learner.label_positive(EmbeddingRef('a', 99))
+    learner.label_negative(EmbeddingRef('a', 98))
+    item = ActiveLearningClassifierDefinition('id', 'Lion', pipeline_name='P', embedding_space=space,
+        classifier_parameters=params, active_learning_parameters=ActiveLearningParameters(recall_threshold=threshold))
+    store = ActiveLearningClassifierStore(tmp_path / 'models.sqlite')
+    store.save((item,))
+    run_and_commit_round(store, (item,), item, learner, train=True, find_examples=False,
+                         progress_callback=None, test_partitions=catalog.tests)
+    metric, = store.load()[0].learning_history[-1].tests
+    restored = BinaryEmbeddingClassifier(params)
+    restored.restore_state(store.load_model_state('id'))
+    scan = DetectionScanner(corpus=corpus, classifier=restored, classifier_id='id',
+                            store=DetectionStore(tmp_path / 'runs.sqlite'))
+    run = scan.scan(threshold=threshold, selection=catalog.detection_selection(ctx, 1), scope='Lion')
+    assert metric.threshold == threshold
+    assert run.scored_count == metric.total == 6
+    assert run.detection_count == metric.hits[-1]
+
+
+def test_find_recall_requires_fitted_model_and_preserves_weights(tmp_path):
+    from src.ActiveLearner import ActiveLearner
+    from src.ActiveLearningClassifierDefinition import ActiveLearningClassifierDefinition
+    from src.ActiveLearningClassifierStore import ActiveLearningClassifierStore
+    from src.BinaryEmbeddingClassifier import BinaryEmbeddingClassifier, BinaryClassifierParameters
+    from src.ClassifierOperations import run_and_commit_round
+    from src.LearningMetrics import positive_sets
+
+    ctx = context()
+    catalog = PartitionCatalog().create(ctx, 'Lion', recording_ids=['a'], start=0, end=10)
+    part = catalog.get(1)
+    catalog = catalog.replace_partition(part.label(part.refs, 'Lion', 'present'))
+    source = Source()
+    params = BinaryClassifierParameters(epochs=2)
+    learner = ActiveLearner(corpus=EmbeddingCorpus(space=SPACE, source=source),
+                            classifier=BinaryEmbeddingClassifier(params))
+    learner.excluded_refs = catalog.training_exclusions('id', ctx)
+    item = ActiveLearningClassifierDefinition('id', 'Lion', pipeline_name='P',
+        embedding_space=SPACE, classifier_parameters=params)
+    store = ActiveLearningClassifierStore(tmp_path / 'models.sqlite')
+    store.save((item,))
+
+    def find(definition):
+        result, updated = run_and_commit_round(store, (definition,), definition, learner,
+            train=False, find_examples=True, progress_callback=None, test_partitions=catalog.tests)
+        assert result.training is None
+        return updated
+
+    item = find(item)
+    assert not item.learning_history[-1].tests
+    vectors = np.array([[1., 0.]], dtype=np.float32)
+    learner.classifier.fit(vectors, -vectors)
+    store.commit_model((item,), 'id', learner.classifier.export_state())
+    revision = store.cached_model_revision('id')
+    item = find(item)
+    assert store.cached_model_revision('id') == revision
+    row = store.load()[0].learning_history[-1]
+    assert row.epochs == 0 and row.entropy is not None
+    metric, = row.tests
+    sample, = positive_sets(catalog.tests)
+    assert metric.hits == (sample.detected(learner.corpus, learner.classifier),)
+    assert metric.hits[0] is not None

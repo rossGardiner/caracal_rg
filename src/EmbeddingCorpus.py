@@ -1,6 +1,6 @@
 from dataclasses import dataclass
 import random
-from typing import Iterable, Iterator, Protocol
+from typing import Container, Iterable, Iterator, Protocol
 
 import numpy as np
 
@@ -67,6 +67,16 @@ class EmbeddingRef:
             "chunk_index",
             chunk_index,
         )
+
+
+@dataclass(frozen=True)
+class RefExclusions:
+    """Combine trusted membership lookups without enumerating held-out data."""
+    first: Container[EmbeddingRef]
+    second: Container[EmbeddingRef]
+
+    def __contains__(self, ref):
+        return ref in self.first or ref in self.second
 
 
 @dataclass(frozen=True)
@@ -306,12 +316,12 @@ class EmbeddingCorpus:
         if count < 0:
             raise ValueError("count cannot be negative")
 
-        excluded = set(exclude_refs)
-        for ref in excluded:
-            if not isinstance(ref, EmbeddingRef):
-                raise TypeError(
-                    "exclude_refs must contain only EmbeddingRef objects"
-                )
+        if isinstance(exclude_refs, RefExclusions):
+            excluded = exclude_refs
+        else:
+            excluded = set(exclude_refs)
+            if any(not isinstance(ref, EmbeddingRef) for ref in excluded):
+                raise TypeError("exclude_refs must contain only EmbeddingRef objects")
 
         if count == 0:
             return ()

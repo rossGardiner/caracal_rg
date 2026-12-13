@@ -312,6 +312,7 @@ class ProjectSession(QObject):
             "partitions": active.partitions,
             "detections": {
                 "classifier_id": detections.classifier_id,
+                "scope": self.detections_view.scan_scope.currentData(),
                 "run_id": detections.run.run_id if detections.run is not None else None,
                 "min_score": detections.min_score,
                 "recording_id": detections.recording_id,
@@ -475,6 +476,8 @@ class ProjectSession(QObject):
 
         detection_state = self.snapshot.get("detections", {})
         if isinstance(detection_state, dict):
+            scope = self.detections_view.scan_scope
+            scope.setCurrentIndex(max(0, scope.findData(detection_state.get("scope", "all"))))
             cls_id = detection_state.get("classifier_id")
             if (any(item.classifier_id == cls_id for item in self.learning_model.classifier_definitions)
                     or cls_id in self.detections_store.cached_classifier_ids()):

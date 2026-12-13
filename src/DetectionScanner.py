@@ -80,7 +80,26 @@ class DetectionScanner:
         self.classifier_id = str(classifier_id).strip()
         self.batch_size = int(batch_size)
 
-    def scan(self, *, threshold=0.5, progress_callback=None, cancel_event=None):
+    def _batches(self, selection, report_loaded, check_cancelled):
+        size = bounded_batch_size(self.batch_size, self.classifier.embedding_dimension, MAX_SCORING_BATCH_BYTES)
+        if selection is None:
+            yield from self.corpus.iter_batches(batch_size=size, progress_callback=report_loaded)
+            return
+        # Filter the metadata stream before retrieving any embedding vectors.
+        refs = []
+        for ref in self.corpus.iter_refs():
+            check_cancelled()
+            if ref in selection:
+                refs.append(ref)
+                if len(refs) == size:
+                    yield self.corpus.load_refs(refs)
+                    refs.clear()
+        if refs:
+            check_cancelled()
+            yield self.corpus.load_refs(refs)
+
+    def scan(self, *, threshold=0.5, progress_callback=None, cancel_event=None,
+             selection=None, scope="All data"):
         """Return a completed ``DetectionRun``; failures leave no partial run.
 
         The threshold is a model-score cutoff, not a calibrated probability of
@@ -96,6 +115,7 @@ class DetectionScanner:
             model_id=classifier_fingerprint(self.classifier),
             embedding_space=self.corpus.space,
             threshold=threshold,
+            scope=scope,
         )
         if progress_callback is not None:
             progress_callback(DetectionScanProgress(0, 0))
@@ -103,7 +123,7 @@ class DetectionScanner:
         # Counting is optional and stays on the scan worker. The cache source
         # uses its existing index; other sources may not know their size.
         total = None
-        if progress_callback is not None:
+        if progress_callback is not None and selection is None:
             try:
                 total = self.corpus.estimate_count()
             except OSError:
@@ -123,11 +143,8 @@ class DetectionScanner:
                         writer.scored_count, writer.detection_count, total, loaded,
                     ))
 
-            for batch in self.corpus.iter_batches(
-                batch_size=bounded_batch_size(self.batch_size, self.classifier.embedding_dimension, MAX_SCORING_BATCH_BYTES),
-                progress_callback=report_loaded if (progress_callback is not None
-                                                    or cancel_event is not None) else None,
-            ):
+            callback = report_loaded if progress_callback is not None or cancel_event is not None else None
+            for batch in self._batches(selection, callback, check_cancelled):
                 check_cancelled()
                 probabilities = self.classifier.predict_proba(batch.vectors)
                 check_cancelled()
@@ -152,6 +169,8 @@ class DetectionScanner:
                             max(loaded, writer.scored_count),
                         )
                     )
+            if selection is not None and not writer.scored_count:
+                raise ValueError(f'No cached embeddings in {scope}. Check the selection and compute embeddings.')
             # Also check after the last batch, before the SQLite commit.
             check_cancelled()
 

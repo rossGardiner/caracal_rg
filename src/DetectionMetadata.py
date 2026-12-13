@@ -79,9 +79,15 @@ class DetectionMetadata:
     def resolve_ref(self, space, ref):
         """Shared chunk metadata for detection and partition browsers."""
         partition_id = self._membership.get(ref, 0) if self._partitions.space == space else (0 if not self._partitions.partitions else None)
+        names = getattr(self, "_partition_names", {})
+        if isinstance(partition_id, tuple):
+            name = ', '.join(names[n] for n in partition_id)
+            partition_id = ', '.join(map(str, partition_id))
+        else:
+            name = names.get(partition_id, "Main" if partition_id == 0 else None)
         result = {
             "partition_id": partition_id,
-            "partition_name": getattr(self, "_partition_names", {}).get(partition_id, "Main" if partition_id == 0 else None),
+            "partition_name": name,
             "recording": ref.recording_id,
             "recording_id": ref.recording_id,
             "chunk": ref.chunk_index,

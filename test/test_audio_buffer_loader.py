@@ -308,3 +308,60 @@ def test_other_reader_errors_and_downstream_missing_files_are_not_swallowed():
     loader.register_callback(Mock(next_audio=Mock(side_effect=FileNotFoundError("sink error"))))
     with pytest.raises(FileNotFoundError, match="sink error"):
         loader.next_audio(packet)
+
+
+@pytest.mark.parametrize('scope, expected', [
+    ('all', [0, 1, 3, 4, 5]), ('train', [0, 1, 4]), ('test', [3, 5]),
+    (0, [0, 4]), (1, [1]), (2, [3]), (3, [5]),
+])
+def test_partition_embeddings_skip_reads_and_resume(tmp_path, monkeypatch, scope, expected):
+    from functools import partial
+    from types import SimpleNamespace
+    from embedding_fixtures import make_store, packet
+    from src import EmbeddingWorkPlanner as planner
+    from src.Partitions import PartitionCatalog
+    from src.RecordingContext import RecordingContext
+
+    store, space = make_store(tmp_path / 'db')
+    signature = [{'type': 'fixture', 'parameters': {}}]
+    creator = SimpleNamespace(get_config_hash=lambda: space.pipeline_hash,
+                              processing_signature=signature, embedding_name=space.embedding_name)
+    loader, outputs, events = make_loader(np.arange(23, dtype=np.float32))
+    data = packet('recording')
+    audio = AudioPacket(**vars(data), duration=23/8, audio_paths=['a.wav'])
+    ctx = RecordingContext.from_pipeline(loader, creator, [audio])
+    catalog = PartitionCatalog().create(ctx, 'Train block', start=.5, end=1, usage='Train')
+    catalog = catalog.create(ctx, 'First test', start=1, end=2)
+    catalog = catalog.create(ctx, 'Tail', start=2.5, end=3)
+    factory = None if scope == 'all' else partial(catalog.scan_selection, scope=scope)
+    links = (Mock(), loader, None, None, None, SimpleNamespace(cache=store), creator, Mock(cache=store))
+    monkeypatch.setattr(planner, 'canonical_links', lambda pipeline: links)
+    monkeypatch.setattr(planner, 'discover_packets', lambda *args: [audio])
+    monkeypatch.setattr(planner, 'identify_and_bind', lambda packets, *a, **kw: packets)
+    monkeypatch.setattr('src.AudioContentIdentity.verify_recording', lambda packet: None)
+
+    def save(index):
+        store.save('recording', index, space.pipeline_hash, space.embedding_name, np.ones(2, dtype=np.float32))
+
+    def run():
+        work = planner.IncrementalWork(Mock(), lambda: None, factory)
+        loader.incremental_work = work
+        packets, _ = work.prepare(Mock())
+        for item in packets:
+            loader.next_audio(item)
+
+    save(2)
+    run()
+    assert [buffer.chunk_index for buffer in outputs] == expected
+    assert [e[1] for e in events if e[0] == 'read'] == [i * 4 for i in expected]
+    for i in expected:
+        save(i)
+    events.clear()
+    run()
+    assert not any(e[0] == 'read' for e in events)
+    with store.coverage_index() as indices:
+        assert indices('recording', space.pipeline_hash, space.embedding_name) == {2, *expected}
+    if scope == 1:
+        audio.audio_content_id = 'changed'
+        with pytest.raises(ValueError, match='changed audio'):
+            run()

@@ -516,11 +516,9 @@ class ActiveLearningController(QObject):
             return
         try:
             catalog = self.model.partitions
-            held_out = frozenset(catalog.membership(self.recording_context))
+            held_out = catalog.training_exclusions(self.model.selected_classifier_id, self.recording_context)
             partition_number = dict(catalog.stability).get(self.model.selected_classifier_id)
             reference = catalog.get(partition_number).refs if partition_number is not None else ()
-            evaluation_number = dict(catalog.evaluation).get(self.model.selected_classifier_id)
-            evaluation = catalog.get(evaluation_number) if evaluation_number is not None else None
         except ValueError as exc:
             self.model.round_error = str(exc)
             self.refresh_view()
@@ -542,7 +540,7 @@ class ActiveLearningController(QObject):
         job = partial(
             operations.run_and_commit_round, self.classifier_store, self.model.classifier_definitions,
             self.model.selected_classifier, working,
-            find_examples=find_examples, train=train, evaluation_partition=evaluation,
+            find_examples=find_examples, train=train, test_partitions=catalog.tests,
             progress_callback=partial(self.round_jobs.report_progress, request_id),
         )
         try:
@@ -684,9 +682,9 @@ class ActiveLearningController(QObject):
             return False, 'Wait for the current learning operation to finish.'
         if args is not None and args[3] is not None:
             try:
-                held_out = self.model.partitions.membership(self.recording_context)
-                if set(args[1]).intersection(held_out):
-                    return False, 'Held-out partition chunks cannot be used for training.'
+                held_out = self.model.partitions.training_exclusions(args[0], self.recording_context)
+                if any(ref in held_out for ref in args[1]):
+                    return False, 'Choose chunks from the classifier’s selected Train partitions.'
             except ValueError as exc:
                 return False, str(exc)
         snapshot = copy(self.model)
@@ -705,7 +703,7 @@ class ActiveLearningController(QObject):
 
         try:
             self._submit_library("Saving review decision", partial(operations.edit_snapshot, snapshot,
-                self.classifier_store, args, advance_review=advance_review), publish)
+                self.classifier_store, args, advance_review=advance_review, context=self.recording_context), publish)
         except Exception as exc:
             return False, str(exc)
         return True, 'Saving review decision…'

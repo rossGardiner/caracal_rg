@@ -483,7 +483,7 @@ class ProjectWorkspace(QWidget):
         self.embedding_progress.setRange(0, 1000)
         layout.addWidget(self.embedding_progress)
         self.embedding_progress_note = _explainer(
-            "Estimated from recording durations and prepared chunks. "
+            "Coverage for the whole project, including previously prepared chunks. "
             "Missing or skipped recordings may prevent reaching 100%.", page,
         )
         layout.addWidget(self.embedding_progress_note)
@@ -498,6 +498,12 @@ class ProjectWorkspace(QWidget):
         form.addRow(Text.REMAINING_AUDIO, self.embedding_remaining)
         form.addRow(Text.ETA, self.embedding_eta)
         layout.addWidget(statistics)
+        self.embedding_scope = QComboBox()
+        self.embedding_scope.setObjectName('embedding_scope')
+        self.embedding_scope.addItem('All data', 'all')
+        self._embedding_catalog = None
+        self._embedding_run_scope = None
+        form.addRow('Create embeddings for', self.embedding_scope)
         controls = QHBoxLayout()
         self.embedding_start = _button(Text.PREPARE_RECORDINGS, self._start_embeddings)
         self.embedding_stop = _button(Text.STOP_PROCESSING, self.pipeline.stop)
@@ -569,11 +575,11 @@ class ProjectWorkspace(QWidget):
         self.configure_classifier_action = classifier_menu.addAction("Classifier settings…", lambda: self._configure_classifier(False))
         self.browse_targets_action = classifier_menu.addAction('Browse target examples…', lambda: self._browse_examples(True))
         self.browse_others_action = classifier_menu.addAction('Browse other examples…', lambda: self._browse_examples(False))
-        self.partition_reference_action = classifier_menu.addAction("Reference partition…", self._choose_reference_partition)
-        self.partition_evaluation_action = classifier_menu.addAction("Validation partition…", self._choose_evaluation_partition)
         self.manage_imports_action = classifier_menu.addAction('Manage imported audio…', lambda: self._configure_classifier(True))
         classifier_menu.addAction("Delete from project…", self._delete_classifier)
         self.classifier_settings_button.setMenu(classifier_menu)
+        self.data_button = _button('Training data…', self._choose_classifier_data)
+        classifier_row.addWidget(self.data_button)
         classifier_row.addWidget(self.classifier_settings_button)
         layout.addLayout(classifier_row)
         self.training_status = _value()
@@ -753,47 +759,21 @@ class ProjectWorkspace(QWidget):
         status.hide()
         self.partition_layout.insertWidget(0, self._partition_panel, 1)
 
-    def _choose_reference_partition(self):
+    def _choose_classifier_data(self):
+        from src.PartitionDialog import ClassifierDataDialog
         model = self.active_learning.model
         item = model.selected_classifier
-        if self.is_busy or item is None:
+        if not self._library_idle() or item is None:
             return
-        if item.learning_history or item.learning_probes.global_refs:
-            QMessageBox.information(self, 'Reference partition', 'The reference cohort is fixed after the first learning run. Use a new classifier to choose another cohort.')
+        dialog = ClassifierDataDialog(model.partitions, item, self.recording_context, self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
             return
-        from src.LearningMetrics import PROBE_SIZE
-        catalog = model.partitions
-        partitions = tuple(p for p in catalog.partitions if 2 <= len(p.members) <= PROBE_SIZE)
-        choices = ['Automatic random reference'] + [f'{p.number} — {p.name} ({len(p.members)} chunks)' for p in partitions]
-        previous = dict(catalog.stability).get(item.classifier_id)
-        index = next((i+1 for i,p in enumerate(partitions) if p.number == previous), 0)
-        choice, ok = QInputDialog.getItem(self, 'Reference partition', 'Fixed reference cohort', choices, index, False)
-        if ok:
-            index = choices.index(choice)
-            model.partitions = catalog.with_stability(item.classifier_id, partitions[index-1].number if index else None)
-            self.refresh()
-
-    def _choose_evaluation_partition(self):
-        model = self.active_learning.model
-        item = model.selected_classifier
-        if self.is_busy or item is None:
+        if (not self._library_idle() or model.selected_classifier is not item
+                or model.partitions is not dialog.catalog or self.recording_context is not dialog.context):
+            QMessageBox.warning(self, 'Training data', 'The project changed. Reopen the selection.')
             return
-        if item.learning_history:
-            QMessageBox.information(self, 'Validation partition', 'Choose validation data before the first learning run to keep the cohort fixed.')
-            return
-        catalog = model.partitions
-        choices = ['No validation partition'] + [f'{p.number} — {p.name}' for p in catalog.partitions]
-        previous = dict(catalog.evaluation).get(item.classifier_id)
-        index = next((i+1 for i,p in enumerate(catalog.partitions) if p.number == previous), 0)
-        choice, ok = QInputDialog.getItem(self, 'Validation partition', f'Ground truth for {item.name} (held out of training)', choices, index, False)
-        if ok:
-            index = choices.index(choice)
-            try:
-                model.partitions = catalog.with_evaluation(item.classifier_id, catalog.partitions[index-1].number if index else None, item.name)
-            except ValueError as exc:
-                QMessageBox.warning(self, 'Validation partition', str(exc))
-                return
-            self.refresh()
+        model.partitions = dialog.result_catalog
+        self.refresh()
 
     def _refresh_inspector_controls(self, busy):
         idle = not busy and not self._analysis_busy() and self._learning is None
@@ -1272,6 +1252,20 @@ class ProjectWorkspace(QWidget):
         self.refresh()
         return True
 
+    def _refresh_embedding_scope(self, busy):
+        catalog = self.active_learning.model.partitions
+        self.embedding_scope.setEnabled(not busy and not self._analysis_busy())
+        if self._embedding_catalog is catalog:
+            return
+        self._embedding_catalog = catalog
+        previous = self.embedding_scope.currentData()
+        self.embedding_scope.clear()
+        for key, title in catalog.scan_choices():
+            if key == 'test' and not catalog.tests:
+                continue
+            self.embedding_scope.addItem(title, key)
+        self.embedding_scope.setCurrentIndex(max(0, self.embedding_scope.findData(previous)))
+
     def _start_embeddings(self):
         name = PipelineController.GUIDED_PIPELINE_NAME
         if not self._setup_committed():
@@ -1279,9 +1273,19 @@ class ProjectWorkspace(QWidget):
             return
         if self._analysis_busy() or self.pipeline.model.status in _ACTIVE_RUN:
             return
+        catalog = self.active_learning.model.partitions
+        if catalog is not self._embedding_catalog:
+            self._refresh_embedding_scope(False)
+            return
+        key = self.embedding_scope.currentData()
+        selection_factory = None
+        self._embedding_run_scope = None
+        if key != 'all':
+            selection_factory = partial(catalog.scan_selection, scope=key)
+            self._embedding_run_scope = self.embedding_scope.currentText()
         self.pipeline.select_pipeline(name)
         self.embedding_graph.begin()
-        self.pipeline.start(incremental=True)
+        self.pipeline.start(incremental=True, selection_factory=selection_factory)
         self.refresh()
 
     def _resume_classifier(self):
@@ -1585,6 +1589,7 @@ class ProjectWorkspace(QWidget):
         complete = coverage is not None and coverage.complete
         self._refresh_navigation()
         self._refresh_inspector_controls(busy)
+        self._refresh_embedding_scope(busy)
         self.embedding_start.setEnabled(self._setup_committed() and not busy
                                         and not self._analysis_busy()
                                         and not self._coverage_pending and not complete)
@@ -1624,6 +1629,10 @@ class ProjectWorkspace(QWidget):
             status = Text.STOPPED_PROCESSING
         else:
             status = Text.REUSE_EMBEDDINGS if has_audio else Text.NO_EMBEDDINGS
+        if self._embedding_run_scope and guided_run and run.incremental and not preflight and not error:
+            if busy or run.status in (PipelineRunStatus.FINISHED, PipelineRunStatus.STOPPED):
+                state = 'Finished' if run.status is PipelineRunStatus.FINISHED else status
+                status = f'{state} · {self._embedding_run_scope} · {run.chunks_processed:,} new chunks'
         self.embedding_status.setText(status)
         if self._setup_committed():
             self.setup_activity.setVisible(preflight is not None)
@@ -1663,7 +1672,8 @@ class ProjectWorkspace(QWidget):
             self.embedding_total.setText(f"{coverage.total / 3600:.2f} h")
             self.embedding_audio.setText(f"{coverage.prepared / 3600:.2f} h")
             self.embedding_remaining.setText(f"{remaining / 3600:.2f} h")
-            self.embedding_eta.setText(f"{remaining / run.realtime_factor / 3600:.2f} h"
+            self.embedding_eta.setText("—" if self._embedding_run_scope and guided_run and run.incremental else
+                                       f"{remaining / run.realtime_factor / 3600:.2f} h"
                                       if busy and guided_run and run.realtime_factor > 0
                                       else Text.CALCULATING if busy and guided_run else "—")
         else:
@@ -1690,7 +1700,7 @@ class ProjectWorkspace(QWidget):
                                        if preflight.remaining is not None else Text.CALCULATING)
         else:
             self.embedding_progress_note.setText(
-                'Estimated from recording durations and prepared chunks. '
+                'Coverage for the whole project, including previously prepared chunks. '
                 'Missing or skipped recordings may prevent reaching 100%.')
         self.embedding_speed.setText(f"{run.realtime_factor:.2f}×" if guided_run else "—")
         self.embedding_elapsed.setText(format_duration(preflight.elapsed) if preflight is not None
@@ -1716,8 +1726,7 @@ class ProjectWorkspace(QWidget):
                                       fitted=bool(saved), can_navigate=available)
         self.classifier_settings_button.setEnabled(bool(selected and self._library_idle()))
         self.configure_classifier_action.setEnabled(self._can_manage_examples())
-        self.partition_reference_action.setEnabled(bool(selected and self._library_idle() and not selected.learning_history and not selected.learning_probes.global_refs))
-        self.partition_evaluation_action.setEnabled(bool(selected and self._library_idle() and not selected.learning_history))
+        self.data_button.setEnabled(bool(selected and self._library_idle()))
         can_refine = bool(fitted and self.active_learning.can_infer_here(selected) and self._library_idle())
         self.refine_classifier_button.setVisible(can_refine and not matching)
         for action in (self.browse_targets_action, self.browse_others_action, self.manage_imports_action):
@@ -1752,6 +1761,7 @@ class ProjectWorkspace(QWidget):
             (active.selected_classifier_id, preparing) if preparing else None,
         )
         if self.pages.currentIndex() == 2 and selected is not None:
+            self.learning_dashboard.partition.setEnabled(not active.library_operation_running)
             self.learning_dashboard.render(active)
         if active.round_progress is not None and active.round_running:
             progress = active.round_progress

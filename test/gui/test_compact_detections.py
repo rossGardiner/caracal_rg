@@ -13,6 +13,9 @@ def test_advanced_options_collapsed_and_scan_is_direct(qapp):
         view.show()
         qapp.processEvents()
         assert view.classifier_combo.isVisible()
+        assert view.scan_scope.isVisible()
+        assert view.scan_scope.currentText() == "All data"
+        assert view.generate_button.geometry().top() <= view.scan_scope.geometry().center().y() <= view.generate_button.geometry().bottom()
         assert view.generate_button.text() == 'Scan'
         assert view.generate_button.isVisible()
         assert view.table.isVisible()

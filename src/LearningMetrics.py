@@ -151,6 +151,63 @@ def evaluate_probe(corpus, classifier, probe, progress_callback=None):
 
 
 @dataclass(frozen=True)
+class EpochRecall:
+    key: str
+    total: int
+    hits: tuple[int | None, ...]
+    threshold: float = 0.5
+
+    def __post_init__(self):
+        if not 0 <= self.threshold <= 1:
+            raise ValueError("Invalid recall threshold")
+        if self.total < 1 or any(n is not None and not 0 <= n <= self.total for n in self.hits):
+            raise ValueError('Invalid test counts')
+
+
+@dataclass(frozen=True)
+class PositiveSet:
+    key: str
+    title: str
+    refs: tuple[EmbeddingRef, ...]
+
+    def detected(self, corpus, classifier, threshold=0.5):
+        size = bounded_batch_size(512, classifier.embedding_dimension, MAX_DIAGNOSTIC_BATCH_BYTES)
+        hits = 0
+        try:
+            for start in range(0, len(self.refs), size):
+                refs = self.refs[start:start + size]
+                batch = corpus.load_refs(refs)
+                scores = np.asarray(classifier.predict_proba(batch.vectors)).reshape(-1)
+                if len(scores) != len(refs) or not np.all((scores >= 0) & (scores <= 1)):
+                    return None
+                hits += int(np.count_nonzero(scores.astype(np.float64, copy=False) >= threshold))
+        except (OSError, KeyError, ValueError, RuntimeError):
+            return None  # Never silently shrink the denominator.
+        return hits
+
+
+def positive_sets(partitions):
+    """Keep a changed set of positives separate from its earlier measurements."""
+    from hashlib import sha256
+    samples = []
+    for part in partitions:
+        groups = {}
+        for a in part.annotations:
+            if a.value == 'present':
+                groups.setdefault(a.key, []).append(a.ref)
+        for target, refs in groups.items():
+            digest = sha256()
+            for ref in sorted(refs):
+                digest.update(repr((ref.recording_id, ref.chunk_index)).encode())
+            key = f'{part.number}:{target}:{digest.hexdigest()}'
+            title = f'{part.number} — {part.name}'
+            if not part.species and target != part.name.casefold():
+                title += f' ({target})'
+            samples.append(PositiveSet(key, title, tuple(refs)))
+    return tuple(samples)
+
+
+@dataclass(frozen=True)
 class PartitionEvaluation:
     number: int
     name: str
@@ -159,9 +216,10 @@ class PartitionEvaluation:
     negatives: int
     true_positive: int | None = None
     true_negative: int | None = None
+    assumed_negatives: int = 0
 
     def __post_init__(self):
-        if self.number < 1 or self.positives < 1 or self.negatives < 1:
+        if self.number < 1 or self.positives < 1 or not 0 <= self.assumed_negatives <= self.negatives:
             raise ValueError('Invalid evaluation cohort')
         if (self.true_positive is None) != (self.true_negative is None):
             raise ValueError('Incomplete evaluation result')
@@ -169,8 +227,12 @@ class PartitionEvaluation:
             raise ValueError('Invalid evaluation counts')
 
     @property
+    def recall(self):
+        return None if self.true_positive is None else self.true_positive / self.positives
+
+    @property
     def f1(self):
-        if self.true_positive is None:
+        if self.true_positive is None or not self.negatives:
             return None
         fp = self.negatives - self.true_negative
         fn = self.positives - self.true_positive
@@ -180,9 +242,10 @@ class PartitionEvaluation:
 def evaluate_partition(corpus, classifier, partition, target, progress_callback=None):
     """Evaluate fixed human ground truth; uncertain labels are not negatives."""
     labels = partition.labels_for(target)
-    refs = tuple(ref for ref in partition.refs if labels.get(ref) in ('present', 'absent'))
+    refs = tuple(ref for ref, value in labels.items() if value in ('present', 'absent', 'assumed absent'))
     positives = sum(labels[r] == 'present' for r in refs)
-    result = PartitionEvaluation(partition.number, partition.name, target, positives, len(refs)-positives)
+    result = PartitionEvaluation(partition.number, partition.name, target, positives, len(refs)-positives,
+                                 assumed_negatives=sum(v == 'assumed absent' for v in labels.values()))
     if not classifier.is_fitted:
         return result
     size = bounded_batch_size(32, classifier.embedding_dimension, MAX_DIAGNOSTIC_BATCH_BYTES)
@@ -195,7 +258,7 @@ def evaluate_partition(corpus, classifier, partition, target, progress_callback=
                 raise ValueError('Invalid evaluation predictions')
             for ref, score in zip(batch, scores):
                 tp += int(labels[ref] == 'present' and score >= .5)
-                tn += int(labels[ref] == 'absent' and score < .5)
+                tn += int(labels[ref] in ('absent', 'assumed absent') and score < .5)
             if progress_callback:
                 progress_callback(start + len(batch), len(refs))
     except (OSError, KeyError, ValueError, RuntimeError):
@@ -256,11 +319,15 @@ class LearningRound:
     review: tuple[ReviewCounts, ...] = field(default_factory=lambda: tuple(ReviewCounts() for _ in REASONS))
     label_edits: int = 0
     evaluation: PartitionEvaluation | None = None
+    tests: tuple[EpochRecall, ...] = ()
 
     def __post_init__(self):
         if any(not isinstance(n, int) or n < 0 for n in
                (self.positives, self.negatives, self.imported, self.epochs, self.bootstrap, self.label_edits)):
             raise ValueError('Invalid learning round counts')
+        # Older Train runs stored one entry per epoch. Keep those histories intact.
+        if any(not test.hits or len(test.hits) not in (1, self.epochs) for test in self.tests):
+            raise ValueError('Incomplete test history')
         if len(self.review) != len(REASONS):
             raise ValueError('Invalid learning round metrics')
         for value, low in ((self.kappa, -1), (self.entropy, 0)):
@@ -287,6 +354,8 @@ class LearningRound:
         # prediction-change/histogram metrics cannot become Kappa or entropy.
         fields = {key: value for key, value in data.items()
                   if key in cls.__dataclass_fields__ and key not in ('review', 'evaluation')}
+        fields['tests'] = tuple(EpochRecall(t['key'], t['total'], tuple(t['hits']), t.get('threshold', 0.5))
+                                for t in data.get('tests', ()))
         if 'review' in data:
             fields['review'] = tuple(ReviewCounts(**row) for row in data['review'])
         if data.get('evaluation') is not None:

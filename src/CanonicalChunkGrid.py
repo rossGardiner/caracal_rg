@@ -83,6 +83,10 @@ class CanonicalChunkGrid:
     # Chunk -> time
     # ======================================================
 
+    def samples_per_chunk(self, sample_rate):
+        """Physical buffer width used for each step through a recording."""
+        return max(1, round(self.chunk_duration_s * sample_rate))
+
     def chunk_start_s(
         self,
         chunk_index: int,

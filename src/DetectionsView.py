@@ -228,6 +228,14 @@ class DetectionsView(QWidget):
         self.classifier_combo = QComboBox()
         self.classifier_combo.setObjectName("detections_classifier")
         header.addWidget(self.classifier_combo, 1)
+        header.addWidget(QLabel("Run detections on"))
+        self.scan_scope = QComboBox()
+        self.scan_scope.setObjectName("detections_scan_scope")
+        self.scan_scope.setMinimumContentsLength(14)
+        self.scan_scope.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.scan_scope.setToolTip('Applies to the next scan. Training data includes Main and all Train partitions.')
+        self.scan_scope.addItem('All data', 'all')
+        header.addWidget(self.scan_scope)
         self.generate_button = QPushButton("Scan")
         self.generate_button.setObjectName("detections_scan")
         header.addWidget(self.generate_button)
@@ -734,6 +742,13 @@ class DetectionsView(QWidget):
         self.classifier_combo.setCurrentIndex(max(0, index))
         self.classifier_combo.blockSignals(False)
 
+    def set_scan_scopes(self, choices):
+        previous = self.scan_scope.currentData()
+        self.scan_scope.clear()
+        for key, name in choices:
+            self.scan_scope.addItem(name, key)
+        self.scan_scope.setCurrentIndex(max(0, self.scan_scope.findData(previous)))
+
     def set_runs(self, runs, selected_id, *, current_model_id=None, model_state="unknown"):
         self.run_combo.blockSignals(True)
         self.run_combo.clear()
@@ -748,8 +763,8 @@ class DetectionsView(QWidget):
                 provenance = "Model status unavailable"
             else:
                 provenance = "Model not checked"
-            name = (f"{run.created_at[:19]} · {run.detection_count:,} detections "
-                    f"· ≥{run.threshold:.2f} · {provenance}")
+            name = (f"{run.created_at[:19]} · {run.detection_count:,} detected / {run.scored_count:,} scored "
+                    f"· {run.scope} · ≥{run.threshold:.2f} · {provenance}")
             self.run_combo.addItem(name, run.run_id)
         index = self.run_combo.findData(selected_id)
         self.run_combo.setCurrentIndex(max(0, index)) if runs else None
