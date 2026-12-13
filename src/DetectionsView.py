@@ -42,12 +42,12 @@ class DetectionTableModel(QAbstractTableModel):
     HEADERS = (
         "Score", "Group", "Recording", "Recording ID", "Chunk", "Verification",
         "Start (s)", "End (s)", "Duration (s)", "Device", "Captured (UTC)",
-        "Location", "Latitude", "Longitude",
+        "Location", "Latitude", "Longitude", "Partition", "Partition name",
     )
     FIELDS = (
         "score", "group", "recording", "recording_id", "chunk", "verification",
         "start_s", "end_s", "duration_s", "device_id", "capture_start",
-        "location", "latitude", "longitude",
+        "location", "latitude", "longitude", "partition_id", "partition_name",
     )
     _GROUP_COLOURS = (
         QColor("#3b82f6"), QColor("#22a878"), QColor("#e3a12f"),
@@ -815,6 +815,7 @@ class DetectionsView(QWidget):
             ("Duration (s)", "duration_s"), ("Device ID", "device_id"),
             ("Card ID", "card_id"), ("Location", "location"), ("Latitude", "latitude"),
             ("Longitude", "longitude"), ("Capture time (UTC)", "capture_start"),
+            ("Partition", "partition_id"), ("Partition name", "partition_name"),
         ):
             value = metadata.get(field)
             lines.append(f"{label}: {value if value is not None else '—'}")

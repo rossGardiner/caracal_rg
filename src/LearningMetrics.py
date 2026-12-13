@@ -151,6 +151,59 @@ def evaluate_probe(corpus, classifier, probe, progress_callback=None):
 
 
 @dataclass(frozen=True)
+class PartitionEvaluation:
+    number: int
+    name: str
+    target: str
+    positives: int
+    negatives: int
+    true_positive: int | None = None
+    true_negative: int | None = None
+
+    def __post_init__(self):
+        if self.number < 1 or self.positives < 1 or self.negatives < 1:
+            raise ValueError('Invalid evaluation cohort')
+        if (self.true_positive is None) != (self.true_negative is None):
+            raise ValueError('Incomplete evaluation result')
+        if self.true_positive is not None and not (0 <= self.true_positive <= self.positives and 0 <= self.true_negative <= self.negatives):
+            raise ValueError('Invalid evaluation counts')
+
+    @property
+    def f1(self):
+        if self.true_positive is None:
+            return None
+        fp = self.negatives - self.true_negative
+        fn = self.positives - self.true_positive
+        return 2 * self.true_positive / (2 * self.true_positive + fp + fn)
+
+
+def evaluate_partition(corpus, classifier, partition, target, progress_callback=None):
+    """Evaluate fixed human ground truth; uncertain labels are not negatives."""
+    labels = partition.labels_for(target)
+    refs = tuple(ref for ref in partition.refs if labels.get(ref) in ('present', 'absent'))
+    positives = sum(labels[r] == 'present' for r in refs)
+    result = PartitionEvaluation(partition.number, partition.name, target, positives, len(refs)-positives)
+    if not classifier.is_fitted:
+        return result
+    size = bounded_batch_size(32, classifier.embedding_dimension, MAX_DIAGNOSTIC_BATCH_BYTES)
+    tp = tn = 0
+    try:
+        for start in range(0, len(refs), size):
+            batch = refs[start:start+size]
+            scores = np.asarray(classifier.predict_proba(corpus.load_refs(batch).vectors)).reshape(-1)
+            if len(scores) != len(batch) or not np.isfinite(scores).all() or np.any((scores < 0) | (scores > 1)):
+                raise ValueError('Invalid evaluation predictions')
+            for ref, score in zip(batch, scores):
+                tp += int(labels[ref] == 'present' and score >= .5)
+                tn += int(labels[ref] == 'absent' and score < .5)
+            if progress_callback:
+                progress_callback(start + len(batch), len(refs))
+    except (OSError, KeyError, ValueError, RuntimeError):
+        return result  # Missing audio/embeddings must not shrink the test cohort.
+    return replace(result, true_positive=tp, true_negative=tn)
+
+
+@dataclass(frozen=True)
 class ReviewCounts:
     positive: int = 0
     negative: int = 0
@@ -202,6 +255,7 @@ class LearningRound:
     entropy: float | None = None
     review: tuple[ReviewCounts, ...] = field(default_factory=lambda: tuple(ReviewCounts() for _ in REASONS))
     label_edits: int = 0
+    evaluation: PartitionEvaluation | None = None
 
     def __post_init__(self):
         if any(not isinstance(n, int) or n < 0 for n in
@@ -222,7 +276,7 @@ class LearningRound:
                    bootstrap=len(result.bootstrap_negative_refs), kappa=result.kappa,
                    entropy=result.entropy,
                    review=review_counts(result.review_queue, lambda ref: None),
-                   label_edits=definition.learning_label_edits)
+                   label_edits=definition.learning_label_edits, evaluation=getattr(result, "evaluation", None))
 
     def to_dict(self):
         return asdict(self)
@@ -232,7 +286,9 @@ class LearningRound:
         # Retain counts and review history from existing projects. The old
         # prediction-change/histogram metrics cannot become Kappa or entropy.
         fields = {key: value for key, value in data.items()
-                  if key in cls.__dataclass_fields__ and key != 'review'}
+                  if key in cls.__dataclass_fields__ and key not in ('review', 'evaluation')}
         if 'review' in data:
             fields['review'] = tuple(ReviewCounts(**row) for row in data['review'])
+        if data.get('evaluation') is not None:
+            fields['evaluation'] = PartitionEvaluation(**data['evaluation'])
         return cls(**fields)

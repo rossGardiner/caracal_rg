@@ -514,6 +514,17 @@ class ActiveLearningController(QObject):
             self.model.round_error = "Train the latest labels before finding examples."
             self.refresh_view()
             return
+        try:
+            catalog = self.model.partitions
+            held_out = frozenset(catalog.membership(self.recording_context))
+            partition_number = dict(catalog.stability).get(self.model.selected_classifier_id)
+            reference = catalog.get(partition_number).refs if partition_number is not None else ()
+            evaluation_number = dict(catalog.evaluation).get(self.model.selected_classifier_id)
+            evaluation = catalog.get(evaluation_number) if evaluation_number is not None else None
+        except ValueError as exc:
+            self.model.round_error = str(exc)
+            self.refresh_view()
+            return
         self._round_request_id += 1
         request_id = self._round_request_id
         # Keep the published learner intact until the round has completed and
@@ -522,6 +533,8 @@ class ActiveLearningController(QObject):
         self._round_learner = learner
         working = copy(learner)
         working.classifier = copy(learner.classifier)
+        working.excluded_refs = held_out
+        working.reference_partition = reference
         self._working_learner = working
         self.model.start_round()
         self.refresh_view()
@@ -529,7 +542,7 @@ class ActiveLearningController(QObject):
         job = partial(
             operations.run_and_commit_round, self.classifier_store, self.model.classifier_definitions,
             self.model.selected_classifier, working,
-            find_examples=find_examples, train=train,
+            find_examples=find_examples, train=train, evaluation_partition=evaluation,
             progress_callback=partial(self.round_jobs.report_progress, request_id),
         )
         try:
@@ -669,6 +682,13 @@ class ActiveLearningController(QObject):
     def _start_label_edit(self, args, *, advance_review=False):
         if self.is_busy:
             return False, 'Wait for the current learning operation to finish.'
+        if args is not None and args[3] is not None:
+            try:
+                held_out = self.model.partitions.membership(self.recording_context)
+                if set(args[1]).intersection(held_out):
+                    return False, 'Held-out partition chunks cannot be used for training.'
+            except ValueError as exc:
+                return False, str(exc)
         snapshot = copy(self.model)
         snapshot.review_sessions = dict(self.model.review_sessions)
         original_learner = snapshot.learner

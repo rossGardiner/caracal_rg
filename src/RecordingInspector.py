@@ -2,7 +2,7 @@
 from pathlib import Path
 
 from PySide6.QtCore import QAbstractItemModel, QModelIndex, Qt, Signal
-from PySide6.QtWidgets import (QGroupBox, QHBoxLayout, QLabel, QPushButton, QHeaderView,
+from PySide6.QtWidgets import (QAbstractItemView, QGroupBox, QHBoxLayout, QLabel, QPushButton, QHeaderView,
                                QSplitter, QTreeView, QVBoxLayout, QWidget)
 
 from src.RecordingInspection import InventoryInspection, duration_text
@@ -71,6 +71,7 @@ class RecordingInspector(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._preview_allowed = False
+        self._allow_unidentified = False
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         split = QSplitter(Qt.Orientation.Horizontal)
@@ -81,6 +82,7 @@ class RecordingInspector(QWidget):
         left_layout.addWidget(self.count)
         self.tree = QTreeView()
         self.tree.setUniformRowHeights(True)
+        self.tree.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.model = RecordingTreeModel(self.tree)
         self.tree.setModel(self.model)
         self.tree.header().setStretchLastSection(False)
@@ -126,9 +128,10 @@ class RecordingInspector(QWidget):
                 self.tree.setCurrentIndex(self.model.index(row, 0))
         self._selection_changed()
 
-    def set_preview_allowed(self, allowed):
-        if self._preview_allowed != allowed:
+    def set_preview_allowed(self, allowed, *, allow_unidentified=False):
+        if (self._preview_allowed, self._allow_unidentified) != (allowed, allow_unidentified):
             self._preview_allowed = allowed
+            self._allow_unidentified = allow_unidentified
             self._selection_changed()
 
     def _selection_changed(self, *_):
@@ -145,10 +148,11 @@ class RecordingInspector(QWidget):
                                  f'GPS: {record.coordinates}\nSample rate: {record.sample_rate}\n'
                                  f'Channels: {record.channels}\nAudio: {record.availability}'
                                  + (f'\nSyslog: {record.syslog}' if record.syslog else ''))
-        self.listen.setEnabled(bool(self._preview_allowed and record and record.preview_id
+        self.listen.setEnabled(bool(self._preview_allowed and record
+                                    and (record.preview_id or self._allow_unidentified)
                                     and not index.internalId()))
 
     def _listen(self):
         record = self.model.recording(self.tree.currentIndex())
-        if self.listen.isEnabled() and record and record.preview_id:
-            self.preview_requested.emit(record.preview_id)
+        if self.listen.isEnabled() and record:
+            self.preview_requested.emit(record.preview_id or record.event_id)

@@ -4,19 +4,23 @@ Inputs are snapshots; no widget or live application model is mutated here.
 """
 from dataclasses import replace
 
-from src.ActiveLearner import ActiveLearningRoundResult
+from src.ActiveLearner import ActiveLearningRoundResult, ActiveLearningProgress, ActiveLearningStage
 from src.LearningEdits import set_labels, skip_candidate
-from src.LearningMetrics import LearningRound
+from src.LearningMetrics import LearningRound, evaluate_partition
 from src.ReviewSession import ReviewSession
 from src.ModelLibrary import ModelLibrary, refinement_definition, validate_state
 
 
-def run_and_commit_round(store, definitions, definition, learner, *, find_examples, train, progress_callback):
+def run_and_commit_round(store, definitions, definition, learner, *, find_examples, train, progress_callback, evaluation_partition=None):
     store.assert_current()
     result = learner.run_round(find_examples=find_examples, train=train,
                                probe_refs=definition.learning_probes, progress_callback=progress_callback)
     if not isinstance(result, ActiveLearningRoundResult):
         raise TypeError("Invalid learning round result")
+    if evaluation_partition is not None:
+        evaluation = evaluate_partition(learner.corpus, learner.classifier, evaluation_partition, definition.name,
+            lambda completed, total: progress_callback(ActiveLearningProgress(ActiveLearningStage.EVALUATION, completed, total)) if progress_callback else None)
+        result = replace(result, evaluation=evaluation)
     trained = result.training is not None
     updated = replace(definition,
                       learning_history=definition.learning_history + (LearningRound.from_result(definition, result),),

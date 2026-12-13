@@ -107,3 +107,21 @@ class InspectorTests(unittest.TestCase):
                 parse.assert_called_once()
                 check_setup(str(root), str(model), inventory_cache=cache, refresh=True)
                 self.assertEqual(parse.call_count, 2)
+
+    def test_refresh_discovers_added_and_removed_generic_audio_without_fingerprinting(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            model = root / 'model.onnx'
+            model.write_bytes(b'model')
+            sf.write(root / 'old.wav', np.zeros(8000), 8000)
+            with patch('src.AudioContentIdentity.identify_recordings', side_effect=AssertionError('fingerprinting')), \
+                    patch('src.EmbeddingWorkPlanner.inventory', side_effect=AssertionError('coverage')):
+                before = check_setup(str(root), str(model), source_kind='generic_audio_source')
+                (root / 'old.wav').unlink()
+                sf.write(root / 'new.wav', np.zeros(16000), 8000)
+                after = check_setup(str(root), str(model), source_kind='generic_audio_source', refresh=True)
+            self.assertEqual(before.inspection.recordings[0].name, 'old.wav')
+            self.assertEqual(after.inspection.recordings[0].name, 'new.wav')
+            self.assertEqual(after.inspection.total_duration, 2)
+            self.assertIsNone(after.inspection.recordings[0].preview_id)
+            self.assertIsNone(after.packets[0].audio_content_id)

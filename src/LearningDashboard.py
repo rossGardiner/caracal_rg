@@ -87,7 +87,7 @@ class LearningDashboard(QGroupBox):
         layout = QHBoxLayout(self)
         self.metrics_plot = _plot('Prediction stability and uncertainty', 'Metric', 'Run')
         self.metrics_plot.setToolTip(
-            'Fixed random unlabelled reference pool (up to 1,024 chunks; at most 10% of available unlabelled chunks). '
+            'Fixed held-out reference pool (automatic random sample or a selected partition). '
             'Kappa compares consecutive runs using a fixed 0.5 decision threshold. '
             'Blank means no comparison, missing references or undefined agreement. '
             'Entropy is normalised binary predictive entropy. Neither measures accuracy.')
@@ -110,13 +110,18 @@ class LearningDashboard(QGroupBox):
         history = definition.learning_history
         key = (definition.classifier_id, tuple(
             (row.timestamp, row.positives, row.negatives, row.imported, row.epochs,
-             row.bootstrap, row.kappa, row.entropy) for row in history))
+             row.bootstrap, row.kappa, row.entropy, row.evaluation) for row in history),
+            dict(model.partitions.evaluation).get(definition.classifier_id))
         if key == self._last_key:
             return
         self._last_key = key
         _update_curve(self.kappa_curve, [row.kappa for row in history])
         _update_curve(self.entropy_curve, [row.entropy for row in history])
         self.metrics_plot.setXRange(.5, max(1.5, len(history) + .5), padding=0)
+        validation = key[-1] is not None or any(row.evaluation is not None for row in history)
+        headers = ("Run", "Positive", "Negative", "Kappa", "Entropy") + (("Validation F1",) if validation else ())
+        self.history.setColumnCount(len(headers))
+        self.history.setHorizontalHeaderLabels(headers)
         self.history.setRowCount(len(history))
         for index, row in enumerate(reversed(history)):
             run = f"{len(history) - index} · {'Train' if row.epochs else 'Find'}"
@@ -125,3 +130,12 @@ class LearningDashboard(QGroupBox):
                      (row.timestamp + (' · Training' if row.epochs else ' · Find only'),
                       f'{row.positives} labelled + {row.imported} imported',
                       f'{row.negatives} human labels; {row.bootstrap} bootstrap negatives used', '', ''))
+            if validation:
+                result = row.evaluation
+                cell = QTableWidgetItem(_number(result.f1 if result else None))
+                if result is not None:
+                    cell.setToolTip(f'Partition {result.number} — {result.name} ({result.target})\n'
+                                    f'Positive: {result.positives}; negative: {result.negatives}\n'
+                                    f'True positive: {result.true_positive}; true negative: {result.true_negative}\n'
+                                    'Repeated validation is not an independent final test.')
+                self.history.setItem(index, 5, cell)

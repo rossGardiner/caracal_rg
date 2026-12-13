@@ -129,7 +129,13 @@ class QuickReviewController(QObject):
 
     def _refresh_detection(self, *, force=False):
         space, ref = self._detection
-        self.view.set_candidate_summary(f"{ref.recording_id}  ·  chunk {ref.chunk_index}")
+        catalog = self.active_learning.model.partitions
+        try:
+            number = catalog.membership(self.context).get(ref, 0) if self.context and self.context.space == space else None
+        except ValueError:
+            number = None
+        suffix = f"  ·  partition {number}" if number is not None else ""
+        self.view.set_candidate_summary(f"{ref.recording_id}  ·  chunk {ref.chunk_index}{suffix}")
         self._request_chunk(space, ref, "detection", can_skip=False, force=force)
 
     def _request_chunk(self, space, ref, selection, *, can_skip, force):

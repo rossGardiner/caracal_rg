@@ -13,7 +13,7 @@ from src.BinaryEmbeddingClassifier import (
 )
 from src.EmbeddingCorpus import EmbeddingCorpus, EmbeddingRef
 from src.LearningMetrics import (ProbeRefs, select_probe_refs, evaluate_probe,
-                                 bounded_batch_size, MAX_SCORING_BATCH_BYTES)
+                                 bounded_batch_size, MAX_SCORING_BATCH_BYTES, PartitionEvaluation)
 
 
 class BinaryLabel(Enum):
@@ -42,6 +42,7 @@ class ActiveLearningStage(Enum):
     RANDOM_REVIEW = "Selecting random review examples"
     REFERENCE_POOL = "Selecting reference samples"
     METRICS = "Measuring prediction stability"
+    EVALUATION = "Evaluating held-out partition"
 
 
 @dataclass(frozen=True)
@@ -153,6 +154,7 @@ class ActiveLearningRoundResult:
     probe_refs: ProbeRefs = ProbeRefs()
     kappa: Optional[float] = None
     entropy: Optional[float] = None
+    evaluation: Optional[PartitionEvaluation] = None
 
 
 class ActiveLearner:
@@ -192,6 +194,8 @@ class ActiveLearner:
         self.imported_examples = tuple(imported_examples)
         if any(item.space != corpus.space for item in self.imported_examples):
             raise ValueError("Imported examples do not match the corpus")
+        self.excluded_refs = frozenset()
+        self.reference_partition = ()
         self._labels = {}
         self._last_result = None
 
@@ -273,6 +277,13 @@ class ActiveLearner:
         random_start = not train and find_examples and not self.classifier.is_fitted and not self.positive_count
         if not train and (not find_examples or (not self.classifier.is_fitted and not random_start)):
             raise RuntimeError("Finding examples without training requires fitted weights or a random start")
+        if self.labelled_refs & self.excluded_refs:
+            raise ValueError("Existing training labels overlap held-out partitions.")
+        if self.reference_partition:
+            if probe_refs.global_refs and probe_refs.global_refs != self.reference_partition:
+                raise ValueError("Reference partition differs from the saved metric baseline.")
+            if not probe_refs.global_refs:
+                probe_refs = ProbeRefs(self.reference_partition)
         positive_refs = tuple(sorted(self.positive_refs))
         total = None
         if progress_callback is not None and (self.positive_count or self.classifier.is_fitted or random_start):
@@ -291,10 +302,10 @@ class ActiveLearner:
         if not probe_refs.global_refs and (self.positive_count or self.classifier.is_fitted or random_start):
             self._emit_progress(progress_callback, ActiveLearningStage.REFERENCE_POOL, completed=0, total=total)
             probe_refs = select_probe_refs(
-                self.corpus, self.labelled_refs,
+                self.corpus, self.labelled_refs | self.excluded_refs,
                 lambda scanned: self._emit_progress(progress_callback, ActiveLearningStage.REFERENCE_POOL,
                     completed=scanned, total=total if total and scanned <= total else None))
-        reserved = frozenset(probe_refs.global_refs)
+        reserved = frozenset(probe_refs.global_refs) | self.excluded_refs
         if reserved & self.labelled_refs:
             raise ValueError("Reference samples must remain unlabelled")
 

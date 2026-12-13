@@ -188,6 +188,8 @@ class ProjectSession(QObject):
         # Restore all batches before recording the saved-state baseline. A
         # batch contains references only and needs no prepared runtime learner.
         self.learning_model.review_sessions = review_sessions
+        from src.Partitions import PartitionCatalog
+        self.learning_model.partitions = PartitionCatalog.from_dict(self.snapshot.get("partitions", {}))
         self.learning = ActiveLearningController(
             model=self.learning_model,
             dialog_parent=self.window,
@@ -215,6 +217,7 @@ class ProjectSession(QObject):
             scan_corpus_job=self.learning.scan_corpus_job,
             scan_compatible=self.learning.can_infer_here,
         )
+        self.detections.metadata.set_partitions(self.learning_model.partitions)
         self.own_controller(self.detections)
         self.connect_external(self.learning.workspace_state_changed,
                               self.detections.refresh_from_active_learning)
@@ -306,6 +309,7 @@ class ProjectSession(QObject):
             "classifier_selected": active.selected_classifier_id,
             "classifier_pipeline": active.selected_pipeline_name,
             "review_sessions": tuple(active.review_sessions.values()),
+            "partitions": active.partitions,
             "detections": {
                 "classifier_id": detections.classifier_id,
                 "run_id": detections.run.run_id if detections.run is not None else None,
@@ -342,6 +346,7 @@ class ProjectSession(QObject):
             detection_store=self.detections_store,
             review_sessions=tuple(self.learning_model.review_sessions.values()),
             classifier_generation=self.classifier_store.generation,
+            partitions=self.learning_model.partitions,
         )
 
     def needs_save(self):

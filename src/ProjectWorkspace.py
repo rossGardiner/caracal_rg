@@ -10,7 +10,7 @@ from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, QTimer, Signal, 
 from PySide6.QtWidgets import (
     QFileDialog, QFormLayout, QComboBox,
     QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QMenu, QInputDialog, QDialog,
-    QProgressBar, QPushButton, QScrollArea, QStackedWidget, QVBoxLayout, QWidget,
+    QProgressBar, QPushButton, QScrollArea, QStackedWidget, QTabWidget, QVBoxLayout, QWidget,
 )
 
 from src.PipelineController import PipelineController
@@ -197,6 +197,8 @@ class ProjectWorkspace(QWidget):
         self._review_view = review_view
         self._preview_audio = preview_audio
         self._preview_recording = preview_recording
+        self._partition_panel = None
+        self._partition_selected_events = frozenset()
         self._learning = None
         self._learning_message = ''
         self._last_definition = None
@@ -207,6 +209,8 @@ class ProjectWorkspace(QWidget):
         self._setup_worker = None
         self._setup_pending = False
         self._setup_refresh_requested = False
+        self._defer_coverage = False
+        self._after_coverage = None
         self._setup_progress = None
         self._inventory_packets = None
         self._coverage = None
@@ -408,6 +412,7 @@ class ProjectWorkspace(QWidget):
         self.browse_folder_button = _button('Browse folder…', self._browse_data)
         self.browse_file_button = _button('Browse file…', self._browse_audio_file)
         self.setup_refresh_button = _button('Refresh', self._refresh_setup)
+        self.setup_refresh_button.setToolTip('Rediscover audio and metadata only; embedding checks are deferred.')
         for button in (self.browse_folder_button, self.browse_file_button, self.setup_refresh_button):
             data_row.addWidget(button)
         form.addRow('Source path', data_row)
@@ -426,7 +431,17 @@ class ProjectWorkspace(QWidget):
         layout.addWidget(self.setup_model_status)
         self.recording_inspector = RecordingInspector(page)
         self.recording_inspector.preview_requested.connect(self._listen_to_recording)
-        layout.addWidget(self.recording_inspector, 1)
+        self.recording_tabs = QTabWidget(page)
+        self.recording_tabs.addTab(self.recording_inspector, 'Recording inventory')
+        self.partition_page = QWidget(self.recording_tabs)
+        self.partition_layout = QVBoxLayout(self.partition_page)
+        self.partition_status = _explainer('Select a recording source first.', self.partition_page)
+        self.partition_status.setTextFormat(Qt.TextFormat.PlainText)
+        self.partition_layout.addWidget(self.partition_status)
+        self.partition_layout.addStretch()
+        self.recording_tabs.addTab(self.partition_page, 'Partitions')
+        self.recording_tabs.currentChanged.connect(self._recording_tab_changed)
+        layout.addWidget(self.recording_tabs, 1)
         actions = QHBoxLayout()
         self.pipeline_settings_button = _button('Pipeline settings', lambda: self.pipeline_settings_requested.emit())
         actions.addWidget(self.pipeline_settings_button)
@@ -554,6 +569,8 @@ class ProjectWorkspace(QWidget):
         self.configure_classifier_action = classifier_menu.addAction("Classifier settings…", lambda: self._configure_classifier(False))
         self.browse_targets_action = classifier_menu.addAction('Browse target examples…', lambda: self._browse_examples(True))
         self.browse_others_action = classifier_menu.addAction('Browse other examples…', lambda: self._browse_examples(False))
+        self.partition_reference_action = classifier_menu.addAction("Reference partition…", self._choose_reference_partition)
+        self.partition_evaluation_action = classifier_menu.addAction("Validation partition…", self._choose_evaluation_partition)
         self.manage_imports_action = classifier_menu.addAction('Manage imported audio…', lambda: self._configure_classifier(True))
         classifier_menu.addAction("Delete from project…", self._delete_classifier)
         self.classifier_settings_button.setMenu(classifier_menu)
@@ -629,14 +646,154 @@ class ProjectWorkspace(QWidget):
     def _refresh_setup(self):
         if not self.data_path.text().strip() or not self._can_configure() or self._analysis_busy():
             return
-        self._queue_setup_check(refresh=True)
+        self._restore_step = None
+        self._queue_setup_check(refresh=True, defer_coverage=True)
+        self.refresh()
+
+    def _check_for_inspector_action(self, action):
+        """Identify audio only when an operation actually needs chunk identities."""
+        if not self._setup_committed() or self._coverage_pending:
+            return
+        definition = self.pipeline.pipeline_definitions[PipelineController.GUIDED_PIPELINE_NAME]
+        self._request_coverage(definition)
+        self._after_coverage = action
         self.refresh()
 
     def _listen_to_recording(self, recording_id):
         context = self.recording_context
+        if context is None and self._defer_coverage and not self.is_busy:
+            # Unidentified inspector rows carry event IDs, not chunk identities.
+            def preview():
+                row = next((row for row in self.recording_inspector.model.snapshot.recordings
+                            if row.event_id == recording_id), None)
+                if row is not None and row.preview_id:
+                    self._listen_to_recording(row.preview_id)
+            self._check_for_inspector_action(preview)
+            return
         if (self._preview_recording is not None and self._setup_committed() and context is not None
                 and recording_id in context.packets and not self.is_busy):
             self._preview_recording(context.space, EmbeddingRef(recording_id, 0))
+
+    def _clear_partition_panel(self):
+        panel, self._partition_panel = self._partition_panel, None
+        if panel is not None:
+            self.partition_layout.removeWidget(panel)
+            panel.hide()
+            panel.deleteLater()
+
+    @Slot(int)
+    def _recording_tab_changed(self, index):
+        if index == 0:
+            self._clear_partition_panel()
+            return
+        inspector = self.recording_inspector
+        self._partition_selected_events = frozenset(
+            record.event_id for index in inspector.tree.selectionModel().selectedRows(0)
+            if (record := inspector.model.recording(index)))
+        if self._setup_ready() and not self.is_busy:
+            if not self._setup_committed() and not self.commit_setup():
+                self.recording_tabs.setCurrentIndex(0)
+                return
+            if (self._setup_committed() and self.recording_context is None
+                    and not self._coverage_pending):
+                definition = self.pipeline.pipeline_definitions[PipelineController.GUIDED_PIPELINE_NAME]
+                self._request_coverage(definition)
+        self.refresh()
+
+    def _refresh_partition_tab(self):
+        if self.pages.currentIndex() != 0 or self.recording_tabs.currentIndex() != 1:
+            self._clear_partition_panel()
+            return
+        context = self.recording_context
+        model = self.active_learning.model
+        catalog = model.partitions
+        panel = self._partition_panel
+        if (panel is not None and panel.context is context and panel.catalog == catalog
+                and panel.classifiers == model.classifier_definitions and self._setup_committed()):
+            panel.setEnabled(not self.is_busy and not self._coverage_pending)
+            return
+        self._clear_partition_panel()
+        status = self.partition_status
+        status.show()
+        if not self._setup_ready():
+            status.setText('Select a recording source first.')
+            return
+        if self._coverage_pending:
+            status.setText('Checking recording identities…')
+            return
+        if not self._setup_committed() or context is None:
+            status.setText('Recording identities are unavailable. Return to Recording inventory and reopen Partitions.')
+            return
+        if self.is_busy:
+            status.setText('Wait for the current operation to finish.')
+            return
+        try:
+            catalog.validate_context(context)
+        except ValueError as exc:
+            status.setText(str(exc))
+            return
+        from src.PartitionDialog import PartitionPanel
+        selected = frozenset(record.preview_id for record in self.recording_inspector.model.snapshot.recordings
+                             if record.event_id in self._partition_selected_events and record.preview_id)
+        def can_edit():
+            return (not self.is_busy and self.recording_context is context and self._setup_committed()
+                    and self.pages.currentIndex() == 0 and self.recording_tabs.currentIndex() == 1)
+        def update(previous, updated):
+            model = self.active_learning.model
+            if not can_edit() or model.partitions != previous:
+                raise ValueError('The project changed. Return to Recording inventory and open Partitions again.')
+            previous.validate_update(updated, model.classifier_definitions)
+            model.partitions = updated
+            self.detections.metadata.set_partitions(updated)
+            self.detections.set_recording_context(context)
+            self.schedule_refresh()
+        self._partition_panel = PartitionPanel(catalog=catalog, context=context, selected=selected,
+            classifiers=model.classifier_definitions, update=update,
+            preview=self._preview_recording, can_edit=can_edit, parent=self.partition_page)
+        status.hide()
+        self.partition_layout.insertWidget(0, self._partition_panel, 1)
+
+    def _choose_reference_partition(self):
+        model = self.active_learning.model
+        item = model.selected_classifier
+        if self.is_busy or item is None:
+            return
+        if item.learning_history or item.learning_probes.global_refs:
+            QMessageBox.information(self, 'Reference partition', 'The reference cohort is fixed after the first learning run. Use a new classifier to choose another cohort.')
+            return
+        from src.LearningMetrics import PROBE_SIZE
+        catalog = model.partitions
+        partitions = tuple(p for p in catalog.partitions if 2 <= len(p.members) <= PROBE_SIZE)
+        choices = ['Automatic random reference'] + [f'{p.number} — {p.name} ({len(p.members)} chunks)' for p in partitions]
+        previous = dict(catalog.stability).get(item.classifier_id)
+        index = next((i+1 for i,p in enumerate(partitions) if p.number == previous), 0)
+        choice, ok = QInputDialog.getItem(self, 'Reference partition', 'Fixed reference cohort', choices, index, False)
+        if ok:
+            index = choices.index(choice)
+            model.partitions = catalog.with_stability(item.classifier_id, partitions[index-1].number if index else None)
+            self.refresh()
+
+    def _choose_evaluation_partition(self):
+        model = self.active_learning.model
+        item = model.selected_classifier
+        if self.is_busy or item is None:
+            return
+        if item.learning_history:
+            QMessageBox.information(self, 'Validation partition', 'Choose validation data before the first learning run to keep the cohort fixed.')
+            return
+        catalog = model.partitions
+        choices = ['No validation partition'] + [f'{p.number} — {p.name}' for p in catalog.partitions]
+        previous = dict(catalog.evaluation).get(item.classifier_id)
+        index = next((i+1 for i,p in enumerate(catalog.partitions) if p.number == previous), 0)
+        choice, ok = QInputDialog.getItem(self, 'Validation partition', f'Ground truth for {item.name} (held out of training)', choices, index, False)
+        if ok:
+            index = choices.index(choice)
+            try:
+                model.partitions = catalog.with_evaluation(item.classifier_id, catalog.partitions[index-1].number if index else None, item.name)
+            except ValueError as exc:
+                QMessageBox.warning(self, 'Validation partition', str(exc))
+                return
+            self.refresh()
 
     def _refresh_inspector_controls(self, busy):
         idle = not busy and not self._analysis_busy() and self._learning is None
@@ -649,9 +806,12 @@ class ProjectWorkspace(QWidget):
         self.browse_file_button.setEnabled(idle and generic)
         self.setup_refresh_button.setEnabled(idle and bool(self.data_path.text().strip()) and not self._coverage_pending and self._setup_worker is None)
         self.pipeline_settings_button.setEnabled(idle and self._setup_committed())
-        self.recording_inspector.set_preview_allowed(idle and self._setup_committed()
-                                                     and self.recording_context is not None
-                                                     and self._preview_recording is not None)
+        self._refresh_partition_tab()
+        self.recording_inspector.set_preview_allowed(
+            idle and self._setup_committed() and not self._coverage_pending
+            and (self.recording_context is not None or self._defer_coverage)
+            and self._preview_recording is not None,
+            allow_unidentified=self._defer_coverage)
 
     def _setup_ready(self):
         result = self._setup_result
@@ -664,11 +824,13 @@ class ProjectWorkspace(QWidget):
     def _can_configure(self):
         return self.pipeline.model.status not in _ACTIVE_RUN
 
-    def _queue_setup_check(self, *_args, refresh=False):
+    def _queue_setup_check(self, *_args, refresh=False, defer_coverage=False):
+        self.recording_tabs.setCurrentIndex(0)
         self._setup_generation += 1
         if self._setup_worker is not None:
             self._setup_worker.cancelled.set()
         self._setup_refresh_requested = refresh
+        self._defer_coverage = defer_coverage
         self._setup_progress = None
         self._invalidate_coverage()
         self._inventory_packets = None
@@ -743,7 +905,7 @@ class ProjectWorkspace(QWidget):
                 self.advanced_settings.setChecked(True)
             if not self._setup_committed() and self.pages.currentIndex() > 0:
                 self.pages.setCurrentIndex(0)
-            elif self._setup_committed() and self._setup_refresh_requested:
+            elif self._setup_committed() and self._setup_refresh_requested and not self._defer_coverage:
                 # The preflight has already refreshed the logs. Reuse its packets
                 # but resample audio fingerprints for an explicit refresh.
                 self._request_coverage(self.pipeline.pipeline_definitions[PipelineController.GUIDED_PIPELINE_NAME],
@@ -762,6 +924,8 @@ class ProjectWorkspace(QWidget):
         return self._coverage
 
     def _invalidate_coverage(self):
+        self._after_coverage = None
+        self._clear_partition_panel()
         self._coverage_generation += 1
         if self._coverage_worker is not None:
             self._coverage_worker.cancelled.set()
@@ -863,10 +1027,13 @@ class ProjectWorkspace(QWidget):
         if (not self._setup_committed() or self._analysis_busy() or not self._can_configure()
                 or self._coverage_pending):
             return
-        self._refresh_setup()
+        # The separate preparation-page action still explicitly verifies audio.
+        self._queue_setup_check(refresh=True)
+        self.refresh()
 
     def _request_coverage(self, definition, *, refresh_inventory=False):
         self._invalidate_coverage()
+        self._defer_coverage = False
         self._refresh_inventory_requested = refresh_inventory
         self._coverage_definition = definition.copy()
         self._coverage_pending = True
@@ -905,6 +1072,7 @@ class ProjectWorkspace(QWidget):
             return
         self._coverage_pending = False
         self._coverage_progress = None
+        action, self._after_coverage = self._after_coverage, None
         started = perf_counter()
         print("Preparation UI: applying inventory snapshot", flush=True)
         if isinstance(result, tuple) and isinstance(result[0], Coverage):
@@ -915,6 +1083,10 @@ class ProjectWorkspace(QWidget):
             self._coverage_error = str(result)
         self.refresh()
         print(f"Preparation UI: snapshot applied in {perf_counter() - started:.3f}s", flush=True)
+        if (action is not None and generation == self._coverage_generation
+                and self.recording_context is not None
+                and self.pages.currentIndex() == 0 and self._setup_committed() and not self.is_busy):
+            action()
 
     def _analysis_busy(self):
         return (self.active_learning.is_busy or self.detections.is_busy
@@ -1396,7 +1568,8 @@ class ProjectWorkspace(QWidget):
             self._invalidate_coverage()
         self._previous_run_status = run.status
         if (self._coverage_enabled and not busy and self._setup_committed()
-                and guided != self._coverage_definition):
+                and guided != self._coverage_definition
+                and (not self._defer_coverage or self.pages.currentIndex() > 0)):
             self._request_coverage(guided)
         self._try_restore_step()
         coverage = self._coverage_now() if self._setup_committed() else None
@@ -1543,6 +1716,8 @@ class ProjectWorkspace(QWidget):
                                       fitted=bool(saved), can_navigate=available)
         self.classifier_settings_button.setEnabled(bool(selected and self._library_idle()))
         self.configure_classifier_action.setEnabled(self._can_manage_examples())
+        self.partition_reference_action.setEnabled(bool(selected and self._library_idle() and not selected.learning_history and not selected.learning_probes.global_refs))
+        self.partition_evaluation_action.setEnabled(bool(selected and self._library_idle() and not selected.learning_history))
         can_refine = bool(fitted and self.active_learning.can_infer_here(selected) and self._library_idle())
         self.refine_classifier_button.setVisible(can_refine and not matching)
         for action in (self.browse_targets_action, self.browse_others_action, self.manage_imports_action):

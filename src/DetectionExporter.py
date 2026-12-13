@@ -17,7 +17,7 @@ COLUMNS = (
     "pipeline_hash", "embedding_name", "recording_id", "recording_name",
     "chunk_index", "score", "start_s", "end_s", "duration_s",
     "device_id", "card_id", "recording_capture_time_utc", "latitude",
-    "longitude", "location", "verification", "source_status",
+    "longitude", "location", "verification", "source_status", "partition_id", "partition_name",
 )
 
 
@@ -145,6 +145,8 @@ class DetectionExporter:
                         "location": fields["location"],
                         "verification": fields["verification"],
                         "source_status": fields["source_status"],
+                        "partition_id": fields["partition_id"],
+                        "partition_name": fields["partition_name"],
                     }
                     writer.writerow({key: _csv_text(value) for key, value in row.items()})
                     written += 1

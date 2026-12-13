@@ -53,6 +53,8 @@ class ProjectFile:
             raise ValueError("Project pipeline names must be unique")
         # Detection history can outlive a deleted working classifier.
         decode_review_sessions(payload["session"].get("review_sessions", ()))
+        from src.Partitions import PartitionCatalog
+        PartitionCatalog.from_dict(payload["session"].get("partitions", {}))
         return pipelines
 
     @classmethod

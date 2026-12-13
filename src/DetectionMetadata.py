@@ -10,6 +10,9 @@ class DetectionMetadata:
 
     def __init__(self):
         self._context = None
+        from src.Partitions import PartitionCatalog
+        self._partitions = PartitionCatalog()
+        self._membership = {}
 
     @property
     def space(self):
@@ -21,6 +24,18 @@ class DetectionMetadata:
 
     def set_context(self, context):
         self._context = context
+        self._refresh_partitions()
+
+    def set_partitions(self, catalog):
+        self._partitions = catalog
+        self._refresh_partitions()
+
+    def _refresh_partitions(self):
+        try:
+            self._membership = self._partitions.membership(self._context)
+        except ValueError:
+            self._membership = self._partitions.original_membership()
+        self._partition_names = {p.number: p.name for p in self._partitions.partitions}
 
     def _packet(self, recording_id):
         return self._context.packets.get(recording_id) if self._context is not None else None
@@ -29,6 +44,9 @@ class DetectionMetadata:
         """Capture the recording context for a background sort/page/export."""
         copy = DetectionMetadata()
         copy._context = self._context
+        copy._partitions = self._partitions
+        copy._membership = self._membership
+        copy._partition_names = getattr(self, "_partition_names", {})
         return copy
 
     def sort_value(self, run, field, recording_id, chunk_index):
@@ -45,7 +63,7 @@ class DetectionMetadata:
             )
             return (packet.display_name or recording_id) if packet else recording_id
         if field not in ("start_s", "end_s", "duration_s", "device_id", "capture_start",
-                         "location", "latitude", "longitude"):
+                         "location", "latitude", "longitude", "partition_id", "partition_name"):
             raise ValueError(f"Unsupported metadata sort column: {field}")
         from src.Detection import Detection
         from src.EmbeddingCorpus import EmbeddingRef
@@ -54,12 +72,19 @@ class DetectionMetadata:
 
     def resolve(self, run, detection):
         """Return stable, display-friendly metadata (missing values are None)."""
+        result = self.resolve_ref(run.embedding_space, detection.ref)
+        result.update(score=detection.score, verification=detection.verification)
+        return result
+
+    def resolve_ref(self, space, ref):
+        """Shared chunk metadata for detection and partition browsers."""
+        partition_id = self._membership.get(ref, 0) if self._partitions.space == space else (0 if not self._partitions.partitions else None)
         result = {
-            "recording": detection.ref.recording_id,
-            "recording_id": detection.ref.recording_id,
-            "chunk": detection.ref.chunk_index,
-            "score": detection.score,
-            "verification": detection.verification,
+            "partition_id": partition_id,
+            "partition_name": getattr(self, "_partition_names", {}).get(partition_id, "Main" if partition_id == 0 else None),
+            "recording": ref.recording_id,
+            "recording_id": ref.recording_id,
+            "chunk": ref.chunk_index,
             "location": None,
             "start_s": None,
             "end_s": None,
@@ -71,22 +96,22 @@ class DetectionMetadata:
             "capture_start": None,
             "source_status": "Matching recording inventory unavailable",
         }
-        if self.space != run.embedding_space:
+        if self.space != space:
             return result
         if self.grid is None:
             result["source_status"] = "Recording inventory has no active chunk grid"
             return result
-        packet = self._packet(detection.ref.recording_id)
+        packet = self._packet(ref.recording_id)
         if packet is None:
             result["source_status"] = "Recording not present in the prepared dataset"
             return result
         result["source_status"] = "Chunk unavailable in the current recording"
 
-        result["recording"] = packet.display_name or detection.ref.recording_id
+        result["recording"] = packet.display_name or ref.recording_id
         if isinstance(self.grid, CanonicalChunkGrid):
             try:
                 start, end = self.grid.chunk_bounds(
-                    detection.ref.chunk_index, packet.duration
+                    ref.chunk_index, packet.duration
                 )
                 result.update(start_s=start, end_s=end, duration_s=end - start)
                 result["source_status"] = "Chunk reference resolves in recording inventory"

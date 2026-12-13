@@ -143,3 +143,86 @@ def test_preparation_progress_reports_current_operation(session, monkeypatch):
     workspace.refresh()
     assert workspace.embedding_progress.value() == 250
     assert workspace.embedding_total.text() == f"{100 / 3600:.2f} h"
+
+
+@pytest.mark.parametrize("action", ["next", "preview", "partitions"])
+def test_inspector_refresh_defers_coverage_until_requested(session, tmp_path, monkeypatch, action):
+    from unittest.mock import Mock
+    from src.AudioPacket import AudioPacket
+    from src.RecordingInspection import inspect_packets
+    from src.RecordingSetup import SetupCheck
+
+    workspace = session.workspace
+    model = tmp_path / "model.onnx"
+    model.write_bytes(b"test")
+    session.pipeline.configure_guided_pipeline(str(tmp_path), str(model))
+    workspace._load_configuration()
+    workspace._setup_timer.stop()
+    workspace._setup_pending = False
+    # Exercise the UI state machine without starting real I/O workers.
+    monkeypatch.setattr(workspace, "_start_coverage_worker", lambda: None)
+    request = Mock(wraps=workspace._request_coverage)
+    monkeypatch.setattr(workspace, "_request_coverage", request)
+    packet = AudioPacket(recording_id="event", audio_paths=[str(tmp_path / "one.wav")], duration=10)
+    result = SetupCheck(str(tmp_path), str(model), True, 1, 0, True,
+                        packets=(packet,), inspection=inspect_packets([packet]))
+    workspace._setup_result = result
+    workspace._coverage_definition = session.pipeline.pipeline_definitions[PipelineController.GUIDED_PIPELINE_NAME].copy()
+    workspace._refresh_setup()
+    workspace._setup_timer.stop()
+    workspace._setup_pending = False
+    workspace._finish_setup_check(workspace._setup_generation, result)
+    workspace.refresh()
+    workspace.refresh()
+    request.assert_not_called()
+    assert workspace.recording_context is None
+    assert workspace._inventory_packets == (packet,)
+    assert not workspace._coverage_pending
+    assert workspace.recording_inspector.model.snapshot.recordings[0].preview_id is None
+    if action == "next":
+        workspace.go_to(1)
+    elif action == "preview":
+        workspace.recording_inspector.tree.setCurrentIndex(workspace.recording_inspector.model.index(0, 0))
+        assert workspace.recording_inspector.listen.isEnabled()
+        workspace.recording_inspector.listen.click()
+        assert workspace._after_coverage is not None
+    else:
+        assert [workspace.recording_tabs.tabText(i) for i in range(workspace.recording_tabs.count())] == [
+            'Recording inventory', 'Partitions']
+        assert not hasattr(workspace, 'partitions_button')
+        workspace.recording_inspector.tree.setCurrentIndex(workspace.recording_inspector.model.index(0, 0))
+        workspace.recording_tabs.setCurrentIndex(1)
+        assert workspace.partition_status.text() == 'Checking recording identities…'
+        assert workspace._partition_panel is None
+    request.assert_called_once()
+    assert workspace._coverage_pending
+    assert not workspace._refresh_inventory_requested
+    assert not workspace._defer_coverage
+    if action == "partitions":
+        from dataclasses import replace
+        from src.CanonicalChunkGrid import CanonicalChunkGrid
+        from src.EmbeddingCorpus import EmbeddingSpaceKey
+        from src.EmbeddingWorkPlanner import Coverage
+        from src.RecordingContext import RecordingContext
+
+        identified = replace(packet, recording_id="identified", recording_event_id="event",
+                             audio_content_id="content")
+        context = RecordingContext(EmbeddingSpaceKey("pipeline", "model"), [identified],
+                                   CanonicalChunkGrid(5), is_caracal=True)
+        workspace._coverage_finished(workspace._coverage_generation,
+            (Coverage(10, 0, 0, 1), context, inspect_packets([identified], identified=True)))
+        panel = workspace._partition_panel
+        assert panel is not None and not panel.isWindow()
+        assert panel.selected == frozenset({"identified"})
+        workspace.refresh()
+        assert workspace._partition_panel is panel
+        workspace.recording_tabs.setCurrentIndex(0)
+        workspace.recording_tabs.setCurrentIndex(1)
+        assert workspace._partition_panel.context is context
+        request.assert_called_once()
+        workspace._refresh_setup()
+        workspace._setup_timer.stop()
+        assert workspace.recording_tabs.currentIndex() == 0
+        assert workspace._partition_panel is None
+        assert workspace._defer_coverage
+        request.assert_called_once()
