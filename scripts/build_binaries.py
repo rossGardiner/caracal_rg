@@ -1,4 +1,4 @@
-"""Build, smoke-test and archive the app named in ApplicationIdentity.py.
+"""Build, archive and smoke-test the app named in ApplicationIdentity.py.
 
 Executed by .github/workflows/build-binaries.yml on the target OS. The
 application is intentionally built in onedir mode to keep Qt, PyTorch and
@@ -219,13 +219,57 @@ def bundle(platform: str, model: Path) -> Path:
     return expected
 
 
-def smoke_test(executable: Path) -> None:
-    # Startup-only smoke test. The application exits with code 0 after the
-    # Getting Started window has been created and the event loop has started.
-    env = os.environ.copy()
-    env[CI_SMOKE_TEST_ENV] = "1"
-    env["QT_QPA_PLATFORM"] = "offscreen"
-    run([str(executable), "-platform", "offscreen"], env=env)
+def bundle_snapshot(directory: Path):
+    result = {}
+    for path in directory.rglob("*"):
+        stat = path.lstat()
+        result[path.relative_to(directory)] = (stat.st_size, stat.st_mtime_ns)
+    return result
+
+
+def smoke_test(platform: str, archive: Path, executable: Path) -> None:
+    """Test the exact artifact that will be uploaded, away from the checkout."""
+    with tempfile.TemporaryDirectory(prefix="release test ") as temp:
+        root = Path(temp)
+        install = root / "install"
+        install.mkdir()
+        if platform.startswith("macos"):
+            run(["ditto", "-x", "-k", str(archive), str(install)])
+        elif platform.startswith("windows"):
+            with zipfile.ZipFile(archive) as package:
+                package.extractall(install)
+        else:
+            with tarfile.open(archive) as package:
+                package.extractall(install, filter="data")
+
+        binary = install / executable.relative_to(ROOT / "dist")
+        workspace = root / "work"
+        workspace.mkdir()
+        home = root / "profile"
+        home.mkdir()
+        env = os.environ.copy()
+        for key in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV", "PERCH_ONNX_URL"):
+            env.pop(key, None)
+        env.update(HOME=str(home), USERPROFILE=str(home), QT_QPA_PLATFORM="offscreen",
+                   CARACAL_RELEASE_TEST="1")
+        for key in ("APPDATA", "LOCALAPPDATA", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME"):
+            (home / key).mkdir()
+            env[key] = str(home / key)
+        env[CI_SMOKE_TEST_ENV] = "1"
+        before = bundle_snapshot(install)
+        log = workspace / "release.log"
+        try:
+            subprocess.run([str(binary), "-platform", "offscreen"], cwd=workspace,
+                           env=env, check=True, timeout=600)
+        finally:
+            report = log.read_text(encoding="utf-8", errors="replace") if log.exists() else ""
+            print(report or "Executable produced no release log", flush=True)
+        if not report.rstrip().endswith("\nRELEASE TEST PASSED"):
+            raise RuntimeError("Executable exited without completing the release test")
+        after = bundle_snapshot(install)
+        if before != after:
+            changed = [str(p) for p in before.keys() | after.keys() if before.get(p) != after.get(p)]
+            raise RuntimeError(f"Application modified the install directory: {changed[:10]}")
 
 
 def create_archive(platform: str) -> Path:
@@ -268,8 +312,8 @@ def main() -> None:
     ensure_parser_available()
     model = ensure_model_available()
     executable = bundle(args.platform, model)
-    smoke_test(executable)
-    create_archive(args.platform)
+    archive = create_archive(args.platform)
+    smoke_test(args.platform, archive, executable)
 
 
 if __name__ == "__main__":

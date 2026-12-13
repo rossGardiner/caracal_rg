@@ -260,4 +260,10 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    from src.ApplicationIdentity import CI_SMOKE_TEST_ENV
+
+    if os.environ.get(CI_SMOKE_TEST_ENV) == "1" and os.environ.get("CARACAL_RELEASE_TEST") == "1":
+        from src.ReleaseSmoke import check_release
+        sys.exit(check_release(main))
+    else:
+        sys.exit(main())
