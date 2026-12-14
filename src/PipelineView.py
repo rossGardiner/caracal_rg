@@ -28,7 +28,7 @@ from PySide6.QtWidgets import (
 from src.PipelineDefinition import StageDefinition
 from src.PipelineFactory import StageType
 from src.PipelineRunModel import PipelineRunModel, PipelineRunStatus
-from src.ResourcePaths import resource_path
+from src.ResourcePaths import recording_root
 
 
 class PipelineView(QDialog):
@@ -462,11 +462,7 @@ class _StageEditorDialog(QDialog):
 
             editor = self._editors["rootpath"].findChild(QLineEdit)
             value = editor.text()
-            root = (
-                resource_path("assets/dummy_data")
-                if value.replace("\\", "/") == "assets/dummy_data"
-                else Path(value).expanduser()
-            )
+            root = Path(recording_root(value)).expanduser()
             try:
                 syslogs, missing = CaracalStreamer.discover_syslogs(str(root))
             except (OSError, ValueError) as exc:

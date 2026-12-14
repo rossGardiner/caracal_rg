@@ -9,7 +9,7 @@ from zipfile import ZipFile, ZIP_DEFLATED, BadZipFile
 import tempfile
 
 from src.BinaryEmbeddingClassifier import BinaryClassifierParameters, BinaryEmbeddingClassifier
-from src.ApplicationIdentity import STORAGE_DIRECTORY
+from src.ResourcePaths import legacy_data_path, resource_path, user_data_path
 from src.ProcessingIdentity import signature_key
 
 FORMAT = 'audio-analysis-shared-classifier'
@@ -251,8 +251,16 @@ class PublishedModel:
 
 def published_library_root():
     """Application-wide published models, never inside a project directory."""
-    root = Path(os.environ.get('XDG_DATA_HOME') or Path.home() / '.local' / 'share')
-    return root / STORAGE_DIRECTORY / 'models'
+    return user_data_path("models")
+
+
+def available_models(root, context_signature):
+    """Include shipped and previous user libraries only for the default library."""
+    roots = [Path(root)]
+    if roots[0] == published_library_root():
+        roots.extend((resource_path("assets/models"), legacy_data_path("models")))
+    return tuple(entry for directory in dict.fromkeys(path.resolve() for path in roots)
+                 for entry in published_models(directory, context_signature))
 
 
 def published_models(root, context_signature):

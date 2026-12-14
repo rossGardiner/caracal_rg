@@ -193,6 +193,7 @@ def bundle(platform: str, model: Path) -> Path:
     if platform.startswith("macos"):
         bundled_assets = ROOT / "dist" / f"{NAME}.app" / "Contents" / "Resources" / "assets"
     else:
+<<<<<<< HEAD
         bundled_assets = ROOT / "dist" / NAME / "assets"
     verify_dummy_data(bundled_assets / "dummy_data")
     print(f"Bundled Caracal example data: {bundled_assets / 'dummy_data'}", flush=True)
@@ -208,6 +209,12 @@ def bundle(platform: str, model: Path) -> Path:
                 "GPU-enabled build is missing ONNX Runtime's CUDA provider library. "
                 "Check the onnxruntime-gpu install and PyInstaller collection."
             )
+=======
+        bundled_data = ROOT / "dist" / NAME / "assets" / "dummy_data"
+    verify_dummy_data(bundled_data)
+    verify_classifier_models(bundled_data.parent / "models", classifier_names)
+    print(f"Bundled Caracal example data: {bundled_data}", flush=True)
+>>>>>>> dev
 
     if platform.startswith("macos"):
         expected = ROOT / "dist" / f"{NAME}.app" / "Contents" / "MacOS" / NAME

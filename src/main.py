@@ -104,6 +104,7 @@ def main():
             session = ProjectSession(window, project_path)
         except Exception as exc:
             transition_pending = False
+            window.show()
             show_error(window, "Could not open project", str(exc))
             return
 
@@ -118,6 +119,8 @@ def main():
                 progress.close()
                 progress.deleteLater()
             transition_pending = False
+            if not window.isVisible():
+                window.show()
 
         def failed(message):
             retire(session)
@@ -240,21 +243,17 @@ def main():
     window.save_as_project_action.triggered.connect(
         lambda: current.save(save_as=True) if current else None)
 
-    # Close Project returns to this same window's Getting Started page.
-    # "welcome" is only an internal route, never a filesystem path.
-    window.show()
+    # Show the first project only after its asynchronous setup has finished.
+    # Close Project still returns to Getting Started in the same window.
+    smoke = (os.environ.get(CI_SMOKE_TEST_ENV) == "1"
+             or os.environ.get("AUDIO_ANALYSIS_CI_SMOKE_TEST") == "1")
     if options.project is not None:
         QTimer.singleShot(0, lambda: activate_project(Path(options.project).expanduser().resolve()))
-    elif options.new_project or not (
-        os.environ.get(CI_SMOKE_TEST_ENV) == "1"
-        or os.environ.get("AUDIO_ANALYSIS_CI_SMOKE_TEST") == "1"
-    ):
-        # Normal launches start with a new, unsaved project.
-        # Preserve the lightweight welcome-only launch for binary smoke tests.
-        QTimer.singleShot(0, lambda: activate_project())
-    # Automated bundled-app smoke test: only exercised in CI, and only after
-    # the main window has been constructed and its event loop is running.
-    if os.environ.get(CI_SMOKE_TEST_ENV) == "1" or os.environ.get("AUDIO_ANALYSIS_CI_SMOKE_TEST") == "1":
+    elif options.new_project or not smoke:
+        QTimer.singleShot(0, activate_project)
+    else:
+        window.show()
+    if smoke:
         QTimer.singleShot(250, window.close)
     return app.exec()
 

@@ -2,9 +2,8 @@
 
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
-import os
 from pathlib import Path
-from src.ApplicationIdentity import existing_or_default_path
+from src.ResourcePaths import user_data_path, legacy_data_path
 import sqlite3
 from threading import Lock
 
@@ -198,9 +197,9 @@ class DetectionStore:
 
     @staticmethod
     def default_path():
-        root = os.environ.get("XDG_DATA_HOME")
-        home = Path(root).expanduser() if root else Path.home() / ".local" / "share"
-        return existing_or_default_path(home, "detections.sqlite3")
+        target = user_data_path("detections.sqlite3")
+        old = legacy_data_path("detections.sqlite3")
+        return old if old.exists() and not target.exists() else target
 
     @contextmanager
     def _connect(self):

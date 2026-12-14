@@ -16,7 +16,7 @@ from src.PipelineDefinition import PipelineDefinition, StageDefinition
 from src.PipelineLink import PipelineLink
 from src.RecordingInventoryCache import RecordingInventoryCache
 from src.Resampler import Resampler
-from src.ResourcePaths import resource_path
+from src.ResourcePaths import recording_root
 from src.SpeedometerLink import SpeedometerLink
 
 
@@ -276,14 +276,8 @@ def _embedding_cache(
 def _build_caracal_streamer(parameters, context):
     from src.CaracalStreamer import CaracalStreamer
 
-    rootpath = parameters["rootpath"]
-    # A portable alias for the example recordings. Real user paths are left
-    # unchanged, and the stored pipeline definition remains portable.
-    if rootpath.replace("\\", "/") == "assets/dummy_data":
-        rootpath = str(resource_path("assets/dummy_data"))
-
     return CaracalStreamer(
-        rootpath=rootpath,
+        rootpath=recording_root(parameters["rootpath"]),
         inventory_cache=context.factory.recording_inventory_cache,
         defer_discovery=context.metadata_only,
     )

@@ -38,10 +38,9 @@ class EmbeddingStore:
     )
 
     def __init__(self, root_directory='cache/embeddings'):
-        if str(root_directory) == 'cache/embeddings':
-            # No Qt or storage access is needed to resolve the default.
-            from src.RecordingInventoryCache import default_catalogue_path
-            root_directory = default_catalogue_path().parent / 'embeddings'
+        if str(root_directory).replace('\\', '/') == 'cache/embeddings':
+            from src.ResourcePaths import cache_path
+            root_directory = cache_path('embeddings/' + self.FILENAME)
         path = Path(root_directory).expanduser().resolve()
         self.path = path if path.suffix.lower() in {'.sqlite3', '.db', '.sqlite'} else path / self.FILENAME
         self.root_directory = self.path.parent

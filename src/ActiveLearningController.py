@@ -283,9 +283,9 @@ class ActiveLearningController(QObject):
         self._submit_library("Importing classifier", job, self._publish_new)
 
     def browse_model_library(self):
-        from src.ModelLibrary import published_models
+        from src.ModelLibrary import available_models
         context = self.recording_context
-        job = partial(published_models, self.model_library_root,
+        job = partial(available_models, self.model_library_root,
                       context.signature if context else None)
         self._submit_library('Reading model library', job, self._model_library_loaded)
 

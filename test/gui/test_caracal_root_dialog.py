@@ -82,10 +82,10 @@ def test_root_without_syslogs_warns_and_cannot_be_saved(qapp, tmp_path, monkeypa
 
 
 def test_bundled_sample_data_alias(qapp, tmp_path, monkeypatch):
-    from src import PipelineView
+    from src import ResourcePaths
 
     _session(tmp_path, "session_001")
-    monkeypatch.setattr(PipelineView, "resource_path", lambda _: tmp_path)
+    monkeypatch.setattr(ResourcePaths, "resource_path", lambda _: tmp_path)
     dialog = _dialog(qapp)
     dialog._editors["rootpath"].findChild(QLineEdit).setText("assets/dummy_data")
     monkeypatch.setattr(
