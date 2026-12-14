@@ -295,3 +295,62 @@ def test_embeddings_page_selects_named_partition(qapp, monkeypatch):
         if session.drained:
             session.dispose()
         window.close()
+
+
+def test_select_saved_training_run(session, qapp, monkeypatch):
+    from dataclasses import replace
+    from PySide6.QtWidgets import QInputDialog
+    from src.ActiveLearningClassifierDefinition import ActiveLearningClassifierDefinition
+    from src.LearningMetrics import LearningRound
+    torch = pytest.importorskip("torch")
+
+    store = session.classifier_store
+    item = ActiveLearningClassifierDefinition.create("Lion")
+    cid = item.classifier_id
+    for number in range(4):
+        if number:
+            row = LearningRound(str(number), 1, 1, 0, 0 if number == 2 else 5)
+            item = replace(item, learning_history=item.learning_history + (row,))
+        if number == 2:  # Find creates a history entry without new weights.
+            store.save((item,))
+            continue
+        state = {"embedding_dimension": 2, "model_state": {
+            "network.weight": torch.ones(1, 2), "network.bias": torch.tensor([float(number)])}}
+        store.commit_model((item,), cid, state)
+    session.learning.model.add_classifier(item)
+    workspace = session.workspace
+    workspace._restore_step = None
+    workspace._setup_timer.stop()
+    workspace.pages.setCurrentIndex(2)
+    workspace.refresh()
+    button = workspace.learning_dashboard.run_button
+    assert not button.isHidden() and "Run 3" in workspace.learning_dashboard.title()
+    choices = []
+
+    def choose(parent, title, message, labels, index, editable):
+        choices.extend(labels)
+        return "Run 1", True
+
+    monkeypatch.setattr(QInputDialog, "getItem", choose)
+    button.click()
+    deadline = time.monotonic() + 5
+    while "Run 1" not in workspace.learning_dashboard.title() and time.monotonic() < deadline:
+        qapp.processEvents()
+        time.sleep(.005)
+    qapp.processEvents()
+    assert store.cached_model_revision(cid) == dict(store.training_runs(item))[1]
+    assert choices == ["Run 3", "Run 1", "Original model"]
+    assert "Run 1" in workspace.learning_dashboard.title()
+    assert session.learning.model.learner is None
+    reopened = type(store)(store.path)
+    saved, = reopened.load()
+    assert saved.learning_history == item.learning_history
+    assert reopened.load_model_state(cid)["model_state"]["network.bias"].item() == 1
+    runs = dict(reopened.training_runs(saved))
+    with pytest.raises(ValueError):
+        reopened.select_revision(saved, "unknown")
+    reopened.select_revision(saved, runs[3])
+    assert reopened.load_model_state(cid)["model_state"]["network.bias"].item() == 3
+    assert len(reopened.revision_ids(cid)) == 3
+    reopened.select_revision(saved, runs[0])
+    assert reopened.load_model_state(cid)["model_state"]["network.bias"].item() == 0

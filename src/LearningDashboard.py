@@ -3,7 +3,7 @@ import pyqtgraph as pg
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QAbstractItemView, QGroupBox, QHeaderView, QSizePolicy, QHBoxLayout,
-    QWidget, QVBoxLayout, QTabWidget, QLabel, QComboBox, QTableWidget, QTableWidgetItem,
+    QWidget, QPushButton, QVBoxLayout, QTabWidget, QLabel, QComboBox, QTableWidget, QTableWidgetItem,
 )
 
 from src.LearningMetrics import finite_curve_data, positive_sets
@@ -90,6 +90,10 @@ class LearningDashboard(QGroupBox):
         self._history = ()
         self._samples = {}
         self.tabs = QTabWidget()
+        self.run_button = QPushButton("Select run…")
+        self.run_button.setToolTip("Choose saved weights for Find, detections and further training")
+        self.tabs.setCornerWidget(self.run_button)
+        self.run_button.hide()
         QVBoxLayout(self).addWidget(self.tabs)
         training = QWidget()
         self.tabs.addTab(training, 'Training')
