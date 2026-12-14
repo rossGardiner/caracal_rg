@@ -20,6 +20,7 @@ class ActiveLearningClassifierStore:
         self._generation = None
         self._definitions = ()
         self._revisions = {}
+        self._history = {}
         with self._database() as db:
             db.executescript('''
                 CREATE TABLE IF NOT EXISTS library_state (id INTEGER PRIMARY KEY CHECK(id=1), generation INTEGER NOT NULL);
@@ -59,6 +60,10 @@ class ActiveLearningClassifierStore:
             rows = tuple(db.execute('SELECT id, definition, revision FROM classifiers ORDER BY rowid'))
             definitions = tuple(ActiveLearningClassifierDefinition.from_dict(json.loads(row[1])) for row in rows)
             revisions = {row[0]: row[2] for row in rows}
+            history = {}
+            for cid, revision in db.execute('SELECT classifier_id, id FROM revisions ORDER BY rowid'):
+                history.setdefault(cid, []).append(revision)
+        self._history = {cid: tuple(ids) for cid, ids in history.items()}
         self._validate_unique(definitions)
         self._generation = generation
         self._definitions = definitions
@@ -94,7 +99,43 @@ class ActiveLearningClassifierStore:
                                'name': item.name}, allow_nan=False)
         self._commit(definitions, new_model=(classifier_id, revision or uuid4().hex, data.getvalue(), metadata))
 
-    def _commit(self, definitions, *, new_model=None, clear_model_id=None):
+    def training_runs(self, definition):
+        """One revision per Train, optionally preceded by imported weights. Find saves none."""
+        ids = self._history.get(definition.classifier_id, ())
+        runs = [i for i, row in enumerate(definition.learning_history, 1) if row.epochs]
+        if len(ids) == len(runs) + 1:
+            runs.insert(0, 0)
+        if len(ids) != len(runs):
+            return ()  # Never guess when legacy history is incomplete.
+        return tuple(zip(runs, ids))
+
+    def select_revision(self, definition, revision):
+        """Switch the active pointer without copying or deleting saved weights."""
+        import torch
+        from dataclasses import replace
+        from src.ModelLibrary import validate_state
+
+        cid = definition.classifier_id
+        if definition not in self._definitions or revision not in self._history.get(cid, ()):
+            raise ValueError("Unknown training run for this classifier")
+        with self._database() as db:
+            row = db.execute('SELECT weights, metadata FROM revisions WHERE classifier_id=? AND id=?',
+                             (cid, revision)).fetchone()
+        if row is None:
+            raise ValueError("Saved weights are missing")
+        metadata = json.loads(row[1])
+        hidden = definition.classifier_parameters.hidden_dimension
+        if (metadata['pipeline_signature'] != definition.pipeline_signature
+                or metadata['classifier_parameters']['hidden_dimension'] != hidden):
+            raise ValueError("This run used a different pipeline or network architecture")
+        validate_state(torch.load(BytesIO(row[0]), map_location='cpu', weights_only=True), hidden)
+        updated = replace(definition, weights_stale=False,
+                          learning_probes=replace(definition.learning_probes, predictions=()))
+        items = tuple(updated if item.classifier_id == cid else item for item in self._definitions)
+        self._commit(items, activate=(cid, revision))
+        return updated
+
+    def _commit(self, definitions, *, new_model=None, clear_model_id=None, activate=None):
         definitions = tuple(definitions)
         self._validate_unique(definitions)
         # Encode before opening a write transaction.
@@ -116,15 +157,21 @@ class ActiveLearningClassifierStore:
             if new_model is not None:
                 classifier_id, revision, weights, metadata = new_model
                 db.execute('INSERT INTO revisions VALUES (?, ?, ?, ?)', (revision, classifier_id, weights, metadata))
-                db.execute('UPDATE classifiers SET revision=? WHERE id=?', (revision, classifier_id))
+                activate = (classifier_id, revision)
+            if activate is not None:
+                db.execute('UPDATE classifiers SET revision=? WHERE id=?', (activate[1], activate[0]))
             db.execute('UPDATE library_state SET generation=generation+1 WHERE id=1')
         self._generation = version + 1
         self._definitions = definitions
         revisions = {cid: self._revisions.get(cid) for cid in ids}
         if clear_model_id is not None and clear_model_id in revisions:
             revisions[clear_model_id] = None
+        if activate is not None:
+            revisions[activate[0]] = activate[1]
+        for cid in previous.keys() - ids:
+            self._history.pop(cid, None)
         if new_model is not None:
-            revisions[new_model[0]] = new_model[1]
+            self._history[classifier_id] = self._history.get(classifier_id, ()) + (revision,)
         # Publish one immutable-by-convention mapping after a successful commit.
         self._revisions = revisions
 

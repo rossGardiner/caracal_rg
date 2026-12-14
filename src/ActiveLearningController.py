@@ -349,6 +349,18 @@ class ActiveLearningController(QObject):
             self.classifier_store, self.model.classifier_definitions, source,
             self.recording_context.space, PipelineController.GUIDED_PIPELINE_NAME), self._publish_new)
 
+    def select_training_run(self, revision):
+        definition = self.model.selected_classifier
+        if definition is None or self.is_busy:
+            return
+
+        def publish(updated):
+            self.model.review_sessions.pop(updated.classifier_id, None)
+            self._apply_classifier_change(updated)
+
+        self._submit_library("Selecting training run", partial(self.classifier_store.select_revision,
+            definition, revision), publish)
+
     @Slot()
     def configure_selected_classifier(self, show_imports=False):
         """Edit the selected classifier's durable training/review configuration.
@@ -384,19 +396,19 @@ class ActiveLearningController(QObject):
         ):
             return
 
-        def publish(updated):
-            if updated is definition:
-                return
-            self._invalidate_pending_prepare()
-            self._invalidate_pending_round()
-            self.model.replace_classifier(updated)
-            self.model.clear_prepared_context()
-            self.model.status = (ActiveLearningStatus.SELECTED if self.model.selected_pipeline_name is not None
-                                 else ActiveLearningStatus.UNCONFIGURED)
-            self.model.error = None
-
         self._submit_library("Saving classifier settings", partial(operations.save_settings, self.classifier_store,
-            self.model.classifier_definitions, definition, selected, pipeline_name), publish)
+            self.model.classifier_definitions, definition, selected, pipeline_name), self._apply_classifier_change)
+
+    def _apply_classifier_change(self, updated):
+        if updated is self.model.selected_classifier:
+            return
+        self._invalidate_pending_prepare()
+        self._invalidate_pending_round()
+        self.model.replace_classifier(updated)
+        self.model.clear_prepared_context()
+        self.model.status = (ActiveLearningStatus.SELECTED if self.model.selected_pipeline_name is not None
+                             else ActiveLearningStatus.UNCONFIGURED)
+        self.model.error = None
 
     @Slot()
     def delete_selected_classifier(self):

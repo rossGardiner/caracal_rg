@@ -581,6 +581,7 @@ class ProjectWorkspace(QWidget):
         self.training_status.setStyleSheet("font-weight: 600;")
         layout.addWidget(self.training_status)
         self.learning_dashboard = LearningDashboard()
+        self.learning_dashboard.run_button.clicked.connect(self._select_training_run)
         self.training_prepare_progress = QProgressBar()
         self.training_prepare_progress.setObjectName("guided_training_prepare_progress")
         self.training_prepare_progress.hide()
@@ -1358,6 +1359,30 @@ class ProjectWorkspace(QWidget):
             QMessageBox.warning(self, 'Could not create classifier', str(exc))
         self.refresh()
 
+    @staticmethod
+    def _run_name(number):
+        return f"Run {number}" if number else "Original model"
+
+    def _select_training_run(self):
+        controller = self.active_learning
+        item = controller.model.selected_classifier
+        if item is None or not self._library_idle():
+            return
+        store = controller.classifier_store
+        current = store.cached_model_revision(item.classifier_id)
+        runs = store.training_runs(item)
+        choices = {self._run_name(n): revision for n, revision in reversed(runs)}
+        labels = list(choices)
+        index = next((i for i, key in enumerate(labels) if choices[key] == current), 0)
+        label, ok = QInputDialog.getItem(self, "Select training run",
+            "Use these weights for Find, detections and further training.\n"
+            "Labels and saved runs are kept. The current review queue will be cleared.",
+            labels, index, False)
+        if (ok and self._library_idle() and item is controller.model.selected_classifier
+                and store.cached_model_revision(item.classifier_id) == current
+                and choices[label] != current):
+            controller.select_training_run(choices[label])
+
     def _library_idle(self):
         return self._learning is None and not self._analysis_busy() and not self.pipeline.is_busy
 
@@ -1744,6 +1769,15 @@ class ProjectWorkspace(QWidget):
         )
         if self.pages.currentIndex() == 2 and selected is not None:
             self.learning_dashboard.partition.setEnabled(not active.library_operation_running)
+            store = self.active_learning.classifier_store
+            button = self.learning_dashboard.run_button
+            if self._library_idle():
+                runs = store.training_runs(selected)
+                current = store.cached_model_revision(selected.classifier_id)
+                name = next((self._run_name(n) for n, rev in runs if rev == current), None)
+                self.learning_dashboard.setTitle(f"Learning progress — {name}" if name else "Learning progress")
+                button.setVisible(len(runs) > 1)
+            button.setEnabled(self._library_idle())
             self.learning_dashboard.render(active)
         if active.round_progress is not None and active.round_running:
             progress = active.round_progress
