@@ -4,6 +4,7 @@ from PySide6.QtWidgets import QMainWindow
 
 from src.WelcomeWindow import WelcomePage, add_documentation_menu
 from src.ApplicationIdentity import APP_NAME
+from src.ApplicationIcons import icon
 
 
 class MainWindow(QMainWindow):
@@ -66,29 +67,29 @@ class MainWindow(QMainWindow):
     def _create_project_menu(self):
         """Project actions are implemented by the application composition root."""
         project_menu = self.menuBar().addMenu("&File")
-        self.new_project_action = QAction("New Project", self)
+        self.new_project_action = QAction(icon("plus"), "New Project", self)
         self.new_project_action.setShortcut("Ctrl+N")
-        self.open_project_action = QAction("Open Project…", self)
-        self.save_project_action = QAction("Save Project", self)
-        self.save_as_project_action = QAction("Save Project As…", self)
+        self.open_project_action = QAction(icon("folder"), "Open Project…", self)
+        self.save_project_action = QAction(icon("save"), "Save Project", self)
+        self.save_as_project_action = QAction(icon("copy"), "Save Project As…", self)
         project_menu.addAction(self.new_project_action)
         project_menu.addAction(self.open_project_action)
         project_menu.addSeparator()
         project_menu.addAction(self.save_project_action)
         project_menu.addAction(self.save_as_project_action)
         project_menu.addSeparator()
-        self.close_project_action = QAction("Close Project", self)
+        self.close_project_action = QAction(icon("close"), "Close Project", self)
         project_menu.addAction(self.close_project_action)
         self.save_project_action.setShortcut("Ctrl+S")
         self.open_project_action.setShortcut("Ctrl+O")
 
     def _create_tools_menu(self):
         tools_menu = self.menuBar().addMenu("&Tools")
-        self.log_action = QAction("Application log…", self)
+        self.log_action = QAction(icon("file"), "Application log…", self)
         tools_menu.addAction(self.log_action)
-        self.pipeline_editor_action = QAction("Edit pipeline…", self)
+        self.pipeline_editor_action = QAction(icon("settings"), "Edit pipeline…", self)
         tools_menu.addAction(self.pipeline_editor_action)
-        self.onnx_runtime_diagnostics_action = QAction("ONNX Runtime Diagnostics…", self)
+        self.onnx_runtime_diagnostics_action = QAction(icon("verify"), "ONNX Runtime Diagnostics…", self)
         tools_menu.addAction(self.onnx_runtime_diagnostics_action)
         self._onnx_runtime_diagnostics_dialog = None
         self.onnx_runtime_diagnostics_action.triggered.connect(self._open_onnx_runtime_diagnostics)

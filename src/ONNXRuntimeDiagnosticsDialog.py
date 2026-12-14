@@ -7,6 +7,7 @@ from PySide6.QtWidgets import (
     QPushButton, QVBoxLayout,
 )
 
+from src.ApplicationIcons import icon
 from src.ONNXRuntimeDiagnostics import check_onnx_runtime, format_report
 
 
@@ -67,9 +68,9 @@ class ONNXRuntimeDiagnosticsDialog(QDialog):
         layout.addWidget(self.details, 1)
 
         buttons = QHBoxLayout()
-        self.refresh_button = QPushButton("Refresh", self)
-        self.copy_button = QPushButton("Copy report", self)
-        self.close_button = QPushButton("Close", self)
+        self.refresh_button = QPushButton(icon('refresh'), "Refresh", self)
+        self.copy_button = QPushButton(icon('copy'), "Copy report", self)
+        self.close_button = QPushButton(icon('close'), "Close", self)
         buttons.addWidget(self.refresh_button)
         buttons.addStretch()
         buttons.addWidget(self.copy_button)

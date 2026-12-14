@@ -2,19 +2,21 @@
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
-    QDoubleSpinBox, QFormLayout, QHBoxLayout, QHeaderView,
+    QDoubleSpinBox, QSizePolicy, QFormLayout, QHBoxLayout, QHeaderView,
     QLabel, QLineEdit, QListWidget, QListWidgetItem, QInputDialog, QMenu, QMessageBox, QPushButton, QSpinBox, QStackedWidget, QTableWidget, QToolButton,
     QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
+from src.ApplicationIcons import icon
 from src.Partitions import MainChunkIndex, partition_folders
 from src.DetectionMetadata import DetectionMetadata
 from src.DetectionsView import DetectionTableModel, DetectionTableView
 from src.RecordingInspection import duration_text
 
 
-def _button(text, action, layout):
+def _button(text, action, layout, icon_name):
     button = QPushButton(text)
+    button.setIcon(icon(icon_name))
     button.clicked.connect(action)
     layout.addWidget(button)
     return button
@@ -26,7 +28,9 @@ def _table(headers):
     table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
     table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
     table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
-    table.horizontalHeader().setStretchLastSection(True)
+    table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+    table.setAlternatingRowColors(True)
+    table.setShowGrid(False)
     return table
 
 
@@ -41,10 +45,16 @@ class CreatePartitionDialog(QDialog):
     def __init__(self, catalog, context, selected, parent=None):
         super().__init__(parent)
         self.setWindowTitle('Create partition')
+        self.resize(550, 530)
         self.catalog, self.context, self.selected = catalog, context, selected
         self.result_catalog = None
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(10)
         form = QFormLayout()
+        form.setHorizontalSpacing(16)
+        form.setVerticalSpacing(8)
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
         layout.addLayout(form)
         self.name = QLineEdit()
         form.addRow('Name', self.name)
@@ -61,6 +71,8 @@ class CreatePartitionDialog(QDialog):
             self.scope.addItem('Folder within dataset', 'folder')
         form.addRow('Sampling area', self.scope)
         self.folder = QComboBox()
+        self.folder.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.folder.setMinimumContentsLength(14)
         for folder, count in folders:
             self.folder.addItem(f'{folder} ({count} recordings)', folder)
         self.folder.setToolTip('Choose a folder containing discovered recordings, including subfolders.')
@@ -99,6 +111,7 @@ class CreatePartitionDialog(QDialog):
         self.sample_size.addWidget(self.count)
         self.sample_unit.currentIndexChanged.connect(self.sample_size.setCurrentIndex)
         sample_row = QHBoxLayout()
+        sample_row.setSpacing(8)
         sample_row.addWidget(self.sample_unit)
         sample_row.addWidget(self.sample_size, 1)
         form.addRow('Random sample size', sample_row)
@@ -114,7 +127,10 @@ class CreatePartitionDialog(QDialog):
         note.setWordWrap(True)
         layout.addWidget(note)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
-        buttons.button(QDialogButtonBox.StandardButton.Ok).setText('Create')
+        create = buttons.button(QDialogButtonBox.StandardButton.Ok)
+        create.setText('Create')
+        create.setIcon(icon('plus', light=True))
+        create.setProperty('primary', True)
         buttons.accepted.connect(self._create)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
@@ -175,12 +191,14 @@ class PartitionPanel(QWidget):
         layout.addWidget(note)
         self.parts = _table(('ID', 'Name', 'Chunks', 'Duration', 'Usage', 'Annotations for target'))
         self.parts.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        layout.addWidget(self.parts, 1)
+        self.parts.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Ignored)
+        self.parts.setMinimumHeight(94)
+        layout.addWidget(self.parts, 2)
         row = QHBoxLayout()
-        self.create = _button('Create partition…', self._create, row)
-        self.import_labels = _button('Import ground truth…', self._import_labels, row)
-        self.merge = _button('Merge partition…', self._merge, row)
-        self.delete = _button('Delete partition', self._delete, row)
+        self.create = _button('Create partition…', self._create, row, 'plus')
+        self.import_labels = _button('Import ground truth…', self._import_labels, row, 'import')
+        self.merge = _button('Merge partition…', self._merge, row, 'merge')
+        self.delete = _button('Delete partition', self._delete, row, 'trash')
         row.addStretch()
         layout.addLayout(row)
         self.target = QComboBox()
@@ -197,32 +215,47 @@ class PartitionPanel(QWidget):
         self.chunks.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.chunks.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.chunks.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.chunks.horizontalHeader().setStretchLastSection(True)
+        self.chunks.setAlternatingRowColors(True)
+        self.chunks.setShowGrid(False)
+        self.chunks.setWordWrap(False)
+        header = self.chunks.horizontalHeader()
+        header.setMinimumSectionSize(80)
+        header.setSectionResizeMode(self.chunk_model.FIELDS.index('recording'), QHeaderView.ResizeMode.Stretch)
         self.chunks.setToolTip('Double-click or press Enter to listen. Ctrl/Shift-click to select multiple chunks.')
         self.chunks.doubleClicked.connect(lambda index: self._listen_row(index.row()))
         self.chunks.open_at_selection.connect(self._listen)
         self.chunks.previous_at_boundary.connect(lambda: self._change_page(-1, keyboard=True))
         self.chunks.next_at_boundary.connect(lambda: self._change_page(1, keyboard=True))
-        layout.addWidget(self.chunks, 2)
+        self.chunks.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Ignored)
+        self.chunks.setMinimumHeight(100)
+        layout.addWidget(self.chunks, 3)
         row = QHBoxLayout()
-        self.listen = _button('Listen', self._listen, row)
-        self.all_chunks = _button('Select page', self.chunks.selectAll, row)
+        self.listen = _button('Listen', self._listen, row, 'listen')
+        self.all_chunks = _button('Select page', self.chunks.selectAll, row, 'select')
+        row.addStretch()
         self.label_buttons = []
-        for value, label in (('present', 'Present'), ('absent', 'Absent'), ('uncertain', 'Uncertain'), (None, 'Clear label')):
-            self.label_buttons.append(_button(label, lambda checked=False, v=value: self._annotate(v), row))
+        for value, label, symbol in (('present', 'Present', 'check'), ('absent', 'Absent', 'close'),
+                                     ('uncertain', 'Uncertain', 'uncertain'), (None, 'Clear label', 'minus')):
+            self.label_buttons.append(_button(label, lambda checked=False, v=value: self._annotate(v), row, symbol))
         layout.addLayout(row)
         row = QHBoxLayout()
-        self.prev = _button('Previous page', lambda: self._change_page(-1), row)
+        self.prev = _button('Previous page', lambda: self._change_page(-1), row, 'back')
         self.page_status = QLabel()
         row.addWidget(self.page_status)
-        self.next = _button('Next page', lambda: self._change_page(1), row)
+        self.next = _button('Next page', lambda: self._change_page(1), row, 'next')
         row.addStretch()
         columns = QToolButton()
         columns.setText('Columns…')
+        columns.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        columns.setIcon(icon('settings'))
         columns.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         menu = QMenu(columns)
         columns.setMenu(menu)
+        widths = {'start_s': 80, 'capture_start': 194, 'partition_id': 80, 'partition_name': 124,
+                  'ground_truth': 110}
         for col, (field, label) in enumerate(zip(self.chunk_model.FIELDS, self.chunk_model.HEADERS)):
+            if field in widths:
+                self.chunks.setColumnWidth(col, widths[field])
             visible = field not in ('recording_id', 'chunk', 'end_s', 'duration_s', 'latitude', 'longitude')
             self.chunks.setColumnHidden(col, not visible)
             action = menu.addAction(label)
@@ -433,10 +466,12 @@ class ClassifierDataDialog(QDialog):
         self.result_catalog = None
         self.setWindowTitle(f'Training data — {classifier.name}')
         self.setMinimumWidth(410)
+        self.resize(460, 300)
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(10)
         layout.addWidget(QLabel('Training data'))
         self.training = QListWidget()
-        self.training.setMaximumHeight(200)
         selected = catalog.training_for(classifier.classifier_id)
         choices = [(0, 'Main')] + [(p.number, f'{p.number} — {p.name}')
                                    for p in catalog.partitions if p.usage == 'Train']
@@ -444,7 +479,7 @@ class ClassifierDataDialog(QDialog):
             item = QListWidgetItem(name, self.training)
             item.setData(Qt.ItemDataRole.UserRole, number)
             item.setCheckState(Qt.CheckState.Checked if number in selected else Qt.CheckState.Unchecked)
-        layout.addWidget(self.training)
+        layout.addWidget(self.training, 1)
         locked = bool(classifier.learning_history)
         self.training.setEnabled(not locked)
         note = QLabel('Selections are fixed after the first learning round.' if locked else

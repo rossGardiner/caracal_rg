@@ -5,6 +5,7 @@ from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtMultimedia import QAudio, QAudioFormat, QAudioSink, QMediaDevices
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QProgressBar, QPushButton, QSlider, QVBoxLayout, QWidget
 
+from src.ApplicationIcons import icon
 from src.PlaybackAudio import PLAYBACK_FRAME_BYTES, playback_frame_at
 from src.Spectrogram import Spectrogram
 
@@ -60,12 +61,14 @@ class QuickReviewView(QWidget):
         self.volume_slider.valueChanged.connect(self._volume_changed)
 
         self.play_button = QPushButton("Play / Pause  [Space]")
+        self.play_button.setIcon(icon("play"))
         self.playback_status = QLabel("Not playing")
         self.playback_status.setMinimumWidth(self.playback_status.sizeHint().width())
-        self.positive_button = QPushButton("✓ Target  [P]")
-        self.negative_button = QPushButton("✗ Other  [N]")
+        self.positive_button = QPushButton(icon("check"), "Target  [P]")
+        self.negative_button = QPushButton(icon("close"), "Other  [N]")
         self.skip_button = QPushButton("Skip  [S]")
-        self.back_button = QPushButton("← Back  [B / ←]")
+        self.skip_button.setIcon(icon("skip"))
+        self.back_button = QPushButton(icon("back"), "Back  [B / ←]")
         self.back_button.setToolTip("Revisit the previous item without changing its label")
         self.skip_button.setToolTip(
             "Move on without changing an existing label"
@@ -99,14 +102,9 @@ class QuickReviewView(QWidget):
         ):
             button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
 
-        action_row = QHBoxLayout()
-        for button in (
-            self.play_button, self.positive_button,
-            self.negative_button, self.skip_button, self.back_button,
-        ):
-            action_row.addWidget(button)
-
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(14, 12, 14, 12)
+        layout.setSpacing(8)
         layout.addWidget(self.position_label)
         self.review_progress = QProgressBar()
         self.review_progress.hide()
@@ -116,17 +114,24 @@ class QuickReviewView(QWidget):
         self.audio_activity.hide()
         layout.addWidget(self.audio_activity)
         layout.addWidget(self.spectrogram, 1)
-        layout.addWidget(self.playback_time)
         layout.addWidget(self.status_label)
-        volume_row = QHBoxLayout()
-        volume_row.addWidget(self.playback_status)
-        volume_row.addWidget(self.volume_label)
-        volume_row.addWidget(self.volume_slider, 1)
-        layout.addLayout(volume_row)
-        layout.addLayout(action_row)
+        playback = QHBoxLayout()
+        playback.addWidget(self.play_button)
+        playback.addWidget(self.playback_status)
+        playback.addWidget(self.playback_time)
+        playback.addStretch(1)
+        playback.addWidget(self.volume_label)
+        self.volume_slider.setMaximumWidth(180)
+        playback.addWidget(self.volume_slider, 1)
+        layout.addLayout(playback)
+        actions = QHBoxLayout()
+        for button in (self.positive_button, self.negative_button, self.skip_button, self.back_button):
+            actions.addWidget(button, 1)
+        layout.addLayout(actions)
         self.finish_button = QPushButton("Close review")
+        self.finish_button.setIcon(icon("close"))
         self.finish_button.clicked.connect(self.finish_requested.emit)
-        layout.addWidget(self.finish_button)
+        layout.addWidget(self.finish_button, 0, Qt.AlignmentFlag.AlignRight)
         self.finish_button.hide()
         self.clear_chunk("No review candidate", can_skip=False)
         self.set_back_enabled(False)

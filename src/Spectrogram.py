@@ -8,6 +8,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
+from src import PlotStyle
 from src.SpectrogramData import calculate_spectrogram
 
 
@@ -35,23 +36,11 @@ class Spectrogram(QWidget):
         # Plot
         # ==================================================
 
-        self.plot = pg.PlotWidget()
-
-        self.plot.setTitle(
-            "Spectrogram"
-        )
-
-        self.plot.setLabel(
-            "bottom",
-            "Time",
-            units="s",
-        )
-
-        self.plot.setLabel(
-            "left",
-            "Frequency",
-            units="Hz",
-        )
+        self.plot = pg.PlotWidget(background=PlotStyle.PAPER)
+        self.plot.setTitle("Spectrogram", color=PlotStyle.TEXT, size="10pt", bold=True)
+        PlotStyle.style_axes(self.plot.getPlotItem())
+        self.plot.setLabel("bottom", "Time", units="s", color=PlotStyle.TEXT)
+        self.plot.setLabel("left", "Frequency", units="Hz", color=PlotStyle.TEXT)
 
         self.image = pg.ImageItem(
             axisOrder="row-major"

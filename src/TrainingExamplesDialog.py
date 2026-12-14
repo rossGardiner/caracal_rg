@@ -1,8 +1,10 @@
 """Inspect and correct the durable human labels, without a second label store."""
 from PySide6.QtWidgets import (
-    QAbstractItemView, QComboBox, QDialog, QHBoxLayout, QLabel, QMessageBox,
+    QAbstractItemView, QComboBox, QDialog, QHBoxLayout, QLabel, QMessageBox, QHeaderView,
     QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout,
 )
+
+from src.ApplicationIcons import icon
 from src.ActiveLearner import BinaryLabel
 
 
@@ -35,31 +37,33 @@ class TrainingExamplesDialog(QDialog):
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        self.table.horizontalHeader().setStretchLastSection(True)
+        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        self.table.setShowGrid(False)
+        self.table.setAlternatingRowColors(True)
         self.table.verticalHeader().hide()
         self.table.itemSelectionChanged.connect(self._update_buttons)
         layout.addWidget(self.table)
         pages = QHBoxLayout()
-        self.previous = QPushButton('Previous page')
+        self.previous = QPushButton(icon('back'), 'Previous page')
         self.previous.clicked.connect(lambda: self._move(-1))
-        self.next = QPushButton('Next page')
+        self.next = QPushButton(icon('next'), 'Next page')
         self.next.clicked.connect(lambda: self._move(1))
         pages.addWidget(self.previous)
         pages.addWidget(self.next)
         pages.addStretch()
         layout.addLayout(pages)
         actions = QHBoxLayout()
-        self.listen = QPushButton('Listen')
+        self.listen = QPushButton(icon('listen'), 'Listen')
         self.listen.clicked.connect(self._listen)
-        self.target = QPushButton('Mark target')
+        self.target = QPushButton(icon('check'), 'Mark target')
         self.target.clicked.connect(lambda: self._edit(BinaryLabel.POSITIVE))
-        self.other = QPushButton('Mark other')
+        self.other = QPushButton(icon('close'), 'Mark other')
         self.other.clicked.connect(lambda: self._edit(BinaryLabel.NEGATIVE))
-        self.remove = QPushButton('Remove label')
+        self.remove = QPushButton(icon('trash'), 'Remove label')
         self.remove.clicked.connect(lambda: self._edit(None))
         for button in (self.listen, self.target, self.other, self.remove):
             actions.addWidget(button)
-        close = QPushButton('Close')
+        close = QPushButton(icon('close'), 'Close')
         close.clicked.connect(self.reject)
         actions.addWidget(close)
         layout.addLayout(actions)

@@ -330,3 +330,44 @@ def test_caracal_invalid_decoded_shape_is_rejected(recording, monkeypatch, api, 
     monkeypatch.setattr(reader_module, "DataGetter", type("Decoder", (), {"load_wav": decode}))
     with pytest.raises(ValueError, match="shape"):
         getattr(AudioReader(True), api)(packet, 0, 1)
+
+
+def test_long_caracal_sequential_reads_bound_decode_and_prefetch(recording, monkeypatch):
+    # At 8 Hz the window holds 480 frames. Both files end mid-window.
+    packet, expected = recording(lengths=(1003, 1021))
+    calls = []
+
+    class Decoder:
+        @staticmethod
+        def load_wav(path, *, start_offset, duration, audio_mode):
+            start, count = int(start_offset * 8), int(duration * 8)
+            assert audio_mode == "mono" and 0 < count <= 480
+            calls.append((path, start, count))
+            return 8, sf.read(path, start=start, frames=count)[0]
+
+    monkeypatch.setattr(reader_module, "DataGetter", Decoder)
+    reader = AudioReader(True)
+    with reader.read_ahead(packet):
+        reader.prefetch_file(packet, 1)
+        assert reader._prefetch is None
+        for start in range(7, len(expected), 41):
+            audio, rate = reader.read_samples(packet, start, 41)
+            assert rate == 8
+            npt.assert_array_equal(audio, expected[start:start + 41])
+        assert len(calls) == 6
+        # A backwards jump and a request larger than the window.
+        audio, _ = reader.read_samples(packet, 11, 1050)
+        npt.assert_array_equal(audio, expected[11:1061])
+    assert reader._window is None
+
+
+def test_long_caracal_sparse_read_and_short_decode(recording, monkeypatch):
+    packet, _ = recording(lengths=(5000,))
+    decode = Mock(return_value=(8, np.zeros(99)))
+    monkeypatch.setattr(reader_module, "DataGetter", type("Decoder", (), {"load_wav": decode}))
+    reader = AudioReader(True)
+    with pytest.raises(ValueError, match="Short read"):
+        reader.read_samples(packet, 4900, 5)
+    assert int(decode.call_args.kwargs["start_offset"] * 8) == 4900
+    assert int(decode.call_args.kwargs["duration"] * 8) == 100
+    assert reader._window_frames(48000) == 960_000

@@ -1,15 +1,16 @@
 """One shared action strip above the learning dashboard."""
 from PySide6.QtWidgets import QGroupBox, QHBoxLayout, QLabel, QPushButton, QVBoxLayout
+from src.ApplicationIcons import icon
 from src.LearningActions import recommended_action
 
 
 class LearningControls(QGroupBox):
     def __init__(self, *, train, find, review, scan, parent=None):
         super().__init__('Controls', parent)
-        self.train_button = QPushButton('Train && find examples')
-        self.find_button = QPushButton('Find examples')
-        self.review_button = QPushButton('Review examples')
-        self.scan_button = QPushButton('Go to detections →')
+        self.train_button = QPushButton(icon('training'), 'Train && find examples')
+        self.find_button = QPushButton(icon('search'), 'Find examples')
+        self.review_button = QPushButton(icon('listen'), 'Review examples')
+        self.scan_button = QPushButton(icon('scan'), 'Go to detections →')
         self.train_button.setToolTip('Train using current labels, then select a new review batch.')
         self.find_button.setToolTip('Select a new review batch without training.')
         self.review_button.setToolTip('Open or resume the current review batch.')
@@ -23,13 +24,16 @@ class LearningControls(QGroupBox):
             row.addWidget(button, 1)
         layout.addLayout(row)
         self.review_status = QLabel('Unreviewed examples: 0')
-        layout.addWidget(self.review_status)
+        feedback = QHBoxLayout()
+        feedback.addWidget(self.review_status)
         self.guidance = QLabel()
         self.guidance.setWordWrap(True)
         self.guidance.hide()
-        layout.addWidget(self.guidance)
+        self.guidance.setObjectName("guided_explanation")
+        feedback.addSpacing(10)
+        feedback.addWidget(self.guidance, 1)
+        layout.addLayout(feedback)
         self._last_render = None
-        self.setStyleSheet('QPushButton[recommended="true"] { background: #246c65; color: white; font-weight: 600; }')
 
     def render(self, state, *, stale=False, fitted=False, can_navigate=False):
         key = (state, stale, fitted, can_navigate)

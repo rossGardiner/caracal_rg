@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (
     QDialogButtonBox,
     QDoubleSpinBox,
     QFormLayout,
+    QHeaderView,
     QLabel,
     QLineEdit,
     QMessageBox,
@@ -20,6 +21,7 @@ from PySide6.QtWidgets import (
 
 from src.ActiveLearner import ActiveLearningParameters
 from src.ActiveLearningClassifierDefinition import ActiveLearningClassifierDefinition
+from src.ApplicationIcons import icon
 from src.BinaryEmbeddingClassifier import BinaryClassifierParameters
 from src.LatestJobRunner import LatestJobRunner
 from src.ImportedPositiveExamples import ImportProblem, MAX_CLASSIFIER_BYTES
@@ -38,6 +40,7 @@ class ActiveLearningSettingsDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle(f"Configure classifier — {definition.name}")
         self.setMinimumWidth(440)
+        self.resize(560, 510)
         self.setModal(True)
         self.parameters = None
         self.imported_examples = list(definition.imported_examples)
@@ -81,6 +84,11 @@ class ActiveLearningSettingsDialog(QDialog):
 
         review_tab = QWidget()
         review = QFormLayout(review_tab)
+        for form in (training, review):
+            form.setContentsMargins(14, 14, 14, 14)
+            form.setHorizontalSpacing(16)
+            form.setVerticalSpacing(8)
+            form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
         self.queue_size = self._integer(policy.review_queue_size, 1, 1000000)
         review.addRow("Review queue size:", self.queue_size)
         help_text = QLabel(
@@ -105,26 +113,37 @@ class ActiveLearningSettingsDialog(QDialog):
 
         examples_tab = QWidget()
         examples = QVBoxLayout(examples_tab)
+        examples.setContentsMargins(14, 14, 14, 14)
         for text in (Text.HEADING, Text.INTRO, Text.EXPLANATION):
             label = QLabel(text)
             label.setWordWrap(True)
+            if text == Text.HEADING:
+                label.setStyleSheet("font-weight: 600;")
             examples.addWidget(label)
         self.examples_table = QTableWidget(0, 2)
         self.examples_table.setHorizontalHeaderLabels([Text.FILE, Text.COUNT])
         self.examples_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.examples_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.examples_table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
-        self.examples_table.horizontalHeader().setStretchLastSection(True)
-        examples.addWidget(self.examples_table)
+        self.examples_table.setAlternatingRowColors(True)
+        self.examples_table.setShowGrid(False)
+        header = self.examples_table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        examples.addWidget(self.examples_table, 1)
         actions = QHBoxLayout()
         self.import_button = QPushButton(Text.IMPORT)
+        self.import_button.setIcon(icon('audio'))
         self.import_button.clicked.connect(self._choose_audio)
         self.remove_button = QPushButton(Text.REMOVE)
+        self.remove_button.setIcon(icon('minus'))
         self.remove_button.clicked.connect(self._remove_audio)
         self.cancel_import = QPushButton(Text.CANCEL)
+        self.cancel_import.setIcon(icon('close'))
         self.cancel_import.clicked.connect(self._cancel.set)
         for button in (self.import_button, self.remove_button, self.cancel_import):
             actions.addWidget(button)
+        actions.addStretch()
         examples.addLayout(actions)
         self.import_count = QLabel()
         examples.addWidget(self.import_count)
@@ -150,7 +169,9 @@ class ActiveLearningSettingsDialog(QDialog):
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout = QVBoxLayout(self)
-        layout.addWidget(tabs)
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(10)
+        layout.addWidget(tabs, 1)
         layout.addWidget(note)
         layout.addWidget(buttons)
         self._refresh_imports()
