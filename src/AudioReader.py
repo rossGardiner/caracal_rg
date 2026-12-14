@@ -58,12 +58,9 @@ class AudioReader:
     ):
         self.is_caracal = is_caracal
 
-        #
-        # Keep the existing whole-file cache for the sequential
-        # AudioBufferLoader path. The new Explorer-oriented window
-        # API below deliberately bypasses this cache and seeks
-        # directly into the physical WAV files.
-        #
+        # Short WAVs retain the sequential file cache and one-file read-ahead.
+        # Long CARACAL files use one bounded mono range instead.
+        self._window = None
         self._cached_path = None
         self._cached_audio = None
         self._cached_sample_rate = None
@@ -613,6 +610,31 @@ class AudioReader:
     # Sample-based sequential access
     # ======================================================
 
+    @staticmethod
+    def _window_frames(rate):
+        # At most one minute. Bound decoder scratch space at higher sample rates too.
+        return min(60 * rate, 960_000)
+
+    def _window_parts(self, packet, metadata, index, file_start, start, stop):
+        """Yield exact file-local slices, including requests spanning windows."""
+        rate = metadata.sample_rate
+        key = (packet.audio_paths[index], self._expected_stamp(packet, index), rate)
+        file_length = metadata.file_end_samples[index] - file_start
+        while start < stop:
+            if (self._window is None or self._window[0] != key
+                    or not self._window[1] <= start < self._window[2]):
+                self._window = None
+                end = min(file_length, start + self._window_frames(rate))
+                audio, _ = self._read_samples_direct(
+                    packet, file_start + start, end - start, metadata, validate_source=True)
+                # The mono decoder may return a view into a four-channel allocation.
+                self._window = (key, start, end, audio.copy())
+                del audio
+            _, offset, end, samples = self._window
+            limit = min(stop, end)
+            yield samples[start - offset:limit - offset]
+            start = limit
+
     def read_samples(
         self,
         packet,
@@ -694,6 +716,11 @@ class AudioReader:
                 - file_start_sample
             )
 
+            if self.is_caracal and file_end_sample - file_start_sample > self._window_frames(sample_rate):
+                parts.extend(self._window_parts(packet, metadata, file_index, file_start_sample,
+                                                local_start, local_end))
+                continue
+
             audio, loaded_sample_rate = (
                 self._load_file(
                     audio_path, expected_stamp=self._expected_stamp(packet, file_index)
@@ -772,6 +799,7 @@ class AudioReader:
             yield self._prefetch_enabled
         finally:
             self._prefetch_enabled = False
+            self._window = None
             self.cache_recording_metadata = previous_metadata_policy
             if not previous_metadata_policy:
                 self._metadata_packet = self._metadata = None
@@ -786,6 +814,12 @@ class AudioReader:
         """Schedule one required physical file without mutating the read cache."""
         if not self._prefetch_enabled or self._prefetch is not None:
             return
+        if self.is_caracal:
+            metadata = self.get_metadata(packet)
+            ends = metadata.file_end_samples
+            length = ends[file_index] - (ends[file_index - 1] if file_index else 0)
+            if length > self._window_frames(metadata.sample_rate):
+                return
         path = packet.audio_paths[file_index]
         stamp = self._expected_stamp(packet, file_index)
         if (path, stamp) == (self._cached_path, self._cached_stamp):
@@ -847,6 +881,8 @@ class AudioReader:
         )
 
         if self.is_caracal:
+            if file_info.frames > self._window_frames(file_info.samplerate):
+                raise ValueError("Large CARACAL files require bounded range reads")
 
             if DataGetter is None:
                 raise ImportError(
