@@ -3,7 +3,7 @@
 import sys
 
 from PySide6.QtCore import QTimer
-from PySide6.QtGui import QTextCursor
+from PySide6.QtGui import QFontDatabase, QTextCursor
 from PySide6.QtWidgets import (
     QHBoxLayout,
     QPushButton,
@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from src.ApplicationIcons import icon
 from src.TerminalOutputBuffer import TerminalOutputBuffer
 
 
@@ -95,6 +96,7 @@ class TerminalView(QWidget):
         self._backlog = TerminalOutputBuffer()
 
         self.output = QPlainTextEdit()
+        self.output.setFont(QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont))
         self.output.setReadOnly(True)
         self.output.document().setMaximumBlockCount(
             int(maximum_blocks)
@@ -103,6 +105,7 @@ class TerminalView(QWidget):
         self.clear_button = QPushButton(
             "Clear"
         )
+        self.clear_button.setIcon(icon("trash"))
         self.clear_button.clicked.connect(
             self._clear_output
         )
@@ -114,6 +117,8 @@ class TerminalView(QWidget):
         )
 
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setSpacing(6)
         layout.addLayout(controls)
         layout.addWidget(
             self.output,

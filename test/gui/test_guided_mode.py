@@ -354,3 +354,31 @@ def test_select_saved_training_run(session, qapp, monkeypatch):
     assert len(reopened.revision_ids(cid)) == 3
     reopened.select_revision(saved, runs[0])
     assert reopened.load_model_state(cid)["model_state"]["network.bias"].item() == 0
+
+
+def test_learning_actions_fit_laptop_window(session, qapp):
+    """Leave room for the Test chart and all five classifier actions."""
+    from src.ActiveLearningClassifierDefinition import ActiveLearningClassifierDefinition
+    from src.ResourcePaths import resource_path
+
+    window, workspace = session.window, session.workspace
+    # Keep this test's styling local to its window, outside the shared QApplication.
+    window.setStyleSheet(resource_path("src/styles/application.qss").read_text(encoding="utf-8"))
+    session.learning.model.add_classifier(ActiveLearningClassifierDefinition.create("Lion"))
+    workspace._restore_step = None
+    workspace._setup_timer.stop()
+    workspace.pages.setCurrentIndex(2)
+    workspace.refresh()
+    workspace.learning_dashboard.tabs.setCurrentIndex(1)
+    window.resize(1228, 650)
+    window.show()
+    qapp.processEvents()
+
+    buttons = (workspace.new_classifier_button, workspace.resume_classifier_button,
+               workspace.publish_classifier_button, workspace.data_button,
+               workspace.classifier_settings_button)
+    assert window.width() <= 1228 and window.height() <= 650
+    assert len({button.y() for button in buttons}) == 1
+    assert all(button.isVisible() and button.text() and not button.icon().isNull()
+               for button in buttons)
+    assert workspace.learning_dashboard.recall_plot.isVisible()

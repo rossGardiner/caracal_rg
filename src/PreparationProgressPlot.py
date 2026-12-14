@@ -2,38 +2,38 @@
 from time import monotonic
 
 import pyqtgraph as pg
+from PySide6.QtWidgets import QSizePolicy
 
 from src import WorkspaceText as Text
+from src import PlotStyle
 from src.PreparationProgressHistory import PreparationProgressHistory
 
 
 class PreparationProgressPlot(pg.PlotWidget):
     def __init__(self, parent=None):
-        super().__init__(parent=parent, background="#162534")
+        super().__init__(parent=parent, background=PlotStyle.PAPER)
         self.history = PreparationProgressHistory()
-        self.setMinimumHeight(200)
-        self.setMaximumHeight(260)
+        self.setMinimumHeight(150)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
         item = self.getPlotItem()
         item.setMenuEnabled(False)
         item.setMouseEnabled(x=False, y=False)
         item.hideButtons()
-        item.showGrid(x=True, y=True, alpha=0.18)
-        for name in ("bottom", "left"):
-            axis = item.getAxis(name)
-            axis.enableAutoSIPrefix(False)
-            axis.setPen(pg.mkPen("#8395a4"))
-            axis.setTextPen(pg.mkPen("#dbe5ed"))
-        item.setLabel("bottom", Text.ELAPSED, units="s", color="#dbe5ed")
-        item.setLabel("left", "h", color="#dbe5ed")
-        item.addLegend(offset=(10, 8))
+        item.showGrid(x=True, y=True, alpha=0.22)
+        PlotStyle.style_axes(item)
+        for name in ('bottom', 'left'):
+            item.getAxis(name).enableAutoSIPrefix(False)
+        item.setLabel("bottom", Text.ELAPSED, units="s", color=PlotStyle.TEXT)
+        item.setLabel("left", "h", color=PlotStyle.TEXT)
+        PlotStyle.add_legend(item, above=True)
         self.prepared_curve = item.plot(name=Text.PREPARED_AUDIO,
-                                        pen=pg.mkPen("#6bdfcb", width=2),
-                                        symbol="o", symbolSize=3,
-                                        symbolPen=None, symbolBrush="#6bdfcb")
+                                        pen=pg.mkPen(PlotStyle.TEAL, width=2),
+                                        symbol="o", symbolSize=3, antialias=True,
+                                        symbolPen=None, symbolBrush=PlotStyle.TEAL)
         self.remaining_curve = item.plot(name=Text.REMAINING_AUDIO,
-                                         pen=pg.mkPen("#f2b66d", width=2),
-                                         symbol="o", symbolSize=3,
-                                         symbolPen=None, symbolBrush="#f2b66d")
+                                         pen=pg.mkPen(PlotStyle.AMBER, width=2),
+                                         symbol="o", symbolSize=3, antialias=True,
+                                         symbolPen=None, symbolBrush=PlotStyle.AMBER)
         self._draw()
 
     def clear_history(self):

@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (QDialog, QDialogButtonBox, QFileDialog, QHBoxLayo
 
 from src.ActiveLearningClassifierDefinition import ActiveLearningClassifierDefinition
 from src.ActiveLearningSettingsDialog import ActiveLearningSettingsDialog
+from src.ApplicationIcons import icon
 from src.ModelLibrary import FILTER
 
 
@@ -18,6 +19,7 @@ class NewClassifierDialog(ActiveLearningSettingsDialog):
         super().__init__(ActiveLearningClassifierDefinition.create('New classifier'), parent,
                          importer=importer, budget=budget, show_imports=True)
         self.setWindowTitle('New classifier')
+        self.resize(560, 460)
         self.existing_names = set(existing_names)
         self.result_name = None
         self.model_source = None
@@ -29,6 +31,7 @@ class NewClassifierDialog(ActiveLearningSettingsDialog):
         self.tabs.setTabText(0, 'From audio')
         self.model_tab = QWidget()
         model_layout = QVBoxLayout(self.model_tab)
+        model_layout.setContentsMargins(14, 14, 14, 14)
         heading = QLabel('Choose a trained model to use as a starting point.')
         heading.setWordWrap(True)
         model_layout.addWidget(heading)
@@ -44,11 +47,13 @@ class NewClassifierDialog(ActiveLearningSettingsDialog):
                 self.model_list.item(self.model_list.count() - 1).setFlags(Qt.ItemFlag.NoItemFlags)
         if not self._library_entries:
             model_layout.addWidget(QLabel('No saved models yet. Open a shared package below.'))
-        model_layout.addWidget(self.model_list)
+        model_layout.addWidget(self.model_list, 1)
         file_row = QHBoxLayout()
         open_package = QPushButton('Open model package…')
+        open_package.setIcon(icon('folder'))
         open_package.clicked.connect(self._choose_external)
         file_row.addWidget(open_package)
+        file_row.addStretch()
         model_layout.addLayout(file_row)
         self.model_status = QLabel()
         self.model_status.setTextFormat(Qt.TextFormat.PlainText)
@@ -57,6 +62,7 @@ class NewClassifierDialog(ActiveLearningSettingsDialog):
         self.tabs.addTab(self.model_tab, 'From model library')
         self.random_tab = QWidget()
         random_layout = QVBoxLayout(self.random_tab)
+        random_layout.setContentsMargins(14, 14, 14, 14)
         instructions = QLabel('Start without a trained model or example audio. Use Find examples to '
                               'review random sounds until you identify a target, then train.')
         instructions.setWordWrap(True)
@@ -66,9 +72,14 @@ class NewClassifierDialog(ActiveLearningSettingsDialog):
         self.settings_note.hide()
         self.name_edit = QLineEdit()
         self.name_edit.setPlaceholderText('e.g. Lion')
-        self.layout().insertWidget(0, QLabel('Classifier name'))
-        self.layout().insertWidget(1, self.name_edit)
-        self.buttons.button(QDialogButtonBox.StandardButton.Ok).setText('Create classifier')
+        name_row = QHBoxLayout()
+        name_row.addWidget(QLabel('Classifier name'))
+        name_row.addWidget(self.name_edit, 1)
+        self.layout().insertLayout(0, name_row)
+        create = self.buttons.button(QDialogButtonBox.StandardButton.Ok)
+        create.setText('Create classifier')
+        create.setIcon(icon('plus', light=True))
+        create.setProperty('primary', True)
         self._suggested_name = ''
         self._creation_ready = True
         self.name_edit.textChanged.connect(self._update_creation)

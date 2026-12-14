@@ -6,6 +6,8 @@ from PySide6.QtWidgets import (
     QWidget, QPushButton, QVBoxLayout, QTabWidget, QLabel, QComboBox, QTableWidget, QTableWidgetItem,
 )
 
+from src import PlotStyle
+from src.ApplicationIcons import icon
 from src.LearningMetrics import finite_curve_data, positive_sets
 
 
@@ -14,28 +16,27 @@ def _number(value):
 
 
 def _plot(title, y_label, x_label='Round'):
-    widget = pg.PlotWidget(background='#162534')
-    widget.setMinimumHeight(170)
-    widget.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
+    widget = pg.PlotWidget(background=PlotStyle.PAPER)
+    widget.setMinimumHeight(156)
+    widget.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
     item = widget.getPlotItem()
-    item.setTitle(title, color='#dbe5ed', size='10pt')
+    item.setTitle(title, color=PlotStyle.TEXT, size='10pt', bold=True)
+    item.layout.setRowFixedHeight(0, 24)
     item.setMenuEnabled(False)
     item.setMouseEnabled(x=False, y=False)
     item.hideButtons()
-    item.showGrid(x=True, y=True, alpha=.18)
+    item.showGrid(x=True, y=True, alpha=.22)
+    PlotStyle.style_axes(item)
     for name in ('bottom', 'left'):
-        axis = item.getAxis(name)
-        axis.enableAutoSIPrefix(False)
-        axis.setPen(pg.mkPen('#8395a4'))
-        axis.setTextPen(pg.mkPen('#dbe5ed'))
-    item.setLabel('bottom', x_label, color='#dbe5ed')
-    item.setLabel('left', y_label, color='#dbe5ed')
-    item.addLegend(offset=(8, 5))
+        item.getAxis(name).enableAutoSIPrefix(False)
+    item.setLabel('bottom', x_label, color=PlotStyle.TEXT)
+    item.setLabel('left', y_label, color=PlotStyle.TEXT)
+    PlotStyle.add_legend(item)
     return widget
 
 
 def _curve(widget, name, color):
-    return widget.plot(name=name, pen=pg.mkPen(color, width=2), symbol='o',
+    return widget.plot(name=name, pen=pg.mkPen(color, width=2), symbol='o', antialias=True,
                        symbolSize=5, symbolPen=None, symbolBrush=color, connect='finite')
 
 
@@ -52,17 +53,18 @@ def _update_curve(curve, values, runs=None):
     curve._learning_data_key = key
 
 
-def _table(headers, height):
+def _table(headers):
     table = QTableWidget(0, len(headers))
     table.setHorizontalHeaderLabels(headers)
     table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
     table.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
     table.setFocusPolicy(Qt.FocusPolicy.NoFocus)
     table.setAlternatingRowColors(True)
+    table.setShowGrid(False)
+    table.setWordWrap(False)
     table.verticalHeader().hide()
-    table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
-    table.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
-    table.setMinimumHeight(height)
+    table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+    table.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
     return table
 
 
@@ -90,33 +92,38 @@ class LearningDashboard(QGroupBox):
         self._history = ()
         self._samples = {}
         self.tabs = QTabWidget()
-        self.run_button = QPushButton("Select run…")
+        self.run_button = QPushButton(icon('switch'), "Select run…")
         self.run_button.setToolTip("Choose saved weights for Find, detections and further training")
         self.tabs.setCornerWidget(self.run_button)
         self.run_button.hide()
-        QVBoxLayout(self).addWidget(self.tabs)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(8, 4, 8, 8)
+        outer.addWidget(self.tabs)
         training = QWidget()
         self.tabs.addTab(training, 'Training')
         layout = QHBoxLayout(training)
+        layout.setContentsMargins(6, 6, 6, 6)
+        layout.setSpacing(10)
         self.metrics_plot = _plot('Prediction stability and uncertainty', 'Metric', 'Run')
         self.metrics_plot.setToolTip(
             'Fixed reference sample. '
             'Kappa compares consecutive runs using a fixed 0.5 decision threshold. '
             'Blank means no comparison, missing references or undefined agreement. '
             'Entropy is normalised binary predictive entropy. Neither measures accuracy.')
-        self.kappa_curve = _curve(self.metrics_plot, 'Kappa', '#6bdfcb')
-        self.entropy_curve = _curve(self.metrics_plot, 'Entropy', '#f2b66d')
+        self.kappa_curve = _curve(self.metrics_plot, 'Kappa', PlotStyle.TEAL)
+        self.entropy_curve = _curve(self.metrics_plot, 'Entropy', PlotStyle.AMBER)
         self.metrics_plot.setYRange(-1, 1, padding=0)
         layout.addWidget(self.metrics_plot, 1)
-        self.history = _table(('Run', 'Positive', 'Negative', 'Kappa', 'Entropy'), 170)
+        self.history = _table(('Run', 'Positive', 'Negative', 'Kappa', 'Entropy'))
         self.history.setToolTip('Counts at run start: positive includes imported chunks; negative includes human labels only. '
                                 'Find-only runs are recorded too. Blank metrics are unavailable, not zero.')
-        self.history.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         layout.addWidget(self.history, 1)
 
         page = QWidget()
         self.tabs.addTab(page, 'Test')
         column = QVBoxLayout(page)
+        column.setContentsMargins(6, 6, 6, 6)
+        column.setSpacing(6)
         bar = QHBoxLayout()
         bar.addWidget(QLabel('Test partition'))
         self.partition = QComboBox()
@@ -128,13 +135,13 @@ class LearningDashboard(QGroupBox):
         bar.addWidget(self.status, 2)
         column.addLayout(bar)
         panels = QHBoxLayout()
+        panels.setSpacing(10)
         column.addLayout(panels, 1)
         self.recall_plot = _plot('Recall on labelled positive chunks', 'Recall (%)', 'Run')
         self.recall_plot.setYRange(0, 100, padding=.03)
-        self.recall_curve = _curve(self.recall_plot, 'Recall', '#6bdfcb')
+        self.recall_curve = _curve(self.recall_plot, 'Recall', PlotStyle.TEAL)
         panels.addWidget(self.recall_plot, 1)
-        self.results = _table(('Run', 'Recall', 'Detected', 'Missed', 'Cutoff'), 170)
-        self.results.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.results = _table(('Run', 'Recall', 'Detected', 'Missed', 'Cutoff'))
         self.results.setToolTip('Detected counts labelled positives with scores at or above the recorded cutoff.')
         panels.addWidget(self.results, 1)
         self.partition.currentIndexChanged.connect(self._show_test)

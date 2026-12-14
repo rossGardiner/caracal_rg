@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from src.ApplicationIcons import icon
 from src.PipelineDefinition import StageDefinition
 from src.PipelineFactory import StageType
 from src.PipelineRunModel import PipelineRunModel, PipelineRunStatus
@@ -50,7 +51,7 @@ class PipelineView(QDialog):
         super().__init__(parent)
 
         self.setWindowTitle("Advanced pipeline editor")
-        self.resize(650, 500)
+        self.resize(620, 235)
         self._selected_stage_index = None
         self._rendered_pipeline_name = None
         self._rendered_stages = None
@@ -58,10 +59,14 @@ class PipelineView(QDialog):
         self._stage_count = 0
 
         self.pipeline_selector = QComboBox()
+        self.pipeline_selector.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.pipeline_selector.setMinimumContentsLength(15)
         self.pipeline_selector.currentTextChanged.connect(
             self.pipeline_selected.emit
         )
         self.use_for_project_button = QPushButton("Use for project")
+        self.use_for_project_button.setProperty("primary", True)
+        self.use_for_project_button.setIcon(icon("check", light=True))
         self.use_for_project_button.setToolTip(
             "Use this saved compatible pipeline for recording preparation"
         )
@@ -69,16 +74,19 @@ class PipelineView(QDialog):
             self.use_for_project_requested.emit
         )
         self.new_pipeline_button = QPushButton("New")
+        self.new_pipeline_button.setIcon(icon("plus"))
         self.new_pipeline_button.setToolTip("Create an editable pipeline")
         self.new_pipeline_button.clicked.connect(
             self.new_pipeline_requested.emit
         )
         self.save_pipeline_button = QPushButton("Save")
+        self.save_pipeline_button.setIcon(icon("save"))
         self.save_pipeline_button.setToolTip("Save changes to this pipeline")
         self.save_pipeline_button.clicked.connect(
             self.save_pipeline_requested.emit
         )
         self.duplicate_pipeline_button = QPushButton("Duplicate")
+        self.duplicate_pipeline_button.setIcon(icon("copy"))
         self.duplicate_pipeline_button.setToolTip(
             "Create an editable copy of the selected pipeline"
         )
@@ -86,6 +94,7 @@ class PipelineView(QDialog):
             self.duplicate_pipeline_requested.emit
         )
         self.delete_pipeline_button = QPushButton("Delete…")
+        self.delete_pipeline_button.setIcon(icon("trash"))
         self.delete_pipeline_button.setToolTip(
             "Delete the selected user pipeline (asks for confirmation)"
         )
@@ -94,6 +103,7 @@ class PipelineView(QDialog):
         )
 
         self.definition_state_value = QLabel()
+        self.definition_state_value.setWordWrap(True)
         self.description_value = QLabel()
         self.description_value.setWordWrap(True)
 
@@ -105,13 +115,15 @@ class PipelineView(QDialog):
             "Select a stage. Double-click to edit; use arrows to reorder."
         )
         self.stages_list.setMinimumHeight(115)
-        self.stages_list.setMaximumHeight(220)
         self.stages_list.currentRowChanged.connect(self._on_stage_selected)
         self.stages_list.itemDoubleClicked.connect(self._on_stage_double_clicked)
 
         self.add_stage_button = QPushButton("Add")
+        self.add_stage_button.setIcon(icon("plus"))
         self.edit_stage_button = QPushButton("Edit")
+        self.edit_stage_button.setIcon(icon("edit"))
         self.remove_stage_button = QPushButton("Remove")
+        self.remove_stage_button.setIcon(icon("minus"))
         self.move_stage_up_button = QPushButton("↑")
         self.move_stage_down_button = QPushButton("↓")
         self.add_stage_button.setToolTip("Add a stage after the selection")
@@ -129,9 +141,9 @@ class PipelineView(QDialog):
         stage_controls.addWidget(self.add_stage_button)
         stage_controls.addWidget(self.edit_stage_button)
         stage_controls.addWidget(self.remove_stage_button)
+        stage_controls.addStretch(1)
         stage_controls.addWidget(self.move_stage_up_button)
         stage_controls.addWidget(self.move_stage_down_button)
-        stage_controls.addStretch(1)
 
         definition_content = QWidget()
         definition_layout = QVBoxLayout(definition_content)
@@ -140,7 +152,7 @@ class PipelineView(QDialog):
         details_form.addRow("Description:", self.description_value)
         definition_layout.addLayout(details_form)
         definition_layout.addWidget(QLabel("Stages (top to bottom):"))
-        definition_layout.addWidget(self.stages_list)
+        definition_layout.addWidget(self.stages_list, 1)
         definition_layout.addLayout(stage_controls)
         management = QHBoxLayout()
         management.addWidget(self.duplicate_pipeline_button)
@@ -151,6 +163,7 @@ class PipelineView(QDialog):
 
         pipeline_group = QGroupBox("Pipeline")
         pipeline_layout = QVBoxLayout(pipeline_group)
+        pipeline_layout.setSpacing(8)
         selector_row = QHBoxLayout()
         selector_row.addWidget(self.pipeline_selector, 1)
         selector_row.addWidget(self.use_for_project_button)
@@ -158,11 +171,10 @@ class PipelineView(QDialog):
         actions_row = QHBoxLayout()
         actions_row.addWidget(self.new_pipeline_button)
         actions_row.addWidget(self.save_pipeline_button)
-        actions_row.addStretch(1)
+        actions_row.addWidget(self.definition_state_value, 1)
+        actions_row.addWidget(self.details_toggle)
         pipeline_layout.addLayout(actions_row)
-        pipeline_layout.addWidget(self.definition_state_value)
-        pipeline_layout.addWidget(self.details_toggle)
-        pipeline_layout.addWidget(definition_content)
+        pipeline_layout.addWidget(definition_content, 1)
 
         self.error_value = QLabel()
         self.error_value.setWordWrap(True)
@@ -170,15 +182,28 @@ class PipelineView(QDialog):
             Qt.TextSelectableByMouse | Qt.TextSelectableByKeyboard
         )
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(10)
         guidance = QLabel("Save reusable pipeline definitions here. Only compatible embedding pipelines can be used for project preparation. Closing discards unsaved edits.")
         guidance.setWordWrap(True)
         layout.addWidget(guidance)
-        layout.addWidget(pipeline_group)
+        layout.addWidget(pipeline_group, 1)
         layout.addWidget(self.error_value)
-        layout.addStretch(1)
         close = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
         close.rejected.connect(self.reject)
         layout.addWidget(close)
+
+        def fit_details():
+            pipeline_layout.activate()
+            layout.activate()
+            self.resize(self.width(), layout.heightForWidth(self.width()))
+            # Keep Close reachable when expanding near the bottom of a small screen.
+            area = self.screen().availableGeometry()
+            frame = self.frameGeometry()
+            if frame.bottom() > area.bottom():
+                self.move(frame.left(), max(area.top(), area.bottom() - frame.height() + 1))
+
+        self.details_toggle.toggled.connect(fit_details)
 
     @staticmethod
     def _make_disclosure(title: str, content: QWidget) -> QToolButton:
@@ -411,10 +436,14 @@ class _StageEditorDialog(QDialog):
         super().__init__(parent)
 
         self.setWindowTitle(f"Edit {stage_type.label}")
+        self.setMinimumWidth(500)
         self._stage_type = stage_type
         self._editors = {}
 
         form = QFormLayout()
+        form.setHorizontalSpacing(16)
+        form.setVerticalSpacing(8)
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
         for parameter in stage_type.parameters:
             value = stage.parameters.get(parameter.name, parameter.default)
             editor = self._create_editor(parameter, value)
@@ -428,6 +457,8 @@ class _StageEditorDialog(QDialog):
         buttons.rejected.connect(self.reject)
 
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(10)
         if stage_type.stage_type == "generic_audio_source":
             description = QLabel("Load standard audio files. Sampling rates and audio formats are detected automatically.")
             description.setWordWrap(True)
@@ -525,21 +556,27 @@ class _StageEditorDialog(QDialog):
             return line_edit
 
         container = QWidget()
-        layout = QHBoxLayout(container)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.addWidget(line_edit)
-
         if parameter.kind == "file_or_directory":
+            layout = QVBoxLayout(container)
+            layout.setContentsMargins(0, 0, 0, 0)
+            layout.addWidget(line_edit)
+            choices = QHBoxLayout()
             for kind, label in (("audio_file", "Select audio file"),
                                 ("audio_directory", "Select audio directory")):
                 browse = QPushButton(label)
+                browse.setIcon(icon("audio" if kind == "audio_file" else "folder"))
                 browse.clicked.connect(
                     lambda checked=False, k=kind, target=line_edit: self._browse_path(k, target)
                 )
-                layout.addWidget(browse)
+                choices.addWidget(browse)
+            layout.addLayout(choices)
             return container
 
+        layout = QHBoxLayout(container)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(line_edit, 1)
         browse = QPushButton("Browse…")
+        browse.setIcon(icon("folder" if parameter.kind == "directory" else "file"))
         browse.clicked.connect(
             lambda checked=False, kind=parameter.kind, target=line_edit:
                 self._browse_path(kind, target)

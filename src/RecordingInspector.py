@@ -2,9 +2,10 @@
 from pathlib import Path
 
 from PySide6.QtCore import QAbstractItemModel, QModelIndex, Qt, Signal
-from PySide6.QtWidgets import (QAbstractItemView, QGroupBox, QHBoxLayout, QLabel, QPushButton, QHeaderView,
-                               QSplitter, QTreeView, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QAbstractItemView, QHBoxLayout, QLabel, QPushButton, QHeaderView,
+                               QScrollArea, QSplitter, QTreeView, QVBoxLayout, QWidget)
 
+from src.ApplicationIcons import icon
 from src.RecordingInspection import InventoryInspection, duration_text
 
 
@@ -76,12 +77,14 @@ class RecordingInspector(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         split = QSplitter(Qt.Orientation.Horizontal)
         layout.addWidget(split)
-        left = QGroupBox('Recording inventory')
+        left = QWidget()
         left_layout = QVBoxLayout(left)
+        left_layout.setContentsMargins(0, 0, 10, 0)
         self.count = QLabel('No recordings selected.')
         left_layout.addWidget(self.count)
         self.tree = QTreeView()
         self.tree.setUniformRowHeights(True)
+        self.tree.setAlternatingRowColors(True)
         self.tree.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.model = RecordingTreeModel(self.tree)
         self.tree.setModel(self.model)
@@ -90,25 +93,38 @@ class RecordingInspector(QWidget):
         self.tree.setColumnWidth(1, 95)
         self.tree.setColumnWidth(2, 65)
         left_layout.addWidget(self.tree, 1)
-        right = QGroupBox('Dataset overview')
+        right = QWidget()
         right_layout = QVBoxLayout(right)
+        right_layout.setContentsMargins(10, 0, 0, 0)
+        heading = QLabel('Dataset overview')
+        heading.setStyleSheet('font-weight: 600;')
+        right_layout.addWidget(heading)
+        metadata = QScrollArea()
+        metadata.setFrameShape(QScrollArea.Shape.NoFrame)
+        metadata.setWidgetResizable(True)
+        metadata.setObjectName('recording_metadata')
+        body = QWidget()
+        body.setObjectName('recording_properties')
+        properties = QVBoxLayout(body)
+        properties.setContentsMargins(0, 0, 6, 0)
+        metadata.setWidget(body)
+        right_layout.addWidget(metadata, 1)
         self.summary = QLabel()
         self.details = QLabel()
         for label in (self.summary, self.details):
             label.setTextFormat(Qt.TextFormat.PlainText)
             label.setWordWrap(True)
             label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-            right_layout.addWidget(label)
-        right_layout.addStretch()
-        self.listen = QPushButton('Listen to start')
+            properties.addWidget(label)
+        properties.addStretch()
+        self.listen = QPushButton(icon('listen'), 'Listen to start')
         self.listen.setToolTip('Preview the first processing chunk of the selected recording.')
         self.listen.clicked.connect(self._listen)
         right_layout.addWidget(self.listen)
         split.addWidget(left)
         split.addWidget(right)
-        split.setStretchFactor(0, 3)
-        split.setStretchFactor(1, 2)
-        self.setMinimumHeight(290)
+        split.setSizes([600, 360])
+        self.setMinimumHeight(185)
         self.tree.selectionModel().currentChanged.connect(self._selection_changed)
         self.replace(InventoryInspection())
 
@@ -118,9 +134,8 @@ class RecordingInspector(QWidget):
         self.model.replace(snapshot)
         n = len(snapshot.recordings)
         self.count.setText(f'{n:,} recordings · {snapshot.file_references:,} audio file references')
-        self.summary.setText(f'Recordings: {n:,}\nAudio file references: {snapshot.file_references:,}\n'
-                             f'Total duration: {duration_text(snapshot.total_duration)}\n'
-                             f'Devices identified: {snapshot.devices:,}\n'
+        self.summary.setText(f'Total duration: {duration_text(snapshot.total_duration)}\n'
+                             f'Devices identified: {snapshot.devices:,} · '
                              f'Recordings with GPS: {snapshot.with_gps:,}\nDates: {snapshot.date_range}')
         if event is not None:
             row = next((i for i, r in enumerate(snapshot.recordings) if r.event_id == event), None)
@@ -142,10 +157,10 @@ class RecordingInspector(QWidget):
         elif index.internalId():
             self.details.setText(f'Audio file\n{record.paths[index.row()]}\n\nRecording: {record.name}')
         else:
-            self.details.setText(f'{record.name}\nDuration: {duration_text(record.duration)}\n'
+            self.details.setText(f'{record.name}\nDuration: {duration_text(record.duration)} · '
                                  f'Audio files: {len(record.paths):,}\nDate: {record.date}\n'
                                  f'Device: {record.device} · Card: {record.card}\n'
-                                 f'GPS: {record.coordinates}\nSample rate: {record.sample_rate}\n'
+                                 f'GPS: {record.coordinates}\nSample rate: {record.sample_rate} · '
                                  f'Channels: {record.channels}\nAudio: {record.availability}'
                                  + (f'\nSyslog: {record.syslog}' if record.syslog else ''))
         self.listen.setEnabled(bool(self._preview_allowed and record

@@ -1,43 +1,30 @@
-"""Scoped project workspace styling, matching the existing application palette."""
+"""Visual hierarchy for the four workflow pages."""
 
 WORKSPACE_STYLE = """
-QWidget#guided_sidebar {
-    background: #162534;
-    border: 1px solid #2a4053;
+QWidget#guided_sidebar, QWidget#embedding_statistics {
+    background: white;
+    border: 1px solid #d7e1e8;
     border-radius: 8px;
 }
+QLabel#workflow_heading { font-size: 16px; font-weight: 600; padding-left: 7px; }
+QLabel#workflow_progress { color: #597083; padding-left: 7px; }
+QLabel#step_status { color: #07766e; font-weight: 600; }
 QPushButton[guidedStep="true"] {
     text-align: left;
-    padding: 10px 12px;
+    padding: 9px 10px;
+    font-weight: 500;
     border: 1px solid transparent;
     border-radius: 5px;
     background: transparent;
 }
-QPushButton[guidedStep="true"]:hover:!disabled {
-    background: #2a4053;
-}
+QPushButton[guidedStep="true"]:enabled:hover { background: #eff7f7; }
 QPushButton[guidedStep="true"]:checked {
-    background: #246c65;
-    color: #ffffff;
-    border-color: #6bdfcb;
+    background: #dcf3ef;
+    color: #055e59;
 }
-QPushButton[guidedStep="true"]:disabled {
-    color: #8395a4;
-}
-QPushButton#guided_next {
-    background: #246c65;
-    color: #ffffff;
-    padding: 9px 16px;
-    border: 1px solid #458e83;
-    border-radius: 5px;
-    font-weight: 600;
-}
-QPushButton#guided_next:hover:!disabled {
-    background: #327f75;
-}
-QPushButton#guided_next:disabled {
-    background: #263745;
-    color: #8395a4;
-    border-color: #344959;
-}
+QPushButton[guidedStep="true"]:focus { border-color: #07857e; }
+QPushButton#guided_next { padding: 5px 18px; }
+QLabel#page_heading { font-size: 21px; font-weight: 600; color: #173348; }
+QLabel#guided_explanation, QLabel#stat_caption { color: #50677a; }
+QLabel#stat_value { font-size: 17px; font-weight: 600; color: #106e6a; }
 """
