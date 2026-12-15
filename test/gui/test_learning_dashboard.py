@@ -135,3 +135,110 @@ def test_recall_setting_round_trip(qapp):
     for invalid in (-.01, 1.1, float('nan')):
         with pytest.raises(ValueError):
             replace(policy, recall_threshold=invalid)
+
+
+def test_confidence_tab_draws_runs_and_selects_one_batch(qapp):
+    from PySide6.QtCore import QPointF, Qt
+    from PySide6.QtTest import QTest
+
+    dashboard = LearningDashboard()
+    catalog = PartitionCatalog()
+    first = LearningRound('old', 1, 2, 0, 1)
+    definition = replace(ActiveLearningClassifierDefinition.create('Lion'), learning_history=(first,))
+    dashboard.render(SimpleNamespace(partitions=catalog, selected_classifier=definition))
+    page = dashboard.confidence
+    dashboard.tabs.setCurrentWidget(page)
+    dashboard.resize(900, 340)
+    dashboard.show()
+    try:
+        qapp.processEvents()
+        assert page.empty.isVisible() and not page.plot.isVisible()
+        train = replace(first, timestamp='train', confidence_counts=(2,) * 50)
+        find = replace(first, timestamp='find', epochs=0, confidence_counts=(3, 1) * 25)
+        definition = replace(definition, learning_history=(first, train, find))
+        dashboard.render(SimpleNamespace(partitions=catalog, selected_classifier=definition))
+        qapp.processEvents()
+        assert page.plot.isVisible() and not page.empty.isVisible()
+        old, new = page.plot.listDataItems()
+        assert old.zValue() < new.zValue()
+        assert sum(old.yData) == pytest.approx(100)
+        assert list(new.yData[:2]) == [3, 1]
+        assert 'Run 3' in page.summary.text()
+
+        def point(x):
+            return page.plot.mapFromScene(page.plot.getViewBox().mapViewToScene(QPointF(x, 1.5)))
+
+        viewport = page.plot.viewport()
+        left = Qt.MouseButton.LeftButton
+        QTest.mousePress(viewport, left, pos=point(.61))
+        for x in (.54, .47, .39):
+            QTest.mouseMove(viewport, point(x), delay=10)
+        QTest.mouseRelease(viewport, left, pos=point(.39))
+        qapp.processEvents()
+        assert page.region.isVisible()
+        assert page.region.getRegion() == pytest.approx((.38, .62))
+        assert page.take_range(definition.classifier_id) == range(19, 31)
+        assert page.take_range(definition.classifier_id) is None
+        assert not page.region.isVisible()
+
+        QTest.mouseClick(viewport, left, pos=point(.71))
+        assert page.clear_button.isEnabled()
+        page.clear_button.click()
+        assert page.take_range(definition.classifier_id) is None
+        QTest.mouseClick(viewport, left, pos=point(.71))
+        dashboard.tabs.setCurrentIndex(0)
+        assert page.take_range(definition.classifier_id) is None
+        dashboard.tabs.setCurrentWidget(page)
+        QTest.mouseClick(viewport, left, pos=point(.71))
+        other = replace(definition, classifier_id='other')
+        dashboard.render(SimpleNamespace(partitions=catalog, selected_classifier=other))
+        assert page.take_range(other.classifier_id) is None
+    finally:
+        dashboard.close()
+
+
+def test_all_plots_follow_selected_run_and_new_branch(qapp):
+    from src.LearningMetrics import EpochRecall
+    from src.EmbeddingCorpus import EmbeddingSpaceKey
+    from src.CanonicalChunkGrid import CanonicalChunkGrid
+    from src.LearningMetrics import positive_sets
+
+    ctx = SimpleNamespace(space=EmbeddingSpaceKey('p', 'm'), grid=CanonicalChunkGrid(5),
+                          packets={'a': SimpleNamespace(audio_content_id='a', duration=50, audio_paths=['/a.wav'])})
+    catalog = PartitionCatalog().create(ctx, 'Lion', start=0, end=50)
+    part = catalog.get(1)
+    catalog = catalog.replace_partition(part.label(part.refs, 'Lion', 'present'))
+    key = positive_sets(catalog.tests)[0].key
+    rows = tuple(LearningRound(str(n), 1, 1, 0, 1, kappa=n/10, entropy=n/10,
+                               tests=(EpochRecall(key, 10, (n,)),), confidence_counts=(n, 1)*25,
+                               parent_run=parent) for n, parent in enumerate((0, 1, 2, 1), 1))
+    definition = replace(ActiveLearningClassifierDefinition.create('Lion'), learning_history=rows)
+    model = SimpleNamespace(partitions=catalog, selected_classifier=definition)
+    dashboard = LearningDashboard()
+    dashboard.show()
+    try:
+        for number, path in ((3, [1, 2, 3]), (1, [1]), (4, [1, 4]), (0, [])):
+            model.selected_classifier = replace(definition, active_run=number)
+            dashboard.render(model, available=range(5))
+            dashboard.tabs.setCurrentIndex(1)
+            assert dashboard.results.rowCount() == dashboard.history.rowCount() == len(path)
+            for i, n in enumerate(reversed(path)):
+                for table in (dashboard.results, dashboard.history):
+                    assert table.item(i, 0).text() == f'{n} · Train'
+            if path:
+                assert list(dashboard.recall_curve.yData) == pytest.approx([n*10 for n in path])
+                assert list(dashboard.entropy_curve.yData) == [n/10 for n in path]
+                assert list(dashboard.kappa_curve.yData) == [n/10 for n in path]
+            else:
+                assert dashboard.kappa_curve.yData is None
+                assert dashboard.recall_curve.yData is None
+            dashboard.tabs.setCurrentWidget(dashboard.confidence)
+            qapp.processEvents()
+            assert len(dashboard.confidence.plot.listDataItems()) == len(path)
+            if path:
+                assert f'Run {number}' in dashboard.confidence.summary.text()
+            graph = dashboard.runs.scroll.widget()
+            assert graph.path == set(path)
+            assert graph.group.button(4).y() > graph.group.button(2).y()
+    finally:
+        dashboard.close()

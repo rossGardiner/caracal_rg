@@ -6,15 +6,22 @@ from dataclasses import replace
 
 from src.ActiveLearner import ActiveLearningRoundResult
 from src.LearningEdits import set_labels, skip_candidate
-from src.LearningMetrics import LearningRound, EpochRecall, positive_sets
+from src.LearningMetrics import LearningRound, EpochRecall, evaluate_probe, positive_sets
 from src.ReviewSession import ReviewSession
 from src.ModelLibrary import ModelLibrary, refinement_definition, validate_state
 
 
-def run_and_commit_round(store, definitions, definition, learner, *, find_examples, train, progress_callback, test_partitions=()):
+def run_and_commit_round(store, definitions, definition, learner, *, find_examples, train,
+                         progress_callback, test_partitions=(), preferred_bins=None):
     store.assert_current()
-    result = learner.run_round(find_examples=find_examples, train=train,
-                               probe_refs=definition.learning_probes, progress_callback=progress_callback)
+    probe = definition.learning_probes
+    if (definition.active_run and not probe.predictions and learner.classifier.is_fitted
+            and definition.learning_history[definition.active_run - 1].entropy is not None):
+        # Only the last hard predictions are stored. After switching branches,
+        # recover the parent's baseline before fit replaces the selected weights.
+        probe, _, _ = evaluate_probe(learner.corpus, learner.classifier, probe)
+    result = learner.run_round(find_examples=find_examples, train=train, preferred_bins=preferred_bins,
+                               probe_refs=probe, progress_callback=progress_callback)
     if not isinstance(result, ActiveLearningRoundResult):
         raise TypeError("Invalid learning round result")
     row = LearningRound.from_result(definition, result)
@@ -28,6 +35,7 @@ def run_and_commit_round(store, definitions, definition, learner, *, find_exampl
         row = replace(row, tests=tuple(metrics))
     updated = replace(definition,
                       learning_history=definition.learning_history + (row,),
+                      active_run=None,
                       learning_probes=result.probe_refs,
                       learning_label_edits=0 if trained else definition.learning_label_edits,
                       weights_stale=False if trained else definition.weights_stale)
@@ -97,6 +105,9 @@ def save_settings(store, definitions, definition, parameters, pipeline_name):
     if training_changed:
         updated = replace(updated, weights_stale=not architecture_changed and
                           store.has_model_state(definition.classifier_id))
+    if architecture_changed:
+        updated = replace(updated, active_run=0,
+                          learning_probes=replace(updated.learning_probes, predictions=()))
     replacements = tuple(updated if item.classifier_id == updated.classifier_id else item for item in definitions)
     store.save(replacements, clear_model_id=definition.classifier_id if architecture_changed else None)
     return updated

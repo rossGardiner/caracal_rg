@@ -349,7 +349,7 @@ class ActiveLearningController(QObject):
             self.classifier_store, self.model.classifier_definitions, source,
             self.recording_context.space, PipelineController.GUIDED_PIPELINE_NAME), self._publish_new)
 
-    def select_training_run(self, revision):
+    def select_training_run(self, revision, *, run_number=None):
         definition = self.model.selected_classifier
         if definition is None or self.is_busy:
             return
@@ -359,7 +359,7 @@ class ActiveLearningController(QObject):
             self._apply_classifier_change(updated)
 
         self._submit_library("Selecting training run", partial(self.classifier_store.select_revision,
-            definition, revision), publish)
+            definition, revision, run_number=run_number), publish)
 
     @Slot()
     def configure_selected_classifier(self, show_imports=False):
@@ -496,7 +496,7 @@ class ActiveLearningController(QObject):
         )
 
     @Slot()
-    def run_round(self, *, find_examples=True, train=True):
+    def run_round(self, *, find_examples=True, train=True, preferred_bins=None):
         if self.is_busy:
             return
         if not self.model.is_ready:
@@ -553,6 +553,7 @@ class ActiveLearningController(QObject):
             operations.run_and_commit_round, self.classifier_store, self.model.classifier_definitions,
             self.model.selected_classifier, working,
             find_examples=find_examples, train=train, test_partitions=catalog.tests,
+            preferred_bins=preferred_bins,
             progress_callback=partial(self.round_jobs.report_progress, request_id),
         )
         try:
@@ -562,8 +563,8 @@ class ActiveLearningController(QObject):
             self._round_failed(request_id, str(exc))
 
     @Slot()
-    def find_examples(self):
-        self.run_round(train=False)
+    def find_examples(self, *, preferred_bins=None):
+        self.run_round(train=False, preferred_bins=preferred_bins)
 
     @Slot()
     def label_current_candidate_positive(self):

@@ -139,6 +139,23 @@ def verify_classifier_models(root: Path, expected: tuple[str, ...] = ("Lion.audi
     return names
 
 
+def splash_args(platform: str) -> list[str]:
+    """Render once during the build. Only the bootloader displays this PNG."""
+    if platform.startswith("macos"):
+        return []  # PyInstaller does not support a splash on macOS.
+
+    from PySide6.QtGui import QGuiApplication
+    from src.StartupSplash import splash_image
+
+    app = QGuiApplication.instance() or QGuiApplication(["build", "-platform", "offscreen"])
+    image = splash_image(app)
+    path = ROOT / "build" / "startup.png"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if not image.save(str(path)):
+        raise SystemExit(f"Cannot write startup image to {path}")
+    return ["--splash", str(path)]
+
+
 def bundle(platform: str, model: Path) -> Path:
     # Real user recordings and embedding caches are referenced by path, not bundled.
     # Only the small synthetic sample dataset is packaged into the application.
@@ -171,6 +188,7 @@ def bundle(platform: str, model: Path) -> Path:
         # Keep support files beside the executable on Windows/Linux. macOS
         # .app bundles retain their native Contents/Frameworks layout.
         *([] if platform.startswith("macos") else ["--contents-directory", "."]),
+        *splash_args(platform),
         "--name", NAME,
         "--paths", str(ROOT),
         "--add-data", f"{model}{os.pathsep}assets",
@@ -253,6 +271,8 @@ def main() -> None:
         "windows-x64", "linux-x64", "macos-arm64", "macos-x64"
     ))
     args = parser.parse_args()
+    # The offscreen smoke test has no display for the bootloader's Tk window.
+    os.environ["PYINSTALLER_SUPPRESS_SPLASH_SCREEN"] = "1"
     ensure_parser_available()
     model = ensure_model_available()
     executable = bundle(args.platform, model)

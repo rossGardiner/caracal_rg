@@ -37,7 +37,12 @@ class Spectrogram(QWidget):
         # ==================================================
 
         self.plot = pg.PlotWidget(background=PlotStyle.PAPER)
-        self.plot.setTitle("Spectrogram", color=PlotStyle.TEXT, size="10pt", bold=True)
+        self._band = None
+        self._nyquist = None
+        self.plot.setMouseEnabled(x=False, y=True)
+        self.plot.hideButtons()
+        self.plot.setMenuEnabled(False)
+        self.plot.getViewBox().sigRangeChangedManually.connect(self._remember_band)
         PlotStyle.style_axes(self.plot.getPlotItem())
         self.plot.setLabel("bottom", "Time", units="s", color=PlotStyle.TEXT)
         self.plot.setLabel("left", "Frequency", units="Hz", color=PlotStyle.TEXT)
@@ -109,31 +114,36 @@ class Spectrogram(QWidget):
         the Qt GUI thread.
         """
 
+        self.plot.setTitle("Spectrogram", color=PlotStyle.TEXT, size="10pt", bold=True)
         self.image.setImage(
             result.image,
             autoLevels=True,
         )
 
-        self.image.setRect(
-            QRectF(
-                0,
-                0,
-                result.duration_s,
-                result.max_frequency_hz,
-            )
-        )
+        # ImageItem takes pixel edges. Put DC and the first frame at zero.
+        rows, frames = result.image.shape
+        bin_hz = result.max_frequency_hz / (rows - 1)
+        step = result.frame_step_s
+        x = -step / 2 if step else 0
+        width = frames * step if step else result.duration_s
+        self.image.setRect(QRectF(x, -bin_hz / 2, width, rows * bin_hz))
+        if self._nyquist != result.max_frequency_hz:
+            self._band = None
+        self._nyquist = result.max_frequency_hz
+        self._duration = result.duration_s
+        self.plot.setLimits(xMin=0, xMax=self._duration, yMin=0, yMax=self._nyquist,
+                            minYRange=bin_hz)
+        self.plot.setXRange(0, self._duration, padding=0)
+        self.plot.setYRange(*(self._band or (0, self._nyquist)), padding=0)
 
-        self.plot.setXRange(
-            0,
-            result.duration_s,
-            padding=0,
-        )
+    def _remember_band(self, *_):
+        # Keep the same frequency band while stepping through similar clips.
+        self._band = tuple(self.plot.viewRange()[1])
 
-        self.plot.setYRange(
-            0,
-            result.max_frequency_hz,
-            padding=0,
-        )
+    def reset_view(self):
+        self._band = None
+        if self.image.image is not None:
+            self.plot.setRange(xRange=(0, self._duration), yRange=(0, self._nyquist), padding=0)
 
     def set_playback_duration(self, duration_s):
         """Enable seeking for a playable clip, or disable it with None."""
@@ -247,3 +257,4 @@ class Spectrogram(QWidget):
     ):
         self.set_playback_duration(None)
         self.image.clear()
+        self.plot.setTitle("Spectrogram", color=PlotStyle.TEXT, size="10pt", bold=True)

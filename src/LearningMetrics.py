@@ -1,4 +1,5 @@
 """Small, serialisable active-learning diagnostics; no GUI or model dependencies."""
+from bisect import bisect_right
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 import math
@@ -14,6 +15,18 @@ PROBE_SCHEME = "uniform-holdout-v1"
 # Limit input matrix size, including for high-dimensional audio embeddings.
 MAX_DIAGNOSTIC_BATCH_BYTES = 8 * 1024 * 1024
 MAX_SCORING_BATCH_BYTES = 32 * 1024 * 1024
+# Persisted bins are [0, .02), [.02, .04), ... [.98, 1].
+CONFIDENCE_BINS = 50
+CONFIDENCE_EDGES = tuple(i / CONFIDENCE_BINS for i in range(CONFIDENCE_BINS + 1))
+# The classifier emits float32. Its representation of .52, for example,
+# falls just below the Python float. Both must enter the bin starting at .52.
+_BIN_STARTS = tuple(min(edge, float(np.float32(edge))) for edge in CONFIDENCE_EDGES[1:-1])
+
+
+def confidence_bin(score):
+    if not 0 <= score <= 1:
+        raise ValueError("Invalid classifier score")
+    return bisect_right(_BIN_STARTS, score)
 
 
 def bounded_batch_size(requested, dimension, byte_limit):
@@ -320,11 +333,18 @@ class LearningRound:
     label_edits: int = 0
     evaluation: PartitionEvaluation | None = None
     tests: tuple[EpochRecall, ...] = ()
+    confidence_counts: tuple[int, ...] = ()
+    # One-based index in the append-only history. Zero starts a path.
+    # Projects saved before branching implicitly follow the preceding row.
+    parent_run: int | None = None
 
     def __post_init__(self):
         if any(not isinstance(n, int) or n < 0 for n in
                (self.positives, self.negatives, self.imported, self.epochs, self.bootstrap, self.label_edits)):
             raise ValueError('Invalid learning round counts')
+        if self.confidence_counts and (len(self.confidence_counts) != CONFIDENCE_BINS or
+                any(type(n) is not int or n < 0 for n in self.confidence_counts)):
+            raise ValueError('Invalid confidence distribution')
         # Older Train runs stored one entry per epoch. Keep those histories intact.
         if any(not test.hits or len(test.hits) not in (1, self.epochs) for test in self.tests):
             raise ValueError('Incomplete test history')
@@ -337,11 +357,12 @@ class LearningRound:
     @classmethod
     def from_result(cls, definition, result):
         return cls(timestamp=datetime.now(timezone.utc).isoformat(),
+                   parent_run=definition.current_run,
                    positives=definition.human_positive_count, negatives=definition.negative_count,
                    imported=definition.imported_count,
                    epochs=definition.classifier_parameters.epochs if result.training is not None else 0,
                    bootstrap=len(result.bootstrap_negative_refs), kappa=result.kappa,
-                   entropy=result.entropy,
+                   entropy=result.entropy, confidence_counts=result.confidence_counts,
                    review=review_counts(result.review_queue, lambda ref: None),
                    label_edits=definition.learning_label_edits, evaluation=getattr(result, "evaluation", None))
 
@@ -354,6 +375,7 @@ class LearningRound:
         # prediction-change/histogram metrics cannot become Kappa or entropy.
         fields = {key: value for key, value in data.items()
                   if key in cls.__dataclass_fields__ and key not in ('review', 'evaluation')}
+        fields['confidence_counts'] = tuple(data.get('confidence_counts', ()))
         fields['tests'] = tuple(EpochRecall(t['key'], t['total'], tuple(t['hits']), t.get('threshold', 0.5))
                                 for t in data.get('tests', ()))
         if 'review' in data:

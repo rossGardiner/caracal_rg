@@ -473,6 +473,7 @@ def test_find_recall_requires_fitted_model_and_preserves_weights(tmp_path):
 
     item = find(item)
     assert not item.learning_history[-1].tests
+    assert not item.learning_history[-1].confidence_counts
     vectors = np.array([[1., 0.]], dtype=np.float32)
     learner.classifier.fit(vectors, -vectors)
     store.commit_model((item,), 'id', learner.classifier.export_state())
@@ -481,6 +482,9 @@ def test_find_recall_requires_fitted_model_and_preserves_weights(tmp_path):
     assert store.cached_model_revision('id') == revision
     row = store.load()[0].learning_history[-1]
     assert row.epochs == 0 and row.entropy is not None
+    assert row.confidence_counts == item.learning_history[-1].confidence_counts
+    eligible = set(source.refs) - set(part.refs) - set(item.learning_probes.global_refs)
+    assert sum(row.confidence_counts) == len(eligible)
     metric, = row.tests
     sample, = positive_sets(catalog.tests)
     assert metric.hits == (sample.detected(learner.corpus, learner.classifier),)

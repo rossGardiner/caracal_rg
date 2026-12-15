@@ -299,7 +299,7 @@ def test_embeddings_page_selects_named_partition(qapp, monkeypatch):
 
 def test_select_saved_training_run(session, qapp, monkeypatch):
     from dataclasses import replace
-    from PySide6.QtWidgets import QInputDialog
+    from PySide6.QtWidgets import QMessageBox
     from src.ActiveLearningClassifierDefinition import ActiveLearningClassifierDefinition
     from src.LearningMetrics import LearningRound
     torch = pytest.importorskip("torch")
@@ -323,36 +323,51 @@ def test_select_saved_training_run(session, qapp, monkeypatch):
     workspace._setup_timer.stop()
     workspace.pages.setCurrentIndex(2)
     workspace.refresh()
-    button = workspace.learning_dashboard.run_button
-    assert not button.isHidden() and "Run 3" in workspace.learning_dashboard.title()
-    choices = []
+    dashboard = workspace.learning_dashboard
+    dashboard.tabs.setCurrentWidget(dashboard.runs)
+    graph = dashboard.runs.scroll.widget()
+    assert "Run 3" in dashboard.title()
+    assert graph.group.button(2).isEnabled()  # Find uses Run 1's weights.
+    assert not dashboard.runs.use.isEnabled()
+    graph.group.button(1).click()
+    assert dashboard.runs.use.isEnabled()
+    prompts = []
+    answers = iter((QMessageBox.StandardButton.Cancel, QMessageBox.StandardButton.Yes))
 
-    def choose(parent, title, message, labels, index, editable):
-        choices.extend(labels)
-        return "Run 1", True
+    def confirm(parent, title, message, *args):
+        prompts.append(message)
+        return next(answers)
 
-    monkeypatch.setattr(QInputDialog, "getItem", choose)
-    button.click()
+    monkeypatch.setattr(QMessageBox, "question", confirm)
+    dashboard.runs.use.click()
+    assert 'new branch' in prompts[0] and 'Run 1' in prompts[0]
+    assert store.cached_model_revision(cid) == dict(store.training_runs(item))[3]
+    assert dashboard.history.rowCount() == 3
+    dashboard.runs.use.click()
     deadline = time.monotonic() + 5
     while "Run 1" not in workspace.learning_dashboard.title() and time.monotonic() < deadline:
         qapp.processEvents()
         time.sleep(.005)
     qapp.processEvents()
     assert store.cached_model_revision(cid) == dict(store.training_runs(item))[1]
-    assert choices == ["Run 3", "Run 1", "Original model"]
+    assert dashboard.history.rowCount() == 1
+    assert not dashboard.runs.use.isEnabled()
     assert "Run 1" in workspace.learning_dashboard.title()
     assert session.learning.model.learner is None
     reopened = type(store)(store.path)
     saved, = reopened.load()
     assert saved.learning_history == item.learning_history
+    assert saved.run_path == (1,)
     assert reopened.load_model_state(cid)["model_state"]["network.bias"].item() == 1
     runs = dict(reopened.training_runs(saved))
     with pytest.raises(ValueError):
         reopened.select_revision(saved, "unknown")
-    reopened.select_revision(saved, runs[3])
+    saved = reopened.select_revision(saved, runs[3])
+    assert saved.run_path == (1, 2, 3)
     assert reopened.load_model_state(cid)["model_state"]["network.bias"].item() == 3
     assert len(reopened.revision_ids(cid)) == 3
-    reopened.select_revision(saved, runs[0])
+    saved = reopened.select_revision(saved, runs[0])
+    assert saved.run_path == ()
     assert reopened.load_model_state(cid)["model_state"]["network.bias"].item() == 0
 
 

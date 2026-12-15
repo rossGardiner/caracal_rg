@@ -77,6 +77,7 @@ class ActiveLearningClassifierDefinition:
     author: str = ""
     parent_model: str | None = None
     parent_revision: str | None = None
+    active_run: int | None = None  # None follows the most recently appended row.
 
     def __post_init__(self):
         if self.pipeline_signature is not None:
@@ -119,6 +120,11 @@ class ActiveLearningClassifierDefinition:
         if not all(isinstance(row, LearningRound) for row in history) or not isinstance(self.learning_probes, ProbeRefs):
             raise TypeError("Invalid learning history")
         object.__setattr__(self, "learning_history", history)
+        if type(self.current_run) is not int or not 0 <= self.current_run <= len(history):
+            raise ValueError("Invalid active run")
+        for number, parent in enumerate(self.run_parents, 1):
+            if type(parent) is not int or not 0 <= parent < number:
+                raise ValueError("A run must follow an earlier run or start a new path")
         labels = tuple(self.labels)
         if not all(isinstance(item, LabelledEmbedding) for item in labels):
             raise TypeError("labels must contain LabelledEmbedding objects")
@@ -184,6 +190,26 @@ class ActiveLearningClassifierDefinition:
         if label is BinaryLabel.NEGATIVE:
             return self._negative_labels
         raise ValueError("Unknown label category")
+
+    @property
+    def current_run(self):
+        return len(self.learning_history) if self.active_run is None else self.active_run
+
+    @property
+    def run_parents(self):
+        return tuple(index if row.parent_run is None else row.parent_run
+                     for index, row in enumerate(self.learning_history))
+
+    @property
+    def run_path(self):
+        """Original run numbers, oldest first, without unrelated branches."""
+        parents = self.run_parents
+        path = []
+        number = self.current_run
+        while number:
+            path.append(number)
+            number = parents[number - 1]
+        return tuple(reversed(path))
 
     def with_binding(
         self,
@@ -276,6 +302,7 @@ class ActiveLearningClassifierDefinition:
             "imported_examples": [item.to_dict() for item in self.imported_examples],
             "weights_stale": self.weights_stale,
             "learning_history": [row.to_dict() for row in self.learning_history],
+            "active_run": self.active_run,
             "learning_probes": self.learning_probes.to_dict(),
             "learning_label_edits": self.learning_label_edits,
             "pipeline_signature": self.pipeline_signature,
@@ -326,6 +353,7 @@ class ActiveLearningClassifierDefinition:
                 imported_examples=tuple(ImportedPositiveExamples.from_dict(item) for item in payload.get("imported_examples", [])),
                 weights_stale=payload.get("weights_stale", False),
                 learning_history=tuple(LearningRound.from_dict(row) for row in payload.get("learning_history", ())),
+                active_run=payload.get("active_run"),
                 learning_probes=ProbeRefs.from_dict(payload.get("learning_probes", {})),
                 learning_label_edits=payload.get("learning_label_edits", 0),
                 pipeline_signature=payload.get("pipeline_signature"),

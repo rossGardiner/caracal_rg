@@ -12,7 +12,7 @@ from src.BinaryEmbeddingClassifier import (
     BinaryEmbeddingClassifier,
 )
 from src.EmbeddingCorpus import EmbeddingCorpus, EmbeddingRef, RefExclusions
-from src.LearningMetrics import (ProbeRefs, select_probe_refs, evaluate_probe,
+from src.LearningMetrics import (CONFIDENCE_BINS, confidence_bin, ProbeRefs, select_probe_refs, evaluate_probe,
                                  bounded_batch_size, MAX_SCORING_BATCH_BYTES)
 
 
@@ -158,6 +158,7 @@ class ActiveLearningRoundResult:
     probe_refs: ProbeRefs = ProbeRefs()
     kappa: Optional[float] = None
     entropy: Optional[float] = None
+    confidence_counts: tuple[int, ...] = ()
 
 
 class ActiveLearner:
@@ -263,13 +264,16 @@ class ActiveLearner:
         learner._labels = dict(self._labels)
         return learner
 
-    def run_round(self, progress_callback=None, *, find_examples=True, probe_refs=ProbeRefs(), train=True):
+    def run_round(self, progress_callback=None, *, find_examples=True, probe_refs=ProbeRefs(),
+                  train=True, preferred_bins=None):
         """Train from current labels and produce a fresh review queue.
 
         A fitted head can also produce a review queue without positive labels.
         Set find_examples=False to fit labels without rescoring the corpus.
         Set train=False to find examples with existing weights, or sample at random
         before the first positive label.
+        preferred_bins is a one-batch range of confidence bins. Draw uniformly
+        from it first, then use the configured policy for any remaining places.
 
         ``progress_callback`` is optional and receives
         :class:`ActiveLearningProgress` values.  It is intentionally a plain
@@ -331,13 +335,14 @@ class ActiveLearner:
         if (not train or not self.positive_count) and self.classifier.is_fitted and find_examples:
             # A pretrained head can propose examples before any positive labels
             # exist. No pseudo-labels, optimisation or weight writes are needed.
-            review_queue, scored_count = self._score_corpus(progress_callback, total=total, reserved=reserved)
+            review_queue, counts = self._score_corpus(
+                progress_callback, total=total, reserved=reserved, preferred_bins=preferred_bins)
             probe_refs, kappa, entropy = self._evaluate_probe(probe_refs, progress_callback)
             self._last_result = ActiveLearningRoundResult(
                 training=None,
                 bootstrap_negative_refs=(),
                 review_queue=review_queue,
-                scored_unlabelled_count=scored_count,
+                scored_unlabelled_count=sum(counts), confidence_counts=counts,
                 probe_refs=probe_refs, kappa=kappa, entropy=entropy,
             )
             return self._last_result
@@ -389,15 +394,15 @@ class ActiveLearner:
         del positive_batch, human_negative_batch, bootstrap_batch, matrices
         del positive_vectors, negative_vectors
         probe_refs, kappa, entropy = self._evaluate_probe(probe_refs, progress_callback)
-        review_queue, scored_count = (self._score_corpus(
-            progress_callback=progress_callback, total=total, reserved=reserved,
-        ) if find_examples else ((), 0))
+        review_queue, counts = (self._score_corpus(
+            progress_callback, total=total, reserved=reserved, preferred_bins=preferred_bins,
+        ) if find_examples else ((), ()))
 
         self._last_result = ActiveLearningRoundResult(
             training=training,
             bootstrap_negative_refs=bootstrap_refs,
             review_queue=review_queue,
-            scored_unlabelled_count=scored_count,
+            scored_unlabelled_count=sum(counts), confidence_counts=counts,
             probe_refs=probe_refs, kappa=kappa, entropy=entropy,
         )
         return self._last_result
@@ -447,8 +452,8 @@ class ActiveLearner:
         )
         return tuple(human_refs), bootstrap_batch
 
-    def _score_corpus(self, progress_callback=None, *, total=None, reserved=()):
-        selector = _ReviewSelector(self.parameters)
+    def _score_corpus(self, progress_callback=None, *, total=None, reserved=(), preferred_bins=None):
+        selector = _ReviewSelector(self.parameters, preferred_bins=preferred_bins)
         labelled = RefExclusions(self.labelled_refs, reserved)
 
         self._emit_progress(
@@ -473,7 +478,7 @@ class ActiveLearner:
                 if ref not in labelled:
                     selector.add(ref, float(probability))
 
-        return selector.build_queue(), selector.seen_count
+        return selector.build_queue(), tuple(selector.confidence_counts)
 
     @staticmethod
     def _emit_progress(callback, stage, *, completed, total=None):
@@ -532,8 +537,16 @@ class _BoundedBest:
 class _ReviewSelector:
     """Bounded-memory uncertainty/positive/random candidate selector."""
 
-    def __init__(self, parameters: ActiveLearningParameters):
+    def __init__(self, parameters: ActiveLearningParameters, *, preferred_bins=None):
         self.parameters = parameters
+        self.confidence_counts = [0] * CONFIDENCE_BINS
+        self._preferred_bins = preferred_bins
+        if preferred_bins is not None:
+            if (not isinstance(preferred_bins, range) or preferred_bins.step != 1
+                    or not 0 <= preferred_bins.start < preferred_bins.stop <= CONFIDENCE_BINS):
+                raise ValueError("Invalid confidence range")
+            self._preferred = _BoundedBest(parameters.review_queue_size)
+            self._preferred_rng = random.Random(parameters.random_seed)
         reserve_size = parameters.review_queue_size * 2
         self._uncertain = _BoundedBest(reserve_size)
         self._positive = _BoundedBest(reserve_size)
@@ -543,6 +556,12 @@ class _ReviewSelector:
         self.seen_count = 0
 
     def add(self, ref: EmbeddingRef, probability: float):
+        index = confidence_bin(probability)
+        self.confidence_counts[index] += 1
+        if self._preferred_bins is not None and index in self._preferred_bins:
+            # Independent random priorities give a uniform sample without
+            # replacement, using at most one extra batch of references.
+            self._preferred.add(self._preferred_rng.random(), ref, probability)
         self.seen_count += 1
         uncertainty = abs(
             probability - self.parameters.uncertainty_decision_boundary
@@ -556,9 +575,13 @@ class _ReviewSelector:
             self.parameters.review_queue_size,
             self.seen_count,
         )
-        counts = self._bucket_counts(target_size)
         selected = set()
         queue = []
+        if self._preferred_bins is not None:
+            self._take(queue, selected, self._preferred.best_first(), target_size, ReviewReason.RANDOM)
+            if len(queue) == target_size:
+                return tuple(queue)
+        counts = self._bucket_counts(target_size - len(queue))
 
         self._take(
             queue,

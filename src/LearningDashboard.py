@@ -3,11 +3,12 @@ import pyqtgraph as pg
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QAbstractItemView, QGroupBox, QHeaderView, QSizePolicy, QHBoxLayout,
-    QWidget, QPushButton, QVBoxLayout, QTabWidget, QLabel, QComboBox, QTableWidget, QTableWidgetItem,
+    QWidget, QVBoxLayout, QTabWidget, QLabel, QComboBox, QTableWidget, QTableWidgetItem,
 )
 
 from src import PlotStyle
-from src.ApplicationIcons import icon
+from src.RunTree import RunTree, run_name
+from src.ConfidencePlot import ConfidencePlot
 from src.LearningMetrics import finite_curve_data, positive_sets
 
 
@@ -92,10 +93,7 @@ class LearningDashboard(QGroupBox):
         self._history = ()
         self._samples = {}
         self.tabs = QTabWidget()
-        self.run_button = QPushButton(icon('switch'), "Select run…")
-        self.run_button.setToolTip("Choose saved weights for Find, detections and further training")
-        self.tabs.setCornerWidget(self.run_button)
-        self.run_button.hide()
+        self._numbers = ()
         outer = QVBoxLayout(self)
         outer.setContentsMargins(8, 4, 8, 8)
         outer.addWidget(self.tabs)
@@ -146,6 +144,10 @@ class LearningDashboard(QGroupBox):
         panels.addWidget(self.results, 1)
         self.partition.currentIndexChanged.connect(self._show_test)
         self.tabs.currentChanged.connect(self._show_test)
+        self.confidence = ConfidencePlot()
+        self.tabs.addTab(self.confidence, 'Confidence')
+        self.runs = RunTree()
+        self.tabs.addTab(self.runs, 'Runs')
 
     def _show_test(self):
         if self.tabs.currentIndex() != 1:
@@ -174,7 +176,7 @@ class LearningDashboard(QGroupBox):
             cutoff = '—' if threshold is None else f'{threshold:.2f}'
             number = runs[-1-i]
             action = 'Train' if self._history[number - 1].epochs else 'Find'
-            _set_row(self.results, i, (f'{number} · {action}', *values, cutoff))
+            _set_row(self.results, i, (f'{self._numbers[number - 1]} · {action}', *values, cutoff))
         if not sample:
             self.status.setText('No Test partitions with labelled positives.')
         elif not hits or thresholds[-1] is None:
@@ -184,21 +186,35 @@ class LearningDashboard(QGroupBox):
         else:
             self.status.setText(f'{hits[-1]:,} of {total:,} labelled positives detected at ≥ {thresholds[-1]:.2f}')
 
-    def render(self, model):
+    def render(self, model, *, available=()):
         definition = model.selected_classifier
         self.setVisible(definition is not None)
         if definition is None:
             self._last_key = None
+            self.confidence.set_history(None, ())
             return
-        history = definition.learning_history
+        self.runs.render(definition, available)
+        current = definition.current_run
+        name = run_name(current) if current or 0 in available else ''
+        self.setTitle(f"Learning progress — {name}" if name else "Learning progress")
+        numbers = definition.run_path
+        history = tuple(definition.learning_history[n - 1] for n in numbers)
         # Review edits replace the history tuple without changing measured results.
-        key = (definition.classifier_id, tuple((r.timestamp, r.epochs, r.tests, r.kappa, r.entropy,
+        key = (definition.classifier_id, numbers, tuple((r.timestamp, r.epochs, r.tests, r.kappa, r.entropy, r.confidence_counts,
                                                r.positives, r.negatives, r.imported, r.bootstrap)
                                               for r in history))
         if key == self._last_key and model.partitions is self._catalog:
             return
         self._last_key = key
         self._history = history
+        self._numbers = numbers
+        self.confidence.set_history(definition.classifier_id, zip(numbers, history))
+        # Pack the path into consecutive positions, while keeping stable run
+        # numbers on both axes and in the tables even after a large rollback.
+        stride = max(1, (len(numbers) + 6) // 7)
+        ticks = [(i, str(numbers[i - 1])) for i in range(len(numbers), 0, -stride)]
+        for graph in (self.metrics_plot, self.recall_plot):
+            graph.getAxis('bottom').setTicks([list(reversed(ticks))])
         if self._catalog is not model.partitions:
             self._catalog = model.partitions
             self._samples = {s.key: s for s in positive_sets(self._catalog.tests)}
@@ -215,7 +231,7 @@ class LearningDashboard(QGroupBox):
         self.metrics_plot.setXRange(.5, max(1.5, len(history) + .5), padding=0)
         self.history.setRowCount(len(history))
         for index, row in enumerate(reversed(history)):
-            run = f"{len(history) - index} · {'Train' if row.epochs else 'Find'}"
+            run = f"{numbers[-1-index]} · {'Train' if row.epochs else 'Find'}"
             _set_row(self.history, index, (run, row.positives + row.imported,
                                           row.negatives, _number(row.kappa), _number(row.entropy)),
                      (row.timestamp + (' · Training' if row.epochs else ' · Find only'),

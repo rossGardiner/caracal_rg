@@ -4,6 +4,7 @@ A revision and its definition are committed together. Published inference
 packages are separate files and are never modified by this store.
 """
 from contextlib import contextmanager
+from dataclasses import replace
 from io import BytesIO
 import json
 from pathlib import Path
@@ -64,6 +65,7 @@ class ActiveLearningClassifierStore:
             for cid, revision in db.execute('SELECT classifier_id, id FROM revisions ORDER BY rowid'):
                 history.setdefault(cid, []).append(revision)
         self._history = {cid: tuple(ids) for cid, ids in history.items()}
+        definitions = tuple(self._restore_run(item, revisions[item.classifier_id]) for item in definitions)
         self._validate_unique(definitions)
         self._generation = generation
         self._definitions = definitions
@@ -109,15 +111,38 @@ class ActiveLearningClassifierStore:
             return ()  # Never guess when legacy history is incomplete.
         return tuple(zip(runs, ids))
 
-    def select_revision(self, definition, revision):
+    def run_revisions(self, definition):
+        """Find reuses its parent's weights. A random start has no revision."""
+        revisions = dict(self.training_runs(definition))
+        for number, parent in enumerate(definition.run_parents, 1):
+            if not definition.learning_history[number - 1].epochs and parent in revisions:
+                revisions[number] = revisions[parent]
+        return revisions
+
+    def _restore_run(self, definition, revision):
+        # Older projects only stored the selected weights. Respect an earlier
+        # selection when the recorded Train rows map unambiguously to revisions.
+        if revision is not None:
+            runs = self.run_revisions(definition)
+            if runs and runs.get(definition.current_run) != revision:
+                number = next((n for n, rev in self.training_runs(definition) if rev == revision), None)
+                if number is not None:
+                    return replace(definition, active_run=number,
+                                   learning_probes=replace(definition.learning_probes, predictions=()))
+        return definition
+
+    def select_revision(self, definition, revision, *, run_number=None):
         """Switch the active pointer without copying or deleting saved weights."""
         import torch
-        from dataclasses import replace
         from src.ModelLibrary import validate_state
 
         cid = definition.classifier_id
         if definition not in self._definitions or revision not in self._history.get(cid, ()):
             raise ValueError("Unknown training run for this classifier")
+        if run_number is None:
+            run_number = next((n for n, rev in self.training_runs(definition) if rev == revision), None)
+        if self.run_revisions(definition).get(run_number) != revision:
+            raise ValueError("Saved weights do not match this run")
         with self._database() as db:
             row = db.execute('SELECT weights, metadata FROM revisions WHERE classifier_id=? AND id=?',
                              (cid, revision)).fetchone()
@@ -129,7 +154,7 @@ class ActiveLearningClassifierStore:
                 or metadata['classifier_parameters']['hidden_dimension'] != hidden):
             raise ValueError("This run used a different pipeline or network architecture")
         validate_state(torch.load(BytesIO(row[0]), map_location='cpu', weights_only=True), hidden)
-        updated = replace(definition, weights_stale=False,
+        updated = replace(definition, weights_stale=False, active_run=run_number,
                           learning_probes=replace(definition.learning_probes, predictions=()))
         items = tuple(updated if item.classifier_id == cid else item for item in self._definitions)
         self._commit(items, activate=(cid, revision))

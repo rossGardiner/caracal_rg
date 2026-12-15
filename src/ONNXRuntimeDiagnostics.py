@@ -1,88 +1,84 @@
-"""ONNX Runtime provider diagnostics used by the Tools menu.
-
-Provider enumeration is not hardware detection and does not verify that a model
-can run on a reported provider.  Keep selection consistent with EmbeddingsCreator.
-"""
-
+"""Check the embedding model with a silent chunk, without reading recordings."""
 from dataclasses import dataclass
+import json
+import logging
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from src.PipelineDefinitions import DEFAULT_EMBEDDING_PIPELINE
+from src.PipelineFactory import PipelineFactory
 
 
 @dataclass(frozen=True)
-class ONNXRuntimeReport:
-    version: str | None
-    available_providers: tuple[str, ...]
-    selected_providers: tuple[str, ...]
-    error: str | None = None
+class EmbeddingCheck:
+    model_path: str
+    use_cuda: bool
+    sample_rate: int
+    samples: int
+
+    @classmethod
+    def from_pipeline(cls, definition=DEFAULT_EMBEDDING_PIPELINE, model_path=None):
+        factory = PipelineFactory()
+        stages = {
+            stage.stage_type: factory.get_stage_type(stage.stage_type).validated_parameters(stage)
+            for stage in definition.stages
+            if stage.stage_type in ("embeddings_creator", "resampler", "audio_buffer_loader")
+        }
+        model = stages["embeddings_creator"]
+        rate = int(stages["resampler"]["target_sample_rate"])
+        duration = stages["audio_buffer_loader"]["chunk_duration_s"]
+        return cls(model["model_path"] if model_path is None else model_path,
+                   model["use_cuda"], rate, round(rate * duration))
 
 
-def embedding_providers(use_cuda: bool, available_providers) -> list[str]:
-    """Match the embedding stage's existing CUDA-or-CPU policy.
-
-    CoreML and other providers can appear in ONNX Runtime but are not selected
-    by Caracal's current embedding stage.
-    """
-    if use_cuda and "CUDAExecutionProvider" in available_providers:
-        return ["CUDAExecutionProvider", "CPUExecutionProvider"]
-    return ["CPUExecutionProvider"]
-
-
-def check_onnx_runtime() -> ONNXRuntimeReport:
-    """Inspect this Python environment without loading a model or probing hardware."""
-    try:
-        import onnxruntime as ort  # Imported only when diagnostics are opened.
-
-        providers = tuple(ort.get_available_providers())
-        return ONNXRuntimeReport(
-            version=str(getattr(ort, "__version__", "Unknown")),
-            available_providers=providers,
-            selected_providers=tuple(embedding_providers(True, providers)),
-        )
-    except Exception as exc:
-        return ONNXRuntimeReport(
-            version=None,
-            available_providers=(),
-            selected_providers=(),
-            error=f"{type(exc).__name__}: {exc}",
-        )
-
-
-def format_report(report: ONNXRuntimeReport) -> str:
-    """Plain text suitable for copying into a support request."""
-    lines = ["Caracal — ONNX Runtime Diagnostics", ""]
-    if report.error:
-        lines.extend([
-            f"ONNX Runtime: Could not load or query ({report.error})",
-            "Check the ONNX Runtime installation and native-library dependencies.",
-            "The diagnostic does not test GPU hardware or load the PERCH model.",
-        ])
-        return "\n".join(lines)
-
-    providers = report.available_providers
-    lines.extend([
-        f"ONNX Runtime version: {report.version}",
-        "Available execution providers:",
-    ])
-    lines.extend(f"  - {provider}" for provider in providers)
-    if not providers:
-        lines.append("  (None reported)")
-    lines.extend([
-        "",
-        "Caracal embedding preference (with 'Use CUDA' enabled):",
-        f"  {', '.join(report.selected_providers)}",
-        "Caracal embedding preference (with 'Use CUDA' disabled):",
-        "  CPUExecutionProvider",
-        "",
-    ])
+def _executed_provider(events):
+    """A registered CUDA provider can still leave every operation on CPU."""
+    providers = set()
+    for event in events:
+        if event.get("cat") != "Node":
+            continue
+        args = event.get("args", {})
+        if not args.get("op_name", "").startswith("Memcpy"):
+            providers.add(args.get("provider"))
     if "CUDAExecutionProvider" in providers:
-        lines.append("CUDA is listed, and Caracal would request it when Use CUDA is enabled.")
-    elif "CoreMLExecutionProvider" in providers:
-        lines.append("CoreML is listed, but this Caracal embedding stage currently selects CPU, not CoreML.")
-    else:
-        lines.append("CUDA is not listed; Caracal's current embedding stage selects CPU.")
-        lines.append("This does not mean the machine has no GPU.")
-    lines.extend([
-        "",
-        "Listed providers do not prove hardware availability or that PERCH inference",
-        "can run on a provider; an ONNX model session was not created.",
-    ])
-    return "\n".join(lines)
+        return "Embeddings tested on NVIDIA GPU (CUDA)."
+    if "CPUExecutionProvider" in providers:
+        return "Embeddings tested on CPU."
+    raise RuntimeError("No execution provider recorded for the embedding")
+
+
+def _run_check(config, directory):
+    import numpy as np
+    from src.AudioBuffer import AudioBuffer
+    from src.AudioPacket import AudioPacket
+    from src.EmbeddingsCreator import EmbeddingsCreator
+
+    creator = EmbeddingsCreator.profiled(
+        config.model_path, config.use_cuda, Path(directory) / "embedding")
+    try:
+        audio = AudioBuffer(packet=AudioPacket(), waveform=np.zeros(config.samples, dtype=np.float32),
+                            sample_rate=config.sample_rate, start_offset_s=0,
+                            valid_samples=config.samples)
+        creator.next_audio(audio)
+    finally:
+        profile = creator.session.end_profiling()
+
+    # ONNX Runtime can silently retry on CPU after a CUDA failure.
+    providers = creator.session.get_providers()
+    if providers == ["CPUExecutionProvider"]:
+        return "Embeddings tested on CPU."
+    if not profile or not Path(profile).is_file():
+        raise RuntimeError("Missing ONNX execution profile")
+    with open(profile, encoding="utf-8") as stream:
+        return _executed_provider(json.load(stream))
+
+
+def check_onnx_runtime(config):
+    try:
+        with TemporaryDirectory() as directory:
+            return _run_check(config, directory)
+    except FileNotFoundError:
+        return "Couldn’t verify embeddings. Check the model file."
+    except Exception:
+        logging.getLogger(__name__).exception("Embedding runtime check failed")
+        return "Couldn’t verify embeddings. See the application log."

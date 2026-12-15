@@ -17,6 +17,7 @@ class QuickReviewView(QWidget):
     existing ActiveLearningController remains the single owner of labels.
     """
 
+    partition_action = Signal(str)
     positive_requested = Signal()
     negative_requested = Signal()
     skip_requested = Signal()
@@ -113,6 +114,13 @@ class QuickReviewView(QWidget):
         self.audio_activity.setRange(0, 0)
         self.audio_activity.hide()
         layout.addWidget(self.audio_activity)
+        zoom = QHBoxLayout()
+        zoom.addWidget(QLabel("Scroll to zoom frequency · Drag to pan"), 1)
+        self.reset_view_button = QPushButton(icon("refresh"), "Reset view")
+        self.reset_view_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.reset_view_button.clicked.connect(self.spectrogram.reset_view)
+        zoom.addWidget(self.reset_view_button)
+        layout.addLayout(zoom)
         layout.addWidget(self.spectrogram, 1)
         layout.addWidget(self.status_label)
         playback = QHBoxLayout()
@@ -128,6 +136,34 @@ class QuickReviewView(QWidget):
         for button in (self.positive_button, self.negative_button, self.skip_button, self.back_button):
             actions.addWidget(button, 1)
         layout.addLayout(actions)
+
+        # These shortcuts belong only to the visible partition toolbar.
+        self.partition_bar = QWidget()
+        review = QVBoxLayout(self.partition_bar)
+        review.setContentsMargins(0, 0, 0, 0)
+        self.partition_info = QLabel()
+        self.partition_info.setWordWrap(True)
+        self.partition_info.setTextFormat(Qt.TextFormat.PlainText)
+        review.addWidget(self.partition_info)
+        bar = QHBoxLayout()
+        review.addLayout(bar)
+        self.partition_buttons = {}
+        for action, label, symbol, key in (
+            ("present", "Present", "check", "P"), ("absent", "Absent", "close", "N"),
+            ("uncertain", "Uncertain", "uncertain", "U"), ("clear", "Clear", "minus", ""),
+            ("skip", "Skip", "skip", "S"), ("back", "Back", "back", "B"),
+        ):
+            button = QPushButton(icon(symbol), label)
+            button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            if key:
+                button.setShortcut(QKeySequence(key))
+                button.setToolTip(f"{label} [{key}]")
+            button.clicked.connect(lambda checked=False, value=action: self.partition_action.emit(value))
+            bar.addWidget(button)
+            self.partition_buttons[action] = button
+        layout.addWidget(self.partition_bar)
+        self.partition_bar.hide()
+        self.partition_ref = None
         self.finish_button = QPushButton("Close review")
         self.finish_button.setIcon(icon("close"))
         self.finish_button.clicked.connect(self.finish_requested.emit)
@@ -138,6 +174,8 @@ class QuickReviewView(QWidget):
 
     def set_detection_mode(self, enabled: bool):
         """Reuse the same player, but never expose training actions for detections."""
+        self.partition_bar.hide()
+        self.partition_ref = None
         self._detection_mode = bool(enabled)
         self.review_progress.hide()
         self.setWindowTitle(
@@ -149,6 +187,14 @@ class QuickReviewView(QWidget):
         self.clear_chunk("Loading spectrogram and audio…", can_skip=False)
         self.set_back_enabled(False)
 
+    def show_partition_actions(self, ref, description, *, can_back):
+        self.partition_ref = ref
+        self.setWindowTitle("Partition review")
+        self.partition_info.setText(description)
+        self.partition_buttons["back"].setEnabled(can_back)
+        self.partition_bar.setEnabled(self.loaded_ref == ref)
+        self.partition_bar.show()
+
     def set_review_progress(self, total, positive, negative, skipped):
         self.review_progress.setVisible(bool(total) and not self._detection_mode)
         self.review_progress.setRange(0, max(1, total))
@@ -159,6 +205,7 @@ class QuickReviewView(QWidget):
         self.position_label.setText(text)
 
     def clear_chunk(self, status: str, *, can_skip: bool, busy=False):
+        self.partition_bar.setEnabled(False)
         self.audio_activity.setVisible(busy)
         self.stop_audio()
         self._audio_chunk = None
@@ -166,6 +213,7 @@ class QuickReviewView(QWidget):
         self._frame_count = 0
         self._sample_rate = 0
         self.playback_time.hide()
+        self.reset_view_button.setEnabled(False)
         self.spectrogram.clear()
         self.status_label.setText(status)
         self.play_button.setEnabled(False)
@@ -179,7 +227,9 @@ class QuickReviewView(QWidget):
         self.stop_audio()
         self._audio_chunk = chunk
         self.loaded_ref = chunk.ref
+        self.partition_bar.setEnabled(self.partition_ref == chunk.ref)
         self.spectrogram.set_result(chunk.spectrogram)
+        self.reset_view_button.setEnabled(True)
         self._sample_rate = int(chunk.audio_buffer.sample_rate)
         self._frame_count = len(chunk.playback_pcm or b"") // PLAYBACK_FRAME_BYTES
         can_play = self._frame_count > 0 and self._sample_rate > 0
@@ -335,5 +385,7 @@ class QuickReviewView(QWidget):
 
     def closeEvent(self, event):
         self.stop_audio()
+        self.partition_ref = None
+        self.partition_bar.hide()
         self.closed.emit()
         super().closeEvent(event)

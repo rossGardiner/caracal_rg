@@ -99,6 +99,7 @@ class MainWindow(QMainWindow):
             from src.ONNXRuntimeDiagnosticsDialog import ONNXRuntimeDiagnosticsDialog
 
             self._onnx_runtime_diagnostics_dialog = ONNXRuntimeDiagnosticsDialog(self)
+        self._onnx_runtime_diagnostics_dialog.refresh()
         self._onnx_runtime_diagnostics_dialog.show()
         self._onnx_runtime_diagnostics_dialog.raise_()
         self._onnx_runtime_diagnostics_dialog.activateWindow()
