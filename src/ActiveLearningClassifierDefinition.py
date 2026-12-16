@@ -211,6 +211,24 @@ class ActiveLearningClassifierDefinition:
             number = parents[number - 1]
         return tuple(reversed(path))
 
+    @property
+    def current_training_run(self):
+        """The weights in use can precede several score-only rounds."""
+        return next((n for n in reversed(self.run_path) if self.learning_history[n - 1].epochs), 0)
+
+    @property
+    def training_parents(self):
+        """Connect each saved model to its nearest trained ancestor in one pass."""
+        model_at = [0]
+        parents = {}
+        for number, parent in enumerate(self.run_parents, 1):
+            ancestor = model_at[parent]
+            if self.learning_history[number - 1].epochs:
+                parents[number] = ancestor
+                ancestor = number
+            model_at.append(ancestor)
+        return parents
+
     def with_binding(
         self,
         *,

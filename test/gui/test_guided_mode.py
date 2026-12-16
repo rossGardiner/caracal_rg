@@ -327,7 +327,8 @@ def test_select_saved_training_run(session, qapp, monkeypatch):
     dashboard.tabs.setCurrentWidget(dashboard.runs)
     graph = dashboard.runs.scroll.widget()
     assert "Run 3" in dashboard.title()
-    assert graph.group.button(2).isEnabled()  # Find uses Run 1's weights.
+    assert graph.group.button(2) is None  # Find uses Run 1's weights.
+    assert graph.parents == {1: 0, 3: 1}
     assert not dashboard.runs.use.isEnabled()
     graph.group.button(1).click()
     assert dashboard.runs.use.isEnabled()
@@ -384,7 +385,7 @@ def test_learning_actions_fit_laptop_window(session, qapp):
     workspace._setup_timer.stop()
     workspace.pages.setCurrentIndex(2)
     workspace.refresh()
-    workspace.learning_dashboard.tabs.setCurrentIndex(1)
+    workspace.learning_dashboard.tabs.setCurrentWidget(workspace.learning_dashboard.test_page)
     window.resize(1228, 650)
     window.show()
     qapp.processEvents()
@@ -397,3 +398,218 @@ def test_learning_actions_fit_laptop_window(session, qapp):
     assert all(button.isVisible() and button.text() and not button.icon().isNull()
                for button in buttons)
     assert workspace.learning_dashboard.recall_plot.isVisible()
+
+
+@pytest.fixture
+def scored_project(session, qapp, monkeypatch):
+    from unittest.mock import Mock
+    import numpy as np
+    from src.ActiveLearner import ActiveLearner, ActiveLearningParameters, BinaryLabel
+    from src.ActiveLearningClassifierDefinition import ActiveLearningClassifierDefinition
+    from src.BinaryEmbeddingClassifier import BinaryEmbeddingClassifier, BinaryClassifierParameters
+    from src.QuickReviewAudio import ReviewChunk
+    from src.SpectrogramData import calculate_spectrogram
+    pytest.importorskip('torch')
+    from src.CanonicalChunkGrid import CanonicalChunkGrid
+    from src.EmbeddingCorpus import EmbeddingBatch, EmbeddingCorpus, EmbeddingRef, EmbeddingSpaceKey
+    from src.LearningMetrics import ProbeRefs
+
+    space = EmbeddingSpaceKey('pipeline', 'model')
+    refs = tuple(EmbeddingRef('a', n) for n in range(115))
+    packet = SimpleNamespace(display_name='AB05', duration=575, misc_metadata={}, lat=None, lon=None, capture_start_time=None,
+                            audio_content_id='audio', audio_paths=['/a.wav'])
+    ctx = SimpleNamespace(space=space, packets={'a': packet}, grid=CanonicalChunkGrid(5))
+    spectrogram = calculate_spectrogram(np.zeros(8000), 8000)
+    ctx.load_chunk = lambda ref: ReviewChunk(ref, SimpleNamespace(sample_rate=8000),
+                                            spectrogram, 0, 1, bytes(16000), False, None)
+    session.review.set_recording_context(ctx)
+    name = PipelineController.GUIDED_PIPELINE_NAME
+    settings = ActiveLearningParameters(review_queue_size=3)
+    item = ActiveLearningClassifierDefinition('id', 'Lion', pipeline_name=name, embedding_space=space,
+        classifier_parameters=BinaryClassifierParameters(epochs=1),
+        active_learning_parameters=settings, learning_probes=ProbeRefs(refs[1:3]))
+    item = item.with_label(refs[0], BinaryLabel.POSITIVE)
+    session.classifier_store.save((item,))
+    controller, w = session.learning, session.workspace
+    model = controller.model
+    model.add_classifier(item)
+    model.partitions = model.partitions.create(ctx, 'Test', start=15, end=25)
+    controller.recording_context = w.recording_context = ctx
+    w.detections.metadata.set_context(ctx)
+
+    def load(space, refs):
+        return EmbeddingBatch(refs, np.array([[.1 if ref.chunk_index < 10 else .7] for ref in refs]).reshape(-1, 1))
+
+    batches = Mock(return_value=(load(space, refs),))
+    source = SimpleNamespace(load_refs=load, iter_batches=batches, iter_refs=lambda space: iter(refs))
+    corpus = EmbeddingCorpus(space=space, source=source)
+    classifier = BinaryEmbeddingClassifier(item.classifier_parameters)
+    classifier.predict_proba = lambda vectors: vectors[:, 0]
+    learner = ActiveLearner(corpus=corpus, classifier=classifier, parameters=settings)
+    learner.label_positive(refs[0])
+    model.set_prepared_context(embedding_space=space, cache_root='.', corpus=corpus, learner=learner)
+    monkeypatch.setattr(controller, 'can_train_here', lambda item: True)
+    monkeypatch.setattr(w, 'refresh', Mock())
+    monkeypatch.setattr(w, '_setup_committed', lambda: True)
+    monkeypatch.setattr(w, '_coverage_now', lambda: SimpleNamespace(chunks=len(refs)))
+    monkeypatch.setitem(w.pipeline.pipeline_definitions, name, {})
+    w._setup_timer.stop()
+    w._restore_step = None
+    w.pages.setCurrentIndex(2)
+    controls, dashboard = w.learning_controls, w.learning_dashboard
+    controls.render(w._learning_action_state()[0], epochs=item.classifier_parameters.epochs)
+    controls.next_round_button.click()
+    assert w._learning.train
+    w._advance_learning()
+    deadline = time.monotonic() + 5
+    while model.round_running and time.monotonic() < deadline:
+        qapp.processEvents()
+        time.sleep(.005)
+    w._advance_learning()
+    assert w._learning is None and not model.round_error
+    assert len(model.review_queue) == 3
+    dashboard.render(model)
+    w._sync_confidence()
+    session.window.show()
+    qapp.processEvents()
+    return session, refs, batches
+
+
+def _wait_for_audio(session, ref, qapp):
+    deadline = time.monotonic() + 5
+    while session.review_view.loaded_ref != ref and time.monotonic() < deadline:
+        qapp.processEvents()
+        time.sleep(.005)
+    assert session.review_view.loaded_ref == ref
+
+
+def test_browse_confidence_without_changing_review(scored_project, qapp):
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    from src.ActiveLearner import BinaryLabel
+
+    session, refs, batches = scored_project
+    w = session.workspace
+    plot = w.learning_dashboard.confidence
+    panel = plot.chunks
+    assert panel.isVisible() and w.learning_controls.review_button.isEnabled()
+    assert not w.learning_controls.review_button.property('primary')
+    assert panel.position.text() == '1–100 of 110'
+    plot._select(35, 35)
+    qapp.processEvents()
+    assert panel.table.rowCount() == 100 and panel.position.text() == '1–100 of 105'
+    assert w.learning_controls.review_button.isEnabled()
+    panel.next.click()
+    assert panel.table.rowCount() == 5
+    assert panel.table.item(0, 1).text() == 'AB05'
+    cell = panel.table.visualItemRect(panel.table.item(0, 1)).center()
+    QTest.mouseClick(panel.table.viewport(), Qt.MouseButton.LeftButton, pos=cell)
+    QTest.mouseDClick(panel.table.viewport(), Qt.MouseButton.LeftButton, pos=cell)
+    _wait_for_audio(session, refs[110], qapp)
+    view = session.review_view
+    assert view.positive_button.isVisible()
+    view.back_button.click()
+    _wait_for_audio(session, refs[109], qapp)
+    view.skip_button.click()
+    _wait_for_audio(session, refs[110], qapp)
+    view.negative_button.click()
+    _wait_for_audio(session, refs[111], qapp)
+    assert session.classifier_store.load()[0].label_for(refs[110]) is BinaryLabel.NEGATIVE
+    assert session.learning.model.review_index == 0 and w.pages.currentIndex() == 2
+    state = w._learning_action_state()[0]
+    assert state.new_examples == state.label_changes == 1
+    view.close()
+    plot._select(5, 5)
+    assert panel.table.rowCount() == 5  # label, probes and Test chunks are excluded
+    assert panel.table.item(0, 2).text() == '25.00'
+    plot._select(15, 20)
+    assert panel.table.rowCount() == 0 and 'No chunks' in panel.status.text()
+    assert not w.learning_controls.review_button.isEnabled()
+    plot.clear_button.click()
+    assert panel.position.text() == '1–100 of 110'
+    assert batches.call_count == 1
+
+
+def test_random_sample_reviews_only_selected_bins_and_preserves_queue(scored_project, qapp):
+    from src.ActiveLearner import BinaryLabel
+    session, refs, batches = scored_project
+    w = session.workspace
+    model = session.learning.model
+    original = model.review_queue
+    plot = w.learning_dashboard.confidence
+    plot._select(5, 5)
+    plot._select(8, 8, additive=True)
+    w.learning_controls.review_button.click()
+    view = session.review_view
+    rows = session.review._browse.rows
+    assert len(rows) == 3 and len({ref for ref, _ in rows}) == 3
+    assert all(ref in refs[5:10] for ref, _ in rows)
+    _wait_for_audio(session, rows[0][0], qapp)
+    view.positive_button.click()
+    _wait_for_audio(session, rows[1][0], qapp)
+    assert model.selected_classifier.label_for(rows[0][0]) is BinaryLabel.POSITIVE
+    assert batches.call_count == 1 and len(model.selected_classifier.learning_history) == 1
+    assert model.review_queue == original and model.review_index == 0
+    view.close()
+    w.learning_controls.review_button.click()
+    assert rows[0][0] not in {ref for ref, _ in session.review._browse.rows}
+    view.close()
+    controls = w.learning_controls
+    assert controls.review_status.text() == 'Range selected'
+    assert controls.review_button.property('primary')
+    plot.clear_button.click()
+    assert controls.review_status.text() == 'Random sample'
+    assert not controls.review_button.property('primary')
+    controls.review_button.click()
+    assert len(session.review._browse.rows) == 3
+    assert model.review_queue == original
+
+
+def test_reopen_confidence_without_creating_another_run(scored_project, qapp, monkeypatch):
+    session, _, batches = scored_project
+    controller = session.learning
+    model = controller.model
+    name = model.bound_pipeline_name
+    w = session.workspace
+    plot = w.learning_dashboard.confidence
+    panel = plot.chunks
+    controller._discard_scores()
+    w._confidence_key = None
+    monkeypatch.setitem(controller._definitions, name, {})
+    monkeypatch.setattr(controller, '_prepare_definition', lambda *_: SimpleNamespace(learner=model.learner))
+    plot._select(5, 5)
+    w._sync_confidence()
+    deadline = time.monotonic() + 5
+    while 'Loading' in panel.status.text() and time.monotonic() < deadline:
+        qapp.processEvents()
+        time.sleep(.005)
+    assert 'Rescored' in panel.status.text()
+    assert panel.table.rowCount() == 5 and batches.call_count == 2
+    assert len(model.selected_classifier.learning_history) == 1
+    w._sync_confidence()
+    assert batches.call_count == 2
+
+
+def test_training_again_uses_current_labels_without_unused_batch_prompt(scored_project, monkeypatch, qapp):
+    from PySide6.QtWidgets import QMessageBox
+    session, _, _ = scored_project
+    w = session.workspace
+    controls = w.learning_controls
+    plot = w.learning_dashboard.confidence
+    plot._select(5, 5)
+    model = session.learning.model
+    before = model.selected_classifier
+    controls.render(w._learning_action_state()[0], epochs=1)
+    assert controls.label_status.text() == '0 newly labelled examples'
+    monkeypatch.setattr(QMessageBox, 'question', lambda *_: QMessageBox.StandardButton.No)
+    controls.next_round_button.click()
+    assert w._learning.train and not plot.selected_bins
+    w._advance_learning()
+    deadline = time.monotonic() + 5
+    while model.round_running and time.monotonic() < deadline:
+        qapp.processEvents()
+        time.sleep(.005)
+    w._advance_learning()
+    assert model.selected_classifier.labels == before.labels
+    assert model.selected_classifier.training_parents == {1: 0, 2: 1}
+    assert w._learning_action_state()[0].label_changes == 0

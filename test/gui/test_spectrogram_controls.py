@@ -122,3 +122,84 @@ def test_partition_review(qapp, player, monkeypatch):
     player.set_detection_mode(False)
     assert player.partition_bar.isHidden()
     panel.deleteLater()
+
+
+@pytest.mark.parametrize('include_png', [True, False])
+def test_save_observation(player, qapp, tmp_path, monkeypatch, include_png):
+    from PySide6.QtWidgets import QFileDialog, QMessageBox
+    from PySide6.QtGui import QImage
+    import soundfile as sf
+
+    assert not player.save_audio_button.isEnabled()
+    chunk = _chunk(16000, SimpleNamespace(recording_id='AB05'))
+    player.set_chunk(chunk)
+    player.show()
+    qapp.processEvents()
+    player.spectrogram.plot.setYRange(0, 500, padding=0)
+    player.include_png.setChecked(include_png)
+    target = tmp_path / 'example'
+    monkeypatch.setattr(QFileDialog, 'getSaveFileName', lambda *a, **kw: (str(target), ''))
+    warnings = []
+    monkeypatch.setattr(QMessageBox, 'warning', lambda *a: warnings.append(a[-1]))
+    player.save_audio_button.click()
+    assert not warnings
+    samples, rate = sf.read(target.with_suffix('.wav'))
+    assert rate == 16000
+    np.testing.assert_allclose(samples, chunk.audio_buffer.waveform, atol=1e-7)
+    assert target.with_suffix('.png').exists() == include_png
+    if include_png:
+        assert not QImage(str(target.with_suffix('.png'))).isNull()
+    assert player.loaded_ref == chunk.ref
+    assert player.spectrogram.plot.viewRange()[1] == pytest.approx([0, 500])
+    assert player.spectrogram.playhead.isVisible()
+    player.clear_chunk('Loading', can_skip=False)
+    assert not player.save_audio_button.isEnabled()
+
+
+def test_declining_png_overwrite_leaves_both_paths_untouched(player, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QFileDialog, QMessageBox
+    player.set_chunk(_chunk(16000, SimpleNamespace(recording_id='AB05')))
+    player.include_png.setChecked(True)
+    wav = tmp_path / 'example.wav'
+    png = wav.with_suffix('.png')
+    png.write_bytes(b'keep')
+    monkeypatch.setattr(QFileDialog, 'getSaveFileName', lambda *a, **kw: (str(wav), ''))
+    monkeypatch.setattr(QMessageBox, 'question', lambda *a: QMessageBox.StandardButton.No)
+    player.save_audio_button.click()
+    assert not wav.exists()
+    assert png.read_bytes() == b'keep'
+
+
+def test_extra_options_adjust_display_and_export_only(player, qapp, tmp_path):
+    from PySide6.QtGui import QImage
+    import soundfile as sf
+
+    chunk = _chunk(16000)
+    samples = chunk.audio_buffer.waveform.copy()
+    player.set_chunk(chunk)
+    player.show()
+    qapp.processEvents()
+    chart = player.spectrogram
+    chart.plot.setYRange(0, 2500, padding=0)
+    low, high = chart.image.getLevels()
+    wav = tmp_path / 'clip.wav'
+    player._write_observation(chunk, wav, tmp_path / 'before.png')
+    menu = player.options_button.menu()
+    menu.popup(player.mapToGlobal(player.rect().center()))
+    qapp.processEvents()
+    assert player.exposure.isVisible() and player.contrast.isVisible()
+    player.exposure.setValue(8)
+    player.contrast.setValue(200)
+    menu.hide()
+    centre = (low + high) / 2 - 8
+    radius = (high - low) / 4
+    expected = [centre - radius, centre + radius]
+    assert chart.image.getLevels() == pytest.approx(expected)
+    player._write_observation(chunk, wav, tmp_path / 'after.png')
+    assert QImage(str(tmp_path / 'before.png')) != QImage(str(tmp_path / 'after.png'))
+    np.testing.assert_allclose(sf.read(wav)[0], samples, atol=1e-7)
+    player.clear_chunk('Loading', can_skip=False)
+    player.set_chunk(chunk)
+    assert chart.image.getLevels() == pytest.approx(expected)
+    player.reset_levels.click()
+    assert chart.image.getLevels() == pytest.approx([low, high])

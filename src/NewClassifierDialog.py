@@ -63,7 +63,7 @@ class NewClassifierDialog(ActiveLearningSettingsDialog):
         self.random_tab = QWidget()
         random_layout = QVBoxLayout(self.random_tab)
         random_layout.setContentsMargins(14, 14, 14, 14)
-        instructions = QLabel('Start without a trained model or example audio. Use Find examples to '
+        instructions = QLabel('Start without a trained model or example audio. Use Next round to '
                               'review random sounds until you identify a target, then train.')
         instructions.setWordWrap(True)
         random_layout.addWidget(instructions)

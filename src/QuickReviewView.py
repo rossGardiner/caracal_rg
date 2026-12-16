@@ -1,8 +1,13 @@
 """Non-modal, keyboard-first pop-out for rapid active-learning review."""
 
-from PySide6.QtCore import QByteArray, QBuffer, QIODevice, Qt, QTimer, Signal
+from io import BytesIO
+from pathlib import Path
+import re
+
+from PySide6.QtCore import QSaveFile, QByteArray, QBuffer, QIODevice, Qt, QTimer, Signal
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtMultimedia import QAudio, QAudioFormat, QAudioSink, QMediaDevices
+from PySide6.QtWidgets import QCheckBox, QFileDialog, QMessageBox, QMenu, QWidgetAction, QGridLayout
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QProgressBar, QPushButton, QSlider, QVBoxLayout, QWidget
 
 from src.ApplicationIcons import icon
@@ -120,6 +125,18 @@ class QuickReviewView(QWidget):
         self.reset_view_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.reset_view_button.clicked.connect(self.spectrogram.reset_view)
         zoom.addWidget(self.reset_view_button)
+        self.options_button = QPushButton(icon("settings"), "Extra options")
+        self.options_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.options_button.setMenu(self._display_menu())
+        zoom.addWidget(self.options_button)
+        self.include_png = QCheckBox("Include PNG")
+        self.include_png.setToolTip("Save the visible spectrogram beside the WAV file.")
+        self.save_audio_button = QPushButton(icon("save"), "Save audio…")
+        for widget in (self.include_png, self.save_audio_button):
+            widget.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            zoom.addWidget(widget)
+        self.save_audio_button.clicked.connect(self._save_audio)
+        self._export_directory = Path()
         layout.addLayout(zoom)
         layout.addWidget(self.spectrogram, 1)
         layout.addWidget(self.status_label)
@@ -214,6 +231,8 @@ class QuickReviewView(QWidget):
         self._sample_rate = 0
         self.playback_time.hide()
         self.reset_view_button.setEnabled(False)
+        self.save_audio_button.setEnabled(False)
+        self.include_png.setEnabled(False)
         self.spectrogram.clear()
         self.status_label.setText(status)
         self.play_button.setEnabled(False)
@@ -230,6 +249,8 @@ class QuickReviewView(QWidget):
         self.partition_bar.setEnabled(self.partition_ref == chunk.ref)
         self.spectrogram.set_result(chunk.spectrogram)
         self.reset_view_button.setEnabled(True)
+        self.save_audio_button.setEnabled(True)
+        self.include_png.setEnabled(True)
         self._sample_rate = int(chunk.audio_buffer.sample_rate)
         self._frame_count = len(chunk.playback_pcm or b"") // PLAYBACK_FRAME_BYTES
         can_play = self._frame_count > 0 and self._sample_rate > 0
@@ -246,6 +267,118 @@ class QuickReviewView(QWidget):
         self.negative_button.setEnabled(not self._detection_mode)
         self.skip_button.setEnabled(not self._detection_mode)
         self._set_shortcut_enabled(can_play=can_play, can_label=True, can_skip=True)
+
+    def _display_menu(self):
+        menu = QMenu(self.options_button)
+        action = QWidgetAction(menu)
+        panel = QWidget()
+        layout = QGridLayout(panel)
+        layout.setContentsMargins(14, 12, 14, 12)
+        layout.setVerticalSpacing(10)
+
+        def slider(row, title, minimum, maximum, initial):
+            control = QSlider(Qt.Orientation.Horizontal)
+            control.setAccessibleName(title)
+            control.setMinimumWidth(155)
+            control.setRange(minimum, maximum)
+            control.setValue(initial)
+            value = QLabel()
+            value.setMinimumWidth(value.fontMetrics().horizontalAdvance("+30 dB"))
+            value.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            layout.addWidget(QLabel(title), row, 0)
+            layout.addWidget(control, row, 1)
+            layout.addWidget(value, row, 2)
+            return control, value
+
+        self.exposure, exposure_text = slider(0, "Exposure", -30, 30, 0)
+        self.contrast, contrast_text = slider(1, "Contrast", 25, 300, 100)
+
+        def update_levels():
+            exposure = self.exposure.value()
+            contrast = self.contrast.value()
+            exposure_text.setText(f"{exposure:+d} dB" if exposure else "0 dB")
+            contrast_text.setText(f"{contrast}%")
+            self.spectrogram.set_display_levels(exposure, contrast / 100)
+
+        def reset_levels():
+            self.exposure.setValue(0)
+            self.contrast.setValue(100)
+
+        self.exposure.valueChanged.connect(update_levels)
+        self.contrast.valueChanged.connect(update_levels)
+        update_levels()
+        self.reset_levels = QPushButton("Reset colours")
+        self.reset_levels.clicked.connect(reset_levels)
+        layout.addWidget(self.reset_levels, 2, 0, 1, 3, Qt.AlignmentFlag.AlignRight)
+        action.setDefaultWidget(panel)
+        menu.addAction(action)
+        return menu
+
+    def _save_audio(self):
+        chunk = self._audio_chunk
+        if chunk is None:
+            return
+        packet = getattr(chunk.audio_buffer, 'packet', None)
+        name = getattr(packet, 'display_name', None) or chunk.ref.recording_id
+        stem = re.sub(r'[^\w.-]+', '_', name.strip())[:80].strip('.') or 'recording'
+        suggestion = self._export_directory / f'{stem}_{chunk.start_s:.3f}s.wav'
+        filename, _ = QFileDialog.getSaveFileName(
+            self, 'Save observation', str(suggestion), 'WAV audio (*.wav)',
+            options=QFileDialog.Option.DontConfirmOverwrite)
+        if not filename or chunk is not self._audio_chunk:
+            return
+        wav = Path(filename if filename.lower().endswith('.wav') else filename + '.wav')
+        png = wav.with_suffix('.png') if self.include_png.isChecked() else None
+        paths = (wav, png) if png else (wav,)
+        try:
+            if any(wav.resolve() == Path(source).resolve() for source in getattr(packet, 'audio_paths', ())):
+                raise ValueError('Choose a different name to protect the source recording.')
+            existing = [path.name for path in paths if path.exists()]
+            if existing and QMessageBox.question(
+                    self, 'Replace files?', 'Replace ' + ', '.join(existing) + '?',
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+                return
+            if chunk is not self._audio_chunk:
+                return
+            self._write_observation(chunk, wav, png)
+        except (OSError, RuntimeError, ValueError) as exc:
+            QMessageBox.warning(self, 'Could not save observation', str(exc))
+            return
+        self._export_directory = wav.parent
+        self.status_label.setText('Saved ' + ' and '.join(path.name for path in paths))
+
+    def _write_observation(self, chunk, wav, png):
+        import soundfile as sf
+
+        audio = chunk.audio_buffer
+        data = BytesIO()
+        sf.write(data, audio.waveform, audio.sample_rate, format='WAV', subtype='FLOAT')
+        # Stage both outputs before replacing any existing files.
+        files = []
+        for path in (wav, png):
+            if path is None:
+                continue
+            output = QSaveFile(str(path))
+            if not output.open(QIODevice.OpenModeFlag.WriteOnly):
+                raise OSError(f'{path.name}: {output.errorString()}')
+            files.append(output)
+        payload = data.getvalue()
+        if files[0].write(payload) != len(payload):
+            raise OSError('Could not write WAV audio.')
+        if png:
+            playhead = self.spectrogram.playhead
+            visible = playhead.isVisible()
+            try:
+                playhead.hide()
+                image = self.spectrogram.plot.grab()
+            finally:
+                playhead.setVisible(visible)
+            if not image.save(files[1], 'PNG'):
+                raise OSError('Could not write the spectrogram.')
+        for output in files:
+            if not output.commit():
+                raise OSError(f'{output.fileName()}: {output.errorString()}')
 
     def _show_chunk_status(self, chunk):
         self.status_label.setText(

@@ -112,3 +112,61 @@ def test_old_project_uses_selected_revision_and_rejects_invalid_links(tmp_path):
         with pytest.raises(ValueError):
             replace(saved, learning_history=(item.learning_history[0],
                     replace(item.learning_history[1], parent_run=parent)))
+
+
+def test_negative_only_batches_keep_weights_until_first_positive(tmp_path):
+    torch = pytest.importorskip('torch')
+    from src.ActiveLearner import ActiveLearningParameters
+    from src.ActiveLearningModel import ActiveLearningModel
+    from src.LearningActions import learning_actions
+    from src.LearningEdits import set_labels
+
+    store = ActiveLearningClassifierStore(tmp_path / 'negative.sqlite')
+    space = EmbeddingSpaceKey('p', 'm')
+    item = ActiveLearningClassifierDefinition('id', 'Lion', pipeline_name='P', embedding_space=space,
+        classifier_parameters=BinaryClassifierParameters(epochs=1),
+        active_learning_parameters=ActiveLearningParameters(review_queue_size=2))
+    weights = {'embedding_dimension': 1, 'model_state': {
+        'network.weight': torch.tensor([[10.]]), 'network.bias': torch.zeros(1)}}
+    store.commit_model((item,), 'id', weights, revision='original')
+    model = ActiveLearningModel(available_pipelines=('P',))
+    model.add_classifier(item)
+    classifier = BinaryEmbeddingClassifier(item.classifier_parameters)
+    classifier.restore_state(weights)
+    corpus = EmbeddingCorpus(space=space, source=_Source())
+    learner = ActiveLearner(corpus=corpus, classifier=classifier, parameters=item.active_learning_parameters)
+    model.set_prepared_context(embedding_space=space, cache_root=tmp_path, corpus=corpus, learner=learner)
+
+    def advance(bins=None):
+        mode = learning_actions(model).next_round
+        result, updated = run_and_commit_round(store, model.classifier_definitions,
+            model.selected_classifier, learner, train=mode == 'train', find_examples=True,
+            preferred_bins=bins, progress_callback=None)
+        model.replace_classifier(updated)
+        model.set_round_result(result)
+        return result
+
+    negatives = set()
+    for bins, high in ((range(49, 50), True), (range(0, 1), False)):
+        assert learning_actions(model).next_round == 'find'
+        batch = advance(bins)
+        assert batch.training is None
+        assert all((c.probability > .5) == high for c in batch.review_queue)
+        refs = {c.ref for c in batch.review_queue}
+        assert len(refs) == 2 and not refs.intersection(negatives)
+        assert set_labels(model, store, 'id', refs, space, BinaryLabel.NEGATIVE)[0]
+        negatives.update(refs)
+    assert store.revision_ids('id') == ('original',)
+    assert model.selected_classifier.training_parents == {}
+    assert learning_actions(model).next_round == 'find'
+    candidate = advance().review_queue[0]
+    assert candidate.ref not in negatives
+    assert set_labels(model, store, 'id', (candidate.ref,), space, BinaryLabel.POSITIVE)[0]
+    assert learning_actions(model).next_round == 'train'
+    assert advance().training.available_negative_count >= 4
+    assert learning_actions(model).next_round == 'train'
+    assert learning_actions(model).label_changes == 0
+    saved, = store.load()
+    assert saved.negative_count == 4
+    assert saved.training_parents == {4: 0}
+    assert len(store.revision_ids('id')) == 2

@@ -6,13 +6,13 @@ from dataclasses import replace
 
 from src.ActiveLearner import ActiveLearningRoundResult
 from src.LearningEdits import set_labels, skip_candidate
-from src.LearningMetrics import LearningRound, EpochRecall, evaluate_probe, positive_sets
+from src.LearningMetrics import LearningRound, evaluate_probe, evaluation_sets
 from src.ReviewSession import ReviewSession
 from src.ModelLibrary import ModelLibrary, refinement_definition, validate_state
 
 
 def run_and_commit_round(store, definitions, definition, learner, *, find_examples, train,
-                         progress_callback, test_partitions=(), preferred_bins=None):
+                         progress_callback, test_partitions=(), preferred_bins=None, score_callback=None):
     store.assert_current()
     probe = definition.learning_probes
     if (definition.active_run and not probe.predictions and learner.classifier.is_fitted
@@ -21,18 +21,16 @@ def run_and_commit_round(store, definitions, definition, learner, *, find_exampl
         # recover the parent's baseline before fit replaces the selected weights.
         probe, _, _ = evaluate_probe(learner.corpus, learner.classifier, probe)
     result = learner.run_round(find_examples=find_examples, train=train, preferred_bins=preferred_bins,
-                               probe_refs=probe, progress_callback=progress_callback)
+                               probe_refs=probe, progress_callback=progress_callback, score_callback=score_callback)
     if not isinstance(result, ActiveLearningRoundResult):
         raise TypeError("Invalid learning round result")
     row = LearningRound.from_result(definition, result)
     trained = result.training is not None
     if test_partitions and learner.classifier.is_fitted:
         threshold = definition.active_learning_parameters.recall_threshold
-        metrics = []
-        for sample in positive_sets(test_partitions):
-            hits = sample.detected(learner.corpus, learner.classifier, threshold)
-            metrics.append(EpochRecall(sample.key, len(sample.refs), (hits,), threshold))
-        row = replace(row, tests=tuple(metrics))
+        metrics = tuple(sample.evaluate(learner.corpus, learner.classifier, threshold)
+                        for sample in evaluation_sets(test_partitions))
+        row = replace(row, tests=metrics)
     updated = replace(definition,
                       learning_history=definition.learning_history + (row,),
                       active_run=None,

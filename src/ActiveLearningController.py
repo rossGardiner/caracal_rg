@@ -3,6 +3,7 @@
 from dataclasses import dataclass, replace
 from copy import copy
 from functools import partial
+from threading import Event
 from time import perf_counter
 
 from PySide6.QtCore import QObject, Signal, Slot
@@ -20,7 +21,8 @@ from src.ActiveLearningModel import ActiveLearningModel, ActiveLearningStatus
 from src import ClassifierDialogs
 from src.BinaryEmbeddingClassifier import BinaryEmbeddingClassifier
 from src.EmbeddingCacheLoader import EmbeddingCacheLoader
-from src.EmbeddingCorpus import EmbeddingSpaceKey
+from src.EmbeddingCorpus import EmbeddingSpaceKey, RefExclusions
+from src.ConfidenceIndex import ConfidenceIndex
 from src.CachedEmbeddingSource import open_embedding_corpus
 from src.EmbeddingsCreator import EmbeddingsCreator
 from src.LatestJobRunner import LatestJobRunner
@@ -46,6 +48,16 @@ class _PreparedContext:
     learner: ActiveLearner
 
 
+def _indexed_round(job):
+    scores = ConfidenceIndex()
+    try:
+        result, updated = job(score_callback=scores.add)
+        return result, updated, scores.finish()
+    except Exception:
+        scores.close()
+        raise
+
+
 class ActiveLearningController(QObject):
     """Coordinate named binary classifiers and the Active Learning MVC loop.
 
@@ -61,6 +73,7 @@ class ActiveLearningController(QObject):
     audio playback.
     """
 
+    confidence_ready = Signal(object, str)
     classifier_added = Signal(str)
     import_failed = Signal(str)
     model_library_ready = Signal(object)
@@ -98,6 +111,15 @@ class ActiveLearningController(QObject):
         self._library_completion = None
         self._deferred_context = ()
         self._deferred_pipelines = None
+
+        self._scores = None
+        self._score_key = None
+        self._score_catalog = None
+        self._score_request = 0
+        self._score_cancel = Event()
+        self.confidence_jobs = LatestJobRunner(name="confidence-browser", parent=self)
+        self.confidence_jobs.ready.connect(self._scores_ready)
+        self.confidence_jobs.failed.connect(self._scores_failed)
 
         self.prepare_jobs = LatestJobRunner(
             name="active-learning-prepare-jobs",
@@ -199,6 +221,7 @@ class ActiveLearningController(QObject):
             return
         if self.recording_context is context:
             return
+        self._discard_scores()
         self.recording_context = context
         self._invalidate_pending_prepare()
         self.model.clear_prepared_context()
@@ -535,6 +558,7 @@ class ActiveLearningController(QObject):
             self.model.round_error = str(exc)
             self.refresh_view()
             return
+        self.cancel_confidence_request()
         self._round_request_id += 1
         request_id = self._round_request_id
         # Keep the published learner intact until the round has completed and
@@ -557,7 +581,7 @@ class ActiveLearningController(QObject):
             progress_callback=partial(self.round_jobs.report_progress, request_id),
         )
         try:
-            if not self.round_jobs.submit(request_id, job):
+            if not self.round_jobs.submit(request_id, partial(_indexed_round, job)):
                 raise RuntimeError("Learning worker is closed")
         except Exception as exc:
             self._round_failed(request_id, str(exc))
@@ -649,8 +673,12 @@ class ActiveLearningController(QObject):
             return
         if self.model.learner is not self._round_learner:
             return
-        result, updated = result
+        result, updated, scores = result
+        self._discard_scores()
         self.model.replace_classifier(updated)
+        self._scores = scores
+        self._score_key = self.confidence_key
+        self._score_catalog = self.model.partitions
         self.model.learner = self._working_learner
         self._working_learner = None
         self._round_learner = None
@@ -720,6 +748,79 @@ class ActiveLearningController(QObject):
         except Exception as exc:
             return False, str(exc)
         return True, 'Saving review decision…'
+
+    @property
+    def confidence_key(self):
+        """The plotted run remains fixed while the user reviews its examples."""
+        item = self.model.selected_classifier
+        if item is None or not item.current_run:
+            return None
+        row = item.learning_history[item.current_run - 1]
+        if not any(row.confidence_counts):
+            return None
+        return (item.classifier_id, item.current_run, row.timestamp,
+                id(self.model.partitions), id(self.recording_context))
+
+    def cancel_confidence_request(self):
+        self._score_request += 1
+        self._score_cancel.set()
+
+    def _discard_scores(self):
+        self.cancel_confidence_request()
+        if self._scores is not None:
+            self._scores.close()
+        self._scores = self._score_key = self._score_catalog = None
+
+    def request_confidence_scores(self):
+        """Use the scored snapshot, or rebuild a saved histogram's rows off the GUI thread."""
+        item = self.model.selected_classifier
+        key = self.confidence_key
+        catalog = self.model.partitions
+        if not key or self.is_busy or not self.can_train_here(item):
+            self.confidence_ready.emit(None, 'Select a run with matching recordings.')
+            return
+        if self._scores is not None and self._score_key == key and self._score_catalog is catalog:
+            self.confidence_ready.emit(self._scores, self._scores.error)
+            return
+
+        self._discard_scores()
+        pipeline = self._definitions.get(item.pipeline_name or PipelineController.GUIDED_PIPELINE_NAME)
+        if pipeline is None:
+            self.confidence_ready.emit(None, 'The training pipeline is unavailable.')
+            return
+        pipeline = pipeline.copy()
+        context = self.recording_context
+        self._score_key = key
+        self._score_catalog = catalog
+        cancelled = self._score_cancel = Event()
+
+        def check_cancelled(*_):
+            if cancelled.is_set():
+                raise InterruptedError('Chunk browser closed')
+
+        def rebuild():
+            check_cancelled()
+            learner = self._prepare_definition(pipeline, item, context).learner
+            held_out = catalog.training_exclusions(item.classifier_id, context)
+            reserved = RefExclusions(frozenset(item.learning_probes.global_refs), held_out)
+            return ConfidenceIndex.rebuild(learner.eligible_scores(reserved, check_cancelled))
+
+        self.confidence_jobs.submit(self._score_request, rebuild)
+
+    @Slot(int, object)
+    def _scores_ready(self, request, scores):
+        if (request != self._score_request
+                or self._score_key != self.confidence_key
+                or self._score_catalog is not self.model.partitions):
+            scores.close()
+            return
+        self._scores = scores
+        self.confidence_ready.emit(scores, scores.error)
+
+    @Slot(int, str)
+    def _scores_failed(self, request, error):
+        if request == self._score_request:
+            self.confidence_ready.emit(None, error)
 
     def scan_corpus_job(self, classifier_definition):
         """Capture the current project's corpus, never the original training path."""
@@ -854,12 +955,14 @@ class ActiveLearningController(QObject):
 
     @property
     def background_jobs(self):
-        return (self.prepare_jobs, self.round_jobs, self.library_jobs)
+        return (self.prepare_jobs, self.round_jobs, self.library_jobs, self.confidence_jobs)
 
     def shutdown(self):
         self._library_request_id += 1
         self.model.library_operation_running = False
         self._library_completion = None
+        self._discard_scores()
+        self.confidence_jobs.shutdown()
         self.library_jobs.shutdown()
         self._invalidate_pending_prepare()
         self._invalidate_pending_round()

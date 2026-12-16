@@ -15,8 +15,8 @@ def run_name(number):
 
 def _positions(parents):
     """Keep the first child on its parent's row. Each fork gets a new row."""
-    children = [[] for _ in range(len(parents) + 1)]
-    for number, parent in enumerate(parents, 1):
+    children = {n: [] for n in (0, *parents)}
+    for number, parent in parents.items():
         children[parent].append(number)
     stack = [(0, 0)]
     lane = 0
@@ -31,8 +31,8 @@ def _positions(parents):
 class _Diagram(QWidget):
     def __init__(self, definition, available):
         super().__init__()
-        self.parents = definition.run_parents
-        self.path = set(definition.run_path)
+        self.parents = definition.training_parents
+        self.path = self.parents.keys() & set(definition.run_path)
         self.group = QButtonGroup(self)
         grid = QGridLayout(self)
         grid.setSizeConstraint(QLayout.SizeConstraint.SetFixedSize)
@@ -48,11 +48,11 @@ class _Diagram(QWidget):
             QPushButton[active="true"] { background: #08766f; border-color: #08766f; color: white; }
         """)
         for number, lane, depth in _positions(self.parents):
-            active = number == definition.current_run
+            active = number == definition.current_training_run
             text = run_name(number)
             if number:
                 row = definition.learning_history[number - 1]
-                detail = 'Train' if row.epochs else 'Find'
+                detail = f'{row.epochs} epoch' + ('s' if row.epochs != 1 else '')
             elif number in available:
                 detail = 'Imported'
             else:
@@ -75,7 +75,7 @@ class _Diagram(QWidget):
         # Draw the active path last so that shared edges keep their highlight.
         for highlighted in (False, True):
             painter.setPen(QPen(QColor('#16857b' if highlighted else '#afbfce'), 2))
-            for child, parent in enumerate(self.parents, 1):
+            for child, parent in self.parents.items():
                 if (child in self.path) != highlighted:
                     continue
                 left = self.group.button(parent).geometry()
@@ -112,12 +112,12 @@ class RunTree(QWidget):
         layout.addLayout(bar)
 
     def render(self, definition, available):
-        key = (definition.classifier_id, definition.current_run, definition.run_parents,
+        key = (definition.classifier_id, definition.current_training_run, definition.training_parents,
                frozenset(available))
         if key == self._key:
             return
         self._key = key
-        self._current = definition.current_run
+        self._current = definition.current_training_run
         graph = _Diagram(definition, available)
         self.scroll.setWidget(graph)
         graph.group.idClicked.connect(self._select)
@@ -137,10 +137,10 @@ class RunTree(QWidget):
         graph = self.scroll.widget()
         self.use.setEnabled(number != self._current)
         if number == self._current:
-            self.hint.setText('Choose a run to use its weights for training, Find and detections.'
+            self.hint.setText('Choose a saved model for future rounds and detections.'
                               if any(b.isEnabledTo(self) and graph.group.id(b) != number for b in graph.group.buttons())
                               else 'Other runs become selectable when they have saved weights.')
-        elif number in graph.parents:
-            self.hint.setText(f'{run_name(number)} selected. Continuing from here will start a new branch.')
+        elif number in graph.parents.values():
+            self.hint.setText(f'{run_name(number)} selected. Training from here will start a new branch.')
         else:
             self.hint.setText(f'{run_name(number)} selected. Continue along this branch.')

@@ -265,7 +265,7 @@ class ActiveLearner:
         return learner
 
     def run_round(self, progress_callback=None, *, find_examples=True, probe_refs=ProbeRefs(),
-                  train=True, preferred_bins=None):
+                  train=True, preferred_bins=None, score_callback=None):
         """Train from current labels and produce a fresh review queue.
 
         A fitted head can also produce a review queue without positive labels.
@@ -274,6 +274,9 @@ class ActiveLearner:
         before the first positive label.
         preferred_bins is a one-batch range of confidence bins. Draw uniformly
         from it first, then use the configured policy for any remaining places.
+
+        ``score_callback`` receives each (ref, probability) in the histogram,
+        before sampling the review queue.
 
         ``progress_callback`` is optional and receives
         :class:`ActiveLearningProgress` values.  It is intentionally a plain
@@ -336,7 +339,8 @@ class ActiveLearner:
             # A pretrained head can propose examples before any positive labels
             # exist. No pseudo-labels, optimisation or weight writes are needed.
             review_queue, counts = self._score_corpus(
-                progress_callback, total=total, reserved=reserved, preferred_bins=preferred_bins)
+                progress_callback, total=total, reserved=reserved, preferred_bins=preferred_bins,
+                score_callback=score_callback)
             probe_refs, kappa, entropy = self._evaluate_probe(probe_refs, progress_callback)
             self._last_result = ActiveLearningRoundResult(
                 training=None,
@@ -396,6 +400,7 @@ class ActiveLearner:
         probe_refs, kappa, entropy = self._evaluate_probe(probe_refs, progress_callback)
         review_queue, counts = (self._score_corpus(
             progress_callback, total=total, reserved=reserved, preferred_bins=preferred_bins,
+            score_callback=score_callback,
         ) if find_examples else ((), ()))
 
         self._last_result = ActiveLearningRoundResult(
@@ -452,8 +457,17 @@ class ActiveLearner:
         )
         return tuple(human_refs), bootstrap_batch
 
-    def _score_corpus(self, progress_callback=None, *, total=None, reserved=(), preferred_bins=None):
+    def _score_corpus(self, progress_callback=None, *, total=None, reserved=(), preferred_bins=None,
+                      score_callback=None):
         selector = _ReviewSelector(self.parameters, preferred_bins=preferred_bins)
+        for ref, probability in self.eligible_scores(reserved, progress_callback, total=total):
+            selector.add(ref, probability)
+            if score_callback is not None:
+                score_callback(ref, probability)
+        return selector.build_queue(), tuple(selector.confidence_counts)
+
+    def eligible_scores(self, reserved, progress_callback=None, *, total=None):
+        """Stream the same bounded scoring pass for a round or a reopened plot."""
         labelled = RefExclusions(self.labelled_refs, reserved)
 
         self._emit_progress(
@@ -476,9 +490,7 @@ class ActiveLearner:
             probabilities = self.classifier.predict_proba(batch.vectors)
             for ref, probability in zip(batch.refs, probabilities):
                 if ref not in labelled:
-                    selector.add(ref, float(probability))
-
-        return selector.build_queue(), tuple(selector.confidence_counts)
+                    yield ref, float(probability)
 
     @staticmethod
     def _emit_progress(callback, stage, *, completed, total=None):

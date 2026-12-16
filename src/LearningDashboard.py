@@ -1,15 +1,15 @@
-"""Training diagnostics and independent test recall."""
+"""Training diagnostics and independent test metrics."""
 import pyqtgraph as pg
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QAbstractItemView, QGroupBox, QHeaderView, QSizePolicy, QHBoxLayout,
-    QWidget, QVBoxLayout, QTabWidget, QLabel, QComboBox, QTableWidget, QTableWidgetItem,
+    QWidget, QVBoxLayout, QDoubleSpinBox, QPushButton, QTabWidget, QLabel, QComboBox, QTableWidget, QTableWidgetItem,
 )
 
 from src import PlotStyle
 from src.RunTree import RunTree, run_name
 from src.ConfidencePlot import ConfidencePlot
-from src.LearningMetrics import finite_curve_data, positive_sets
+from src.LearningMetrics import finite_curve_data, evaluation_sets
 
 
 def _number(value):
@@ -26,6 +26,8 @@ def _plot(title, y_label, x_label='Round'):
     item.setMenuEnabled(False)
     item.setMouseEnabled(x=False, y=False)
     item.hideButtons()
+    item.setLimits(yMin=0, yMax=1, minYRange=1, maxYRange=1)
+    item.setYRange(0, 1, padding=0)
     item.showGrid(x=True, y=True, alpha=.22)
     PlotStyle.style_axes(item)
     for name in ('bottom', 'left'):
@@ -36,8 +38,8 @@ def _plot(title, y_label, x_label='Round'):
     return widget
 
 
-def _curve(widget, name, color):
-    return widget.plot(name=name, pen=pg.mkPen(color, width=2), symbol='o', antialias=True,
+def _curve(widget, name, color, symbol='o'):
+    return widget.plot(name=name, pen=pg.mkPen(color, width=2), symbol=symbol, antialias=True,
                        symbolSize=5, symbolPen=None, symbolBrush=color, connect='finite')
 
 
@@ -97,8 +99,11 @@ class LearningDashboard(QGroupBox):
         outer = QVBoxLayout(self)
         outer.setContentsMargins(8, 4, 8, 8)
         outer.addWidget(self.tabs)
+        self.confidence = ConfidencePlot()
+        self.tabs.addTab(self.confidence, 'Confidence')
+        self.runs = RunTree()
         training = QWidget()
-        self.tabs.addTab(training, 'Training')
+        self.tabs.addTab(training, 'Train metrics')
         layout = QHBoxLayout(training)
         layout.setContentsMargins(6, 6, 6, 6)
         layout.setSpacing(10)
@@ -106,20 +111,20 @@ class LearningDashboard(QGroupBox):
         self.metrics_plot.setToolTip(
             'Fixed reference sample. '
             'Kappa compares consecutive runs using a fixed 0.5 decision threshold. '
-            'Blank means no comparison, missing references or undefined agreement. '
+            'Negative kappa values appear in the table only. Blank means no comparison, missing references or undefined agreement. '
             'Entropy is normalised binary predictive entropy. Neither measures accuracy.')
         self.kappa_curve = _curve(self.metrics_plot, 'Kappa', PlotStyle.TEAL)
         self.entropy_curve = _curve(self.metrics_plot, 'Entropy', PlotStyle.AMBER)
-        self.metrics_plot.setYRange(-1, 1, padding=0)
         layout.addWidget(self.metrics_plot, 1)
         self.history = _table(('Run', 'Positive', 'Negative', 'Kappa', 'Entropy'))
         self.history.setToolTip('Counts at run start: positive includes imported chunks; negative includes human labels only. '
                                 'Find-only runs are recorded too. Blank metrics are unavailable, not zero.')
         layout.addWidget(self.history, 1)
 
-        page = QWidget()
-        self.tabs.addTab(page, 'Test')
-        column = QVBoxLayout(page)
+        self.test_page = QWidget()
+        self.tabs.addTab(self.test_page, 'Test metrics')
+        self.tabs.addTab(self.runs, 'Runs')
+        column = QVBoxLayout(self.test_page)
         column.setContentsMargins(6, 6, 6, 6)
         column.setSpacing(6)
         bar = QHBoxLayout()
@@ -128,6 +133,19 @@ class LearningDashboard(QGroupBox):
         self.partition.setMinimumContentsLength(14)
         self.partition.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         bar.addWidget(self.partition, 1)
+        bar.addWidget(QLabel('Cutoff'))
+        self.cutoff = QDoubleSpinBox()
+        self.cutoff.setRange(0., 1.)
+        self.cutoff.setSingleStep(.01)
+        self.cutoff.setValue(.5)
+        self.cutoff.setKeyboardTracking(False)
+        self.cutoff.setToolTip('Preview this cutoff across runs without changing the model.')
+        bar.addWidget(self.cutoff)
+        self.restore_cutoff = QPushButton('Use saved')
+        self.restore_cutoff.setToolTip('Restore the original cutoff for each run.')
+        self._cutoff_override = None
+        self.restore_cutoff.setEnabled(False)
+        bar.addWidget(self.restore_cutoff)
         self.status = QLabel()
         self.status.setWordWrap(True)
         bar.addWidget(self.status, 2)
@@ -135,56 +153,97 @@ class LearningDashboard(QGroupBox):
         panels = QHBoxLayout()
         panels.setSpacing(10)
         column.addLayout(panels, 1)
-        self.recall_plot = _plot('Recall on labelled positive chunks', 'Recall (%)', 'Run')
-        self.recall_plot.setYRange(0, 100, padding=.03)
+        self.recall_plot = _plot('Performance on labelled chunks', 'Score', 'Run')
+        self.recall_plot.getPlotItem().legend.setColumnCount(3)
         self.recall_curve = _curve(self.recall_plot, 'Recall', PlotStyle.TEAL)
-        panels.addWidget(self.recall_plot, 1)
-        self.results = _table(('Run', 'Recall', 'Detected', 'Missed', 'Cutoff'))
-        self.results.setToolTip('Detected counts labelled positives with scores at or above the recorded cutoff.')
-        panels.addWidget(self.results, 1)
+        self.precision_curve = _curve(self.recall_plot, 'Precision', PlotStyle.AMBER, 't')
+        self.specificity_curve = _curve(self.recall_plot, 'Specificity', '#6554bd', 's')
+        panels.addWidget(self.recall_plot, 4)
+        self.results = _table(('Run', 'Recall', 'Precision', 'Specificity', 'Detected', 'Missed', 'Cutoff'))
+        header = self.results.horizontalHeader()
+        header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        header.setMinimumSectionSize(header.fontMetrics().horizontalAdvance('99 · Train') + 10)
+        self.results.setToolTip('Detected and missed count labelled positives. Precision and specificity '
+                                'require explicit absences. A dash means unavailable or undefined.')
+        panels.addWidget(self.results, 5)
+        self.cutoff.valueChanged.connect(self._preview_cutoff)
+        self.restore_cutoff.clicked.connect(self._restore_cutoff)
         self.partition.currentIndexChanged.connect(self._show_test)
         self.tabs.currentChanged.connect(self._show_test)
-        self.confidence = ConfidencePlot()
-        self.tabs.addTab(self.confidence, 'Confidence')
-        self.runs = RunTree()
-        self.tabs.addTab(self.runs, 'Runs')
+
+    def _preview_cutoff(self):
+        self._cutoff_override = self.cutoff.value()
+        self.restore_cutoff.setEnabled(True)
+        self._show_test()
+
+    def _restore_cutoff(self):
+        self._cutoff_override = None
+        self.restore_cutoff.setEnabled(False)
+        self._show_test()
 
     def _show_test(self):
-        if self.tabs.currentIndex() != 1:
+        if self.tabs.currentWidget() is not self.test_page:
             return
         sample = self._samples.get(self.partition.currentData())
-        runs, hits, thresholds = [], [], []
+        runs, results = [], []
+        cutoff = self._cutoff_override
+        unavailable = False
         if sample:
             for number, row in enumerate(self._history, 1):
-                if not row.epochs and not row.tests:
-                    continue
-                metric = next((m for m in row.tests if m.key == sample.key), None)
-                runs.append(number)
-                hits.append(metric.hits[-1] if metric else None)
-                thresholds.append(metric.threshold if metric else None)
-        self._display(sample, runs, hits, thresholds)
+                if row.epochs or row.tests:
+                    runs.append(number)
+                    saved = sample.result_for(row)
+                    preview = saved.at_cutoff(cutoff) if saved else None
+                    unavailable |= saved is not None and preview is None
+                    results.append(preview)
+        if cutoff is None:
+            latest = next((result for result in reversed(results) if result), None)
+            self.cutoff.blockSignals(True)
+            self.cutoff.setValue(latest.threshold if latest else .5)
+            self.cutoff.blockSignals(False)
+        self._display(sample, runs, results)
+        if unavailable:
+            self.status.setText('Older runs only have their saved cutoff. Run Next round for adjustable scores.')
 
-    def _display(self, sample, runs, hits, thresholds):
-        total = len(sample.refs) if sample else 0
-        recall = [None if n is None else 100 * n / total for n in hits]
-        _update_curve(self.recall_curve, recall, runs)
+    def _display(self, sample, runs, results):
+        for curve, field in ((self.recall_curve, 'recall'), (self.precision_curve, 'precision'),
+                             (self.specificity_curve, 'specificity')):
+            _update_curve(curve, [getattr(r, field, None) for r in results], runs)
         self.recall_plot.setXRange(.5, max(1.5, len(self._history) + .5), padding=0)
-        self.results.setRowCount(len(hits))
-        for i, n in enumerate(reversed(hits)):
-            threshold = thresholds[-1-i]
-            values = ('—', '—', '—') if n is None else (f'{100*n/total:.1f}%', n, total-n)
-            cutoff = '—' if threshold is None else f'{threshold:.2f}'
+        self.results.setRowCount(len(results))
+        for i, result in enumerate(reversed(results)):
             number = runs[-1-i]
             action = 'Train' if self._history[number - 1].epochs else 'Find'
-            _set_row(self.results, i, (f'{self._numbers[number - 1]} · {action}', *values, cutoff))
+            run = f'{self._numbers[number - 1]} · {action}'
+            if result is None:
+                _set_row(self.results, i, (run, *('—',) * 6))
+                continue
+            tp, fp = result.hits[-1], result.false_positives
+            counts = ('—', '—') if tp is None else (tp, result.total - tp)
+            values = tuple(map(_number, (result.recall, result.precision, result.specificity)))
+            tip = ('No confirmed negative scores for this run.' if fp is None else
+                   f'False positives: {fp:,} · True negatives: {result.negatives - fp:,}')
+            _set_row(self.results, i, (run, *values, *counts, f'{result.threshold:.2f}'), (tip,) * 7)
+        latest = results[-1] if results else None
         if not sample:
-            self.status.setText('No Test partitions with labelled positives.')
-        elif not hits or thresholds[-1] is None:
-            self.status.setText('Train or use Find with a fitted model to measure recall.')
-        elif hits[-1] is None:
-            self.status.setText('Score unavailable. Check cached embeddings.')
+            message = 'No Test partitions with confirmed labels.'
+        elif not latest:
+            message = 'Use Next round to measure this test set.'
+        elif sample.positives and latest.recall is None:
+            message = 'Positive scores unavailable. Check the cached embeddings.'
+        elif not sample.negatives:
+            message = 'Recall only. Label absent chunks to measure precision and specificity.'
+        elif latest.specificity is None:
+            message = 'No scores for these negatives. Check embeddings and run Next round.'
+        elif not sample.positives:
+            message = 'Specificity only. No labelled positives.'
+        elif latest.precision is None:
+            message = 'No predicted positives at this cutoff. Precision is undefined.'
         else:
-            self.status.setText(f'{hits[-1]:,} of {total:,} labelled positives detected at ≥ {thresholds[-1]:.2f}')
+            message = (f'{latest.total:,} positives · {latest.negatives:,} negatives · '
+                       f'{latest.false_positives:,} false positives')
+        self.status.setText(message)
 
     def render(self, model, *, available=()):
         definition = model.selected_classifier
@@ -193,8 +252,11 @@ class LearningDashboard(QGroupBox):
             self._last_key = None
             self.confidence.set_history(None, ())
             return
+        if self._last_key is None or self._last_key[0] != definition.classifier_id:
+            self._cutoff_override = None
+            self.restore_cutoff.setEnabled(False)
         self.runs.render(definition, available)
-        current = definition.current_run
+        current = definition.current_training_run
         name = run_name(current) if current or 0 in available else ''
         self.setTitle(f"Learning progress — {name}" if name else "Learning progress")
         numbers = definition.run_path
@@ -208,6 +270,10 @@ class LearningDashboard(QGroupBox):
         self._last_key = key
         self._history = history
         self._numbers = numbers
+        self.confidence.empty.setText(
+            'Click Next round to start your first round.' if not history else
+            'Click Review to label random examples, then Next round to train.'
+            if not history[-1].confidence_counts else 'No eligible chunks left to review.')
         self.confidence.set_history(definition.classifier_id, zip(numbers, history))
         # Pack the path into consecutive positions, while keeping stable run
         # numbers on both axes and in the tables even after a large rollback.
@@ -217,7 +283,7 @@ class LearningDashboard(QGroupBox):
             graph.getAxis('bottom').setTicks([list(reversed(ticks))])
         if self._catalog is not model.partitions:
             self._catalog = model.partitions
-            self._samples = {s.key: s for s in positive_sets(self._catalog.tests)}
+            self._samples = {s.key: s for s in evaluation_sets(self._catalog.tests)}
             previous = self.partition.currentData()
             self.partition.blockSignals(True)
             self.partition.clear()

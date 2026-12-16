@@ -39,6 +39,8 @@ class Spectrogram(QWidget):
         self.plot = pg.PlotWidget(background=PlotStyle.PAPER)
         self._band = None
         self._nyquist = None
+        self._exposure_db = 0
+        self._contrast = 1.0
         self.plot.setMouseEnabled(x=False, y=True)
         self.plot.hideButtons()
         self.plot.setMenuEnabled(False)
@@ -120,6 +122,9 @@ class Spectrogram(QWidget):
             autoLevels=True,
         )
 
+        self._auto_levels = tuple(map(float, self.image.getLevels()))
+        self._apply_levels()
+
         # ImageItem takes pixel edges. Put DC and the first frame at zero.
         rows, frames = result.image.shape
         bin_hz = result.max_frequency_hz / (rows - 1)
@@ -135,6 +140,20 @@ class Spectrogram(QWidget):
                             minYRange=bin_hz)
         self.plot.setXRange(0, self._duration, padding=0)
         self.plot.setYRange(*(self._band or (0, self._nyquist)), padding=0)
+
+    def set_display_levels(self, exposure_db, contrast):
+        self._exposure_db = exposure_db
+        self._contrast = contrast
+        self._apply_levels()
+
+    def _apply_levels(self):
+        if self.image.image is None:
+            return
+        # Always start from this clip's original dB range, never the last slider position.
+        low, high = self._auto_levels
+        centre = (low + high) / 2 - self._exposure_db
+        radius = (high - low) / (2 * self._contrast)
+        self.image.setLevels((centre - radius, centre + radius))
 
     def _remember_band(self, *_):
         # Keep the same frequency band while stepping through similar clips.

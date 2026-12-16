@@ -2,10 +2,9 @@
 
 
 class LearningSession:
-    def __init__(self, classifier_id, *, train=True, preferred_bins=None):
+    def __init__(self, classifier_id, *, train=True):
         self.classifier_id = classifier_id
         self.train = train
-        self.preferred_bins = preferred_bins
         self.phase = 'preparing'
         self.message = ''
 
@@ -34,10 +33,4 @@ class LearningSession:
             return 'train' if self.train else 'find'
         if model.last_round_result is None:
             return self.abort('Learning round did not complete.')
-        if self.preferred_bins is not None and model.review_queue:
-            counts = model.last_round_result.confidence_counts
-            if counts:
-                matches = sum(counts[self.preferred_bins.start:self.preferred_bins.stop])
-                total = len(model.review_queue)
-                return self.abort(f'Review batch ready. {min(matches, total):,} of {total:,} in the selected range.')
         return self.abort('Review batch ready.' if model.review_queue else 'No review candidates found.')

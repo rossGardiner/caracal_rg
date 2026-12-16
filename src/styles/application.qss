@@ -72,6 +72,9 @@ QPushButton:focus, QToolButton:focus { border-color: #07857e; }
 QPushButton[primary="true"]:enabled:focus { border-color: #003431; }
 QPushButton::menu-indicator { subcontrol-position: right center; right: 5px; }
 
+QLabel#labelChanges { color: #697d8e; }
+QLabel#labelChanges[pending="true"] { color: #08766f; font-weight: 600; }
+
 /* Let Fusion draw combo and spin buttons, including their native arrows. */
 QComboBox, QAbstractSpinBox { min-height: 27px; }
 QLineEdit {
