@@ -1,4 +1,5 @@
 """Small, serialisable active-learning diagnostics; no GUI or model dependencies."""
+from bisect import bisect_right
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 import math
@@ -14,6 +15,18 @@ PROBE_SCHEME = "uniform-holdout-v1"
 # Limit input matrix size, including for high-dimensional audio embeddings.
 MAX_DIAGNOSTIC_BATCH_BYTES = 8 * 1024 * 1024
 MAX_SCORING_BATCH_BYTES = 32 * 1024 * 1024
+# Persisted bins are [0, .02), [.02, .04), ... [.98, 1].
+CONFIDENCE_BINS = 50
+CONFIDENCE_EDGES = tuple(i / CONFIDENCE_BINS for i in range(CONFIDENCE_BINS + 1))
+# The classifier emits float32. Its representation of .52, for example,
+# falls just below the Python float. Both must enter the bin starting at .52.
+_BIN_STARTS = tuple(min(edge, float(np.float32(edge))) for edge in CONFIDENCE_EDGES[1:-1])
+
+
+def confidence_bin(score):
+    if not 0 <= score <= 1:
+        raise ValueError("Invalid classifier score")
+    return bisect_right(_BIN_STARTS, score)
 
 
 def bounded_batch_size(requested, dimension, byte_limit):
@@ -151,59 +164,135 @@ def evaluate_probe(corpus, classifier, probe, progress_callback=None):
 
 
 @dataclass(frozen=True)
-class EpochRecall:
+class TestResult:
+    """Counts at one cutoff. Keep the original positive fields for older projects."""
     key: str
-    total: int
-    hits: tuple[int | None, ...]
+    total: int  # confirmed positives
+    hits: tuple[int | None, ...]  # older projects stored a value for every epoch
     threshold: float = 0.5
+    negatives: int = 0
+    false_positives: int | None = None
+    negative_key: str = ''
+    positive_counts: tuple[int, ...] = ()
+    negative_counts: tuple[int, ...] = ()
+
+    def at_cutoff(self, cutoff):
+        if cutoff is None or cutoff == self.threshold:
+            return self
+        if not (self.positive_counts or self.negative_counts):
+            return None
+        index = round(cutoff * 100)
+        return replace(self, threshold=cutoff,
+                       hits=(self.positive_counts[index] if self.positive_counts else None,),
+                       false_positives=self.negative_counts[index] if self.negative_counts else None)
 
     def __post_init__(self):
+        for counts, total in ((self.positive_counts, self.total), (self.negative_counts, self.negatives)):
+            if counts and (len(counts) != 101 or counts[0] != total or counts[-1] < 0
+                           or any(a < b for a, b in zip(counts, counts[1:]))):
+                raise ValueError('Invalid test cutoff counts')
         if not 0 <= self.threshold <= 1:
-            raise ValueError("Invalid recall threshold")
-        if self.total < 1 or any(n is not None and not 0 <= n <= self.total for n in self.hits):
+            raise ValueError("Invalid test threshold")
+        if (self.total < 0 or self.negatives < 0 or self.total + self.negatives == 0
+                or not self.hits or any(n is not None and not 0 <= n <= self.total for n in self.hits)
+                or (self.false_positives is not None and not 0 <= self.false_positives <= self.negatives)):
             raise ValueError('Invalid test counts')
+
+    @property
+    def recall(self):
+        tp = self.hits[-1]
+        return tp / self.total if self.total and tp is not None else None
+
+    @property
+    def precision(self):
+        tp, fp = self.hits[-1], self.false_positives
+        if not self.total or not self.negatives or tp is None or fp is None or tp + fp == 0:
+            return None
+        return tp / (tp + fp)
+
+    @property
+    def specificity(self):
+        if not self.negatives or self.false_positives is None:
+            return None
+        return (self.negatives - self.false_positives) / self.negatives
+
+
+def _detections(refs, corpus, classifier, threshold):
+    if not refs:
+        return None, ()
+    size = bounded_batch_size(512, classifier.embedding_dimension, MAX_DIAGNOSTIC_BATCH_BYTES)
+    # One count per hundredth keeps the saved history independent of partition size.
+    cutoffs = np.arange(101) / 100
+    bins = np.zeros(101, dtype=np.int64)
+    hits = 0
+    try:
+        for start in range(0, len(refs), size):
+            selected = refs[start:start + size]
+            batch = corpus.load_refs(selected)
+            scores = np.asarray(classifier.predict_proba(batch.vectors)).reshape(-1)
+            if len(scores) != len(selected) or not np.all((scores >= 0) & (scores <= 1)):
+                return None, ()
+            scores = scores.astype(np.float64, copy=False)
+            hits += int(np.count_nonzero(scores >= threshold))
+            # A score equal to a cutoff counts as a detection.
+            indices = np.searchsorted(cutoffs, scores, side='right') - 1
+            bins += np.bincount(indices, minlength=101)
+    except (OSError, KeyError, ValueError, RuntimeError):
+        return None, ()  # Never silently shrink a denominator.
+    return hits, tuple(bins[::-1].cumsum()[::-1].tolist())
 
 
 @dataclass(frozen=True)
-class PositiveSet:
+class TestSample:
     key: str
     title: str
-    refs: tuple[EmbeddingRef, ...]
+    positives: tuple[EmbeddingRef, ...]
+    negatives: tuple[EmbeddingRef, ...]
+    negative_key: str
 
-    def detected(self, corpus, classifier, threshold=0.5):
-        size = bounded_batch_size(512, classifier.embedding_dimension, MAX_DIAGNOSTIC_BATCH_BYTES)
-        hits = 0
-        try:
-            for start in range(0, len(self.refs), size):
-                refs = self.refs[start:start + size]
-                batch = corpus.load_refs(refs)
-                scores = np.asarray(classifier.predict_proba(batch.vectors)).reshape(-1)
-                if len(scores) != len(refs) or not np.all((scores >= 0) & (scores <= 1)):
-                    return None
-                hits += int(np.count_nonzero(scores.astype(np.float64, copy=False) >= threshold))
-        except (OSError, KeyError, ValueError, RuntimeError):
-            return None  # Never silently shrink the denominator.
-        return hits
+    def evaluate(self, corpus, classifier, threshold):
+        tp, positive_counts = _detections(self.positives, corpus, classifier, threshold)
+        fp, negative_counts = _detections(self.negatives, corpus, classifier, threshold)
+        return TestResult(self.key, len(self.positives), (tp,), threshold,
+                          len(self.negatives), fp, self.negative_key,
+                          positive_counts, negative_counts)
+
+    def result_for(self, row):
+        for result in row.tests:
+            if result.key != self.key or result.total != len(self.positives):
+                continue
+            if result.negative_key != self.negative_key or result.negatives != len(self.negatives):
+                # Recall is still comparable when only negative labels have changed.
+                return replace(result, false_positives=None, negative_counts=()) if self.positives else None
+            return result
+        return None
 
 
-def positive_sets(partitions):
-    """Keep a changed set of positives separate from its earlier measurements."""
+def _fingerprint(refs):
     from hashlib import sha256
+    digest = sha256()
+    for ref in sorted(refs):
+        digest.update(repr((ref.recording_id, ref.chunk_index)).encode())
+    return digest.hexdigest()
+
+
+def evaluation_sets(partitions):
+    """Keep each target separate. Only explicit presence and absence are ground truth."""
     samples = []
     for part in partitions:
         groups = {}
         for a in part.annotations:
-            if a.value == 'present':
-                groups.setdefault(a.key, []).append(a.ref)
-        for target, refs in groups.items():
-            digest = sha256()
-            for ref in sorted(refs):
-                digest.update(repr((ref.recording_id, ref.chunk_index)).encode())
-            key = f'{part.number}:{target}:{digest.hexdigest()}'
+            if a.value in ('present', 'absent'):
+                positive, negative = groups.setdefault(a.key, ([], []))
+                (positive if a.value == 'present' else negative).append(a.ref)
+        for target, (positive, negative) in groups.items():
+            # Preserve historical positive-only keys and track negatives separately.
+            key = f'{part.number}:{target}:{_fingerprint(positive)}'
             title = f'{part.number} — {part.name}'
             if not part.species and target != part.name.casefold():
                 title += f' ({target})'
-            samples.append(PositiveSet(key, title, tuple(refs)))
+            samples.append(TestSample(key, title, tuple(positive), tuple(negative),
+                                      _fingerprint(negative) if negative else ''))
     return tuple(samples)
 
 
@@ -319,12 +408,19 @@ class LearningRound:
     review: tuple[ReviewCounts, ...] = field(default_factory=lambda: tuple(ReviewCounts() for _ in REASONS))
     label_edits: int = 0
     evaluation: PartitionEvaluation | None = None
-    tests: tuple[EpochRecall, ...] = ()
+    tests: tuple[TestResult, ...] = ()
+    confidence_counts: tuple[int, ...] = ()
+    # One-based index in the append-only history. Zero starts a path.
+    # Projects saved before branching implicitly follow the preceding row.
+    parent_run: int | None = None
 
     def __post_init__(self):
         if any(not isinstance(n, int) or n < 0 for n in
                (self.positives, self.negatives, self.imported, self.epochs, self.bootstrap, self.label_edits)):
             raise ValueError('Invalid learning round counts')
+        if self.confidence_counts and (len(self.confidence_counts) != CONFIDENCE_BINS or
+                any(type(n) is not int or n < 0 for n in self.confidence_counts)):
+            raise ValueError('Invalid confidence distribution')
         # Older Train runs stored one entry per epoch. Keep those histories intact.
         if any(not test.hits or len(test.hits) not in (1, self.epochs) for test in self.tests):
             raise ValueError('Incomplete test history')
@@ -337,11 +433,12 @@ class LearningRound:
     @classmethod
     def from_result(cls, definition, result):
         return cls(timestamp=datetime.now(timezone.utc).isoformat(),
+                   parent_run=definition.current_run,
                    positives=definition.human_positive_count, negatives=definition.negative_count,
                    imported=definition.imported_count,
                    epochs=definition.classifier_parameters.epochs if result.training is not None else 0,
                    bootstrap=len(result.bootstrap_negative_refs), kappa=result.kappa,
-                   entropy=result.entropy,
+                   entropy=result.entropy, confidence_counts=result.confidence_counts,
                    review=review_counts(result.review_queue, lambda ref: None),
                    label_edits=definition.learning_label_edits, evaluation=getattr(result, "evaluation", None))
 
@@ -354,7 +451,10 @@ class LearningRound:
         # prediction-change/histogram metrics cannot become Kappa or entropy.
         fields = {key: value for key, value in data.items()
                   if key in cls.__dataclass_fields__ and key not in ('review', 'evaluation')}
-        fields['tests'] = tuple(EpochRecall(t['key'], t['total'], tuple(t['hits']), t.get('threshold', 0.5))
+        fields['confidence_counts'] = tuple(data.get('confidence_counts', ()))
+        fields['tests'] = tuple(TestResult(**{**t, 'hits': tuple(t['hits']),
+                                             'positive_counts': tuple(t.get('positive_counts', ())),
+                                             'negative_counts': tuple(t.get('negative_counts', ()))})
                                 for t in data.get('tests', ()))
         if 'review' in data:
             fields['review'] = tuple(ReviewCounts(**row) for row in data['review'])

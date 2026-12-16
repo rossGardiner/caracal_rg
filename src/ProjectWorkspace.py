@@ -30,6 +30,7 @@ from src.PreparationProgressPlot import PreparationProgressPlot
 from src.TrainingProgress import StageClock, format_duration
 from src.LearningSession import LearningSession
 from src.LearningDashboard import LearningDashboard
+from src.RunTree import run_name
 from src.LearningControls import LearningControls
 from src.LearningActions import learning_actions
 from src.RecordingContext import RecordingContext
@@ -203,6 +204,7 @@ class ProjectWorkspace(QWidget):
         self._partition_panel = None
         self._partition_selected_events = frozenset()
         self._learning = None
+        self._confidence_key = None
         self._learning_message = ''
         self._last_definition = None
         self._loaded_inputs = None
@@ -619,7 +621,7 @@ class ProjectWorkspace(QWidget):
         self.refine_classifier_button = _button('Create training copy here', self._refine_classifier, 'copy')
         self.refine_classifier_button.hide()
         self.learning_dashboard = LearningDashboard()
-        self.learning_dashboard.run_button.clicked.connect(self._select_training_run)
+        self.learning_dashboard.runs.requested.connect(self._select_training_run)
         self.training_prepare_progress = QProgressBar()
         self.training_prepare_progress.setObjectName("guided_training_prepare_progress")
         self.training_prepare_progress.hide()
@@ -637,13 +639,15 @@ class ProjectWorkspace(QWidget):
         self.training_round_timing.hide()
 
         self.learning_controls = LearningControls(
-            train=lambda: self._start_learning(train=True),
-            find=lambda: self._start_learning(train=False),
+            next_round=self._start_learning,
             review=self._open_review,
-            scan=self._scan_recordings,
             parent=page,
         )
-        self.train_button = self.learning_controls.train_button
+        chunks = self.learning_dashboard.confidence.chunks
+        chunks.browse.connect(self._browse_confidence)
+        chunks.selection_changed.connect(self._update_review_button)
+        self.active_learning.confidence_ready.connect(self._confidence_ready)
+        self.learning_dashboard.tabs.currentChanged.connect(self.schedule_refresh)
         layout.addWidget(self.learning_controls)
         for widget in (self.refine_classifier_button, self.training_prepare_progress, self.training_prepare_timing,
                        self.training_round, self.training_round_progress, self.training_round_timing):
@@ -669,6 +673,15 @@ class ProjectWorkspace(QWidget):
 
     def _setup_inputs(self):
         return self.data_path.text().strip(), self.model_path.text().strip(), self.source_kind.currentData()
+
+    def embedding_check(self):
+        """Snapshot the current model and project settings on the GUI thread."""
+        from src.ONNXRuntimeDiagnostics import EmbeddingCheck
+        from src.PipelineDefinitions import DEFAULT_EMBEDDING_PIPELINE
+
+        definition = self.pipeline.pipeline_definitions.get(
+            PipelineController.GUIDED_PIPELINE_NAME, DEFAULT_EMBEDDING_PIPELINE)
+        return EmbeddingCheck.from_pipeline(definition, self.model_path.text().strip())
 
     def _configured_inputs(self):
         definition = self.pipeline.pipeline_definitions.get(PipelineController.GUIDED_PIPELINE_NAME)
@@ -717,6 +730,7 @@ class ProjectWorkspace(QWidget):
     def _clear_partition_panel(self):
         panel, self._partition_panel = self._partition_panel, None
         if panel is not None:
+            panel.end_review()
             self.partition_layout.removeWidget(panel)
             panel.hide()
             panel.deleteLater()
@@ -789,7 +803,8 @@ class ProjectWorkspace(QWidget):
             self.schedule_refresh()
         self._partition_panel = PartitionPanel(catalog=catalog, context=context, selected=selected,
             classifiers=model.classifier_definitions, update=update,
-            preview=self._preview_recording, can_edit=can_edit, parent=self.partition_page)
+            preview=self._preview_recording, can_edit=can_edit, player=self._review_view,
+            parent=self.partition_page)
         status.hide()
         self.partition_layout.insertWidget(0, self._partition_panel, 1)
 
@@ -1399,29 +1414,28 @@ class ProjectWorkspace(QWidget):
             QMessageBox.warning(self, 'Could not create classifier', str(exc))
         self.refresh()
 
-    @staticmethod
-    def _run_name(number):
-        return f"Run {number}" if number else "Original model"
-
-    def _select_training_run(self):
+    def _select_training_run(self, number):
         controller = self.active_learning
         item = controller.model.selected_classifier
-        if item is None or not self._library_idle():
+        if item is None or not self._library_idle() or number == item.current_training_run:
             return
         store = controller.classifier_store
-        current = store.cached_model_revision(item.classifier_id)
-        runs = store.training_runs(item)
-        choices = {self._run_name(n): revision for n, revision in reversed(runs)}
-        labels = list(choices)
-        index = next((i for i, key in enumerate(labels) if choices[key] == current), 0)
-        label, ok = QInputDialog.getItem(self, "Select training run",
-            "Use these weights for Find, detections and further training.\n"
-            "Labels and saved runs are kept. The current review queue will be cleared.",
-            labels, index, False)
-        if (ok and self._library_idle() and item is controller.model.selected_classifier
-                and store.cached_model_revision(item.classifier_id) == current
-                and choices[label] != current):
-            controller.select_training_run(choices[label])
+        revision = dict(store.training_runs(item)).get(number)
+        if revision is None:
+            return
+        branch = number in item.training_parents.values()
+        name = run_name(number)
+        message = (f"Training again from {name} will start a new branch."
+                   if branch else f"Continue from {name} on this branch?")
+        message += ("\n\nAll labels and saved runs will be kept. The plots will follow "
+                    "the selected path. The current review batch will be cleared.")
+        answer = QMessageBox.question(self, "Start a new branch?" if branch else "Switch runs?",
+            message, QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel)
+        if (answer == QMessageBox.StandardButton.Yes and self._library_idle()
+                and item is controller.model.selected_classifier):
+            self.learning_dashboard.confidence.clear_range()
+            controller.select_training_run(revision, run_number=number)
 
     def _library_idle(self):
         return self._learning is None and not self._analysis_busy() and not self.pipeline.is_busy
@@ -1474,26 +1488,24 @@ class ProjectWorkspace(QWidget):
         saved = bool(selected and not model.library_operation_running
                      and self.active_learning.classifier_store.cached_model_revision(selected.classifier_id))
         matching = self.active_learning.can_train_here(selected)
-        inference_matching = self.active_learning.can_infer_here(selected)
         name = model.bound_pipeline_name or PipelineController.GUIDED_PIPELINE_NAME
         actions = learning_actions(model, busy=not available,
-                                   compatible=matching, inference_compatible=inference_matching,
+                                   compatible=matching,
                                    review_available=matching,
                                    can_prepare=name in self.pipeline.pipeline_definitions,
-                                   saved=saved,
-                                   scan_blocker=self.detections.scan_blocker_for(model.selected_classifier_id))
+                                   saved=saved)
         return actions, available, saved, matching
 
-    def _start_learning(self, *, train=True):
+    def _start_learning(self):
         model = self.active_learning.model
         actions, _, _, _ = self._learning_action_state()
-        if not (actions.train if train else actions.find):
+        if actions.next_round is None:
             return
         name = model.bound_pipeline_name or PipelineController.GUIDED_PIPELINE_NAME
         if name not in self.pipeline.pipeline_definitions:
             QMessageBox.warning(self, 'Configure embeddings', 'The classifier’s embedding pipeline is unavailable.')
             return
-        if model.review_unreviewed_count:
+        if model.review_unreviewed_count and self.active_learning.confidence_key is None:
             if QMessageBox.question(self, 'Replace review batch?',
                     'There are unreviewed examples. Start a new batch?',
                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
@@ -1503,7 +1515,12 @@ class ProjectWorkspace(QWidget):
             self._review_view.hide()
             self._review_view.stop_audio()
         self._learning_message = ''
-        self._learning = LearningSession(model.selected_classifier_id, train=train)
+        # The highlighted ranges belong to the displayed scores, never to
+        # the predictions about to be produced by training.
+        self.active_learning.cancel_confidence_request()
+        self._confidence_key = None
+        self.learning_dashboard.confidence.clear_range()
+        self._learning = LearningSession(model.selected_classifier_id, train=actions.next_round == 'train')
         model.round_error = None
         model.error = None
         # Defer advancing until preparation has been requested. State signals
@@ -1513,7 +1530,18 @@ class ProjectWorkspace(QWidget):
             self.active_learning.prepare_selected_pipeline()
         self.schedule_refresh()
 
+    def _update_review_button(self):
+        plot = self.learning_dashboard.confidence
+        if self.active_learning.confidence_key is not None:
+            enabled = bool(plot.chunks.selection) and self._can_review_confidence()
+        else:
+            enabled = self._learning_action_state()[0].review
+        self.learning_controls.render_review(selected=bool(plot.selected_bins), enabled=enabled)
+
     def _open_review(self):
+        if self.active_learning.confidence_key is not None:
+            self._sample_confidence()
+            return
         actions, _, _, _ = self._learning_action_state()
         if not actions.review:
             return
@@ -1521,15 +1549,59 @@ class ProjectWorkspace(QWidget):
         self._quick_review()
         self.refresh()
 
-    def _scan_recordings(self):
-        # Detection generation and threshold configuration belong to Detections.
-        if (self._learning is not None or self._analysis_busy()
-                or self.pipeline.model.status in _ACTIVE_RUN):
+    def _sync_confidence(self):
+        dashboard = self.learning_dashboard
+        plot = dashboard.confidence
+        plot.setEnabled(self._library_idle())
+        controller = self.active_learning
+        key = controller.confidence_key
+        if self._confidence_key == key and key is not None:
             return
-        if self._review_view is not None:
-            self._review_view.hide()
-            self._review_view.stop_audio()
-        self.go_to(3)
+        if self._confidence_key is not None:
+            controller.cancel_confidence_request()
+            self._confidence_key = None
+        if key is None:
+            plot.chunks.reset('No scores yet.')
+        elif not controller.can_train_here(controller.model.selected_classifier):
+            plot.chunks.reset('Prepare the matching recordings to browse these chunks.')
+        elif self._library_idle() and dashboard.tabs.currentWidget() is plot:
+            self._confidence_key = key
+            plot.chunks.reset('Loading chunk scores…')
+            controller.request_confidence_scores()
+
+    def _confidence_ready(self, scores, error):
+        if self._confidence_key is None or self._confidence_key != self.active_learning.confidence_key:
+            return
+        panel = self.learning_dashboard.confidence.chunks
+        if error:
+            panel.reset(error)
+        else:
+            panel.set_scores(scores, self.detections.metadata)
+
+    def _can_review_confidence(self):
+        return (self._library_idle() and self._confidence_key is not None
+                and self._confidence_key == self.active_learning.confidence_key
+                and self.active_learning.can_train_here(self.active_learning.model.selected_classifier))
+
+    def _browse_confidence(self, rows, position):
+        if self._can_review_confidence():
+            self._quick_review(rows=rows, start=position)
+
+    def _sample_confidence(self):
+        plot = self.learning_dashboard.confidence
+        rows = plot.chunks.selection
+        if not self._can_review_confidence() or not rows:
+            return
+        item = self.active_learning.model.selected_classifier
+        try:
+            sample = rows.sample(item.active_learning_parameters.review_queue_size, item.label_for)
+        except OSError as exc:
+            QMessageBox.warning(self, 'Review sample', str(exc))
+            return
+        if sample:
+            self._quick_review(rows=sample)
+        else:
+            plot.chunks.status.setText('All matching chunks are already labelled.')
 
     def _can_manage_examples(self):
         return self._library_idle() and self.active_learning.can_train_here(self.active_learning.model.selected_classifier)
@@ -1769,8 +1841,7 @@ class ProjectWorkspace(QWidget):
         self.learning_controls.setVisible(selected is not None)
         self.learning_dashboard.setVisible(selected is not None)
         has_seed = selected is not None and (selected.positive_count > 0 or saved)
-        self.learning_controls.render(actions, stale=bool(selected and selected.weights_stale),
-                                      fitted=bool(saved), can_navigate=available)
+        self.learning_controls.render(actions, epochs=selected.classifier_parameters.epochs if selected else 0)
         self.classifier_settings_button.setEnabled(bool(selected and self._library_idle()))
         self.configure_classifier_action.setEnabled(self._can_manage_examples())
         self.data_button.setEnabled(bool(selected and self._library_idle()))
@@ -1810,15 +1881,10 @@ class ProjectWorkspace(QWidget):
         if self.pages.currentIndex() == 2 and selected is not None:
             self.learning_dashboard.partition.setEnabled(not active.library_operation_running)
             store = self.active_learning.classifier_store
-            button = self.learning_dashboard.run_button
-            if self._library_idle():
-                runs = store.training_runs(selected)
-                current = store.cached_model_revision(selected.classifier_id)
-                name = next((self._run_name(n) for n, rev in runs if rev == current), None)
-                self.learning_dashboard.setTitle(f"Learning progress — {name}" if name else "Learning progress")
-                button.setVisible(len(runs) > 1)
-            button.setEnabled(self._library_idle())
-            self.learning_dashboard.render(active)
+            self.learning_dashboard.runs.setEnabled(self._library_idle())
+            self.learning_dashboard.render(active, available=dict(store.training_runs(selected)))
+            self._sync_confidence()
+            self._update_review_button()
         if active.round_progress is not None and active.round_running:
             progress = active.round_progress
             part = (f" ({progress.completed:,}/{progress.total:,})" if progress.total

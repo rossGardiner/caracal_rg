@@ -173,11 +173,15 @@ class PartitionChunkModel(DetectionTableModel):
 class PartitionPanel(QWidget):
     PAGE_SIZE = 500
 
-    def __init__(self, *, catalog, context, selected, classifiers, update, preview, can_edit, parent=None):
+    def __init__(self, *, catalog, context, selected, classifiers, update, preview, can_edit, player=None, parent=None):
         super().__init__(parent)
         self.catalog, self.context, self.selected = catalog, context, selected
         self.classifiers, self.update_catalog, self.preview = tuple(classifiers), update, preview
         self.can_edit = can_edit
+        self.player = player
+        self._review_row = None
+        if player is not None:
+            player.partition_action.connect(self._review_action)
         self._parts = ()
         self._page = 0
         self._main = MainChunkIndex(context, catalog.partitions)
@@ -306,6 +310,7 @@ class PartitionPanel(QWidget):
         self._show_chunks()
 
     def _show_chunks(self):
+        self.end_review()
         p = self._current()
         self.target.setEnabled(not (p and p.species))
         if p and p.species and self.target.currentText() != p.species:
@@ -360,12 +365,14 @@ class PartitionPanel(QWidget):
         for button in self.label_buttons:
             button.setEnabled(p is not None and chosen)
 
-    def _apply(self, updated, *, select=None):
+    def _apply(self, updated, *, select=None, reviewing=False):
         try:
             self.update_catalog(self.catalog, updated)
         except ValueError as exc:
             QMessageBox.warning(self, 'Partitions', str(exc))
-            return
+            return False
+        if reviewing:
+            self._review_row = None
         self.catalog = updated
         self._sync_targets()
         self._main = MainChunkIndex(self.context, updated.partitions)
@@ -373,6 +380,7 @@ class PartitionPanel(QWidget):
         if select is not None:
             row = next((i+1 for i,p in enumerate(self._parts) if p.number == select), 0)
             self.parts.setCurrentCell(row, 0)
+        return True
 
     def _import_labels(self):
         if self.classifiers or not self.can_edit():
@@ -435,7 +443,61 @@ class PartitionPanel(QWidget):
 
     def _listen_row(self, row):
         if self.preview is not None and self.can_edit() and 0 <= row < len(self.chunk_model.rows):
-            self.preview(self.context.space, self.chunk_model.rows[row])
+            ref = self.chunk_model.rows[row]
+            self.preview(self.context.space, ref)
+            part = self._current()
+            if part is None or self.player is None:
+                return
+            self._review_row = row
+            position = self._page * self.PAGE_SIZE + row
+            target = part.species or self.target.currentText().strip()
+            label = self.chunk_model.metadata[row]['ground_truth']
+            description = (f"{part.name} · {target or 'Choose target when labelling'} · "
+                           f"{position + 1:,} of {len(part.members):,} · {label}")
+            self.player.show_partition_actions(ref, description, can_back=position > 0)
+
+    def end_review(self):
+        if self._review_row is not None and self.player.partition_ref is not None:
+            self.player.close()
+        self._review_row = None
+
+    def _review_action(self, action):
+        """Edit only the playing row, even when multiple table rows are selected."""
+        part = self._current()
+        row = self._review_row
+        if (row is None or part is None or not self.can_edit() or not self.isEnabled()
+                or not self.player.isVisible() or self.player.partition_ref is None):
+            return
+        ref = self.chunk_model.rows[row]
+        if ref != self.player.loaded_ref or ref != self.player.partition_ref:
+            return
+        position = self._page * self.PAGE_SIZE + row
+        if action not in ("skip", "back"):
+            target = part.species or self.target.currentText().strip()
+            if not target:
+                target, ok = QInputDialog.getText(self.player, "Ground truth", "Target class")
+                target = target.strip()
+                if not ok or not target or not self.can_edit() or self._review_row != row:
+                    return
+                self.target.blockSignals(True)
+                self.target.setEditText(target)
+                self.target.blockSignals(False)
+            value = None if action == "clear" else action
+            updated = self.catalog.replace_partition(part.label((ref,), target, value))
+            if not self._apply(updated, reviewing=True):
+                return
+        self._review_row = None
+        position += -1 if action == "back" else 1
+        if position >= len(part.members):
+            self.player.close()
+            return
+        page, row = divmod(max(0, position), self.PAGE_SIZE)
+        if page != self._page:
+            self._page = page
+            self._show_chunks()
+        self.chunks.setCurrentIndex(self.chunk_model.index(row, 0))
+        self.chunks.selectRow(row)
+        self._listen_row(row)
 
     def _listen(self):
         index = self.chunks.currentIndex()

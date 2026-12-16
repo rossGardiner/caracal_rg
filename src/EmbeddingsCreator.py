@@ -13,7 +13,6 @@ import onnxruntime as ort
 from src.AudioBuffer import AudioBuffer
 from src.PipelineLink import PipelineLink
 from src.ProcessingIdentity import model_path as resolve_model_path
-from src.ONNXRuntimeDiagnostics import embedding_providers
 
 ort.preload_dlls(directory="")
 
@@ -115,10 +114,20 @@ class EmbeddingsCreator(PipelineLink):
     # Shared runtime
     # ======================================================
 
+    @classmethod
+    def profiled(cls, model_path, use_cuda, profile_prefix):
+        """A separate diagnostic session. Never profile normal processing."""
+        options = ort.SessionOptions()
+        options.enable_profiling = True
+        options.profile_file_prefix = str(profile_prefix)
+        runtime = cls._create_runtime(model_path, use_cuda, sess_options=options)
+        return cls(model_path, use_cuda=use_cuda, _shared_runtime=runtime)
+
     @staticmethod
     def _create_runtime(
         model_path,
         use_cuda,
+        **session_kwargs,
     ):
         model_path_object = resolve_model_path(model_path)
 
@@ -127,9 +136,9 @@ class EmbeddingsCreator(PipelineLink):
                 f"ONNX model does not exist: {model_path_object}"
             )
 
-        available_providers = ort.get_available_providers()
-
-        providers = embedding_providers(use_cuda, available_providers)
+        providers = ["CPUExecutionProvider"]
+        if use_cuda and "CUDAExecutionProvider" in ort.get_available_providers():
+            providers.insert(0, "CUDAExecutionProvider")
         
         # Load exactly the bytes whose digest is checked by the factory.
         # Byte-loaded ONNX models must be self-contained (no external weights).
@@ -138,9 +147,9 @@ class EmbeddingsCreator(PipelineLink):
         session = ort.InferenceSession(
             model_bytes,
             providers=providers,
+            **session_kwargs,
         )
         
-        print("Available providers:", ort.get_available_providers())
         print("Session providers:", session.get_providers())
 
         model_inputs = session.get_inputs()

@@ -359,7 +359,7 @@ def test_one_recall_per_partition_for_twenty_epochs(tmp_path, monkeypatch):
     from src.ActiveLearningClassifierStore import ActiveLearningClassifierStore
     from src.BinaryEmbeddingClassifier import BinaryEmbeddingClassifier, BinaryClassifierParameters
     from src.ClassifierOperations import run_and_commit_round
-    from src.LearningMetrics import positive_sets
+    from src.LearningMetrics import evaluation_sets
 
     ctx = context()
     catalog = PartitionCatalog()
@@ -379,24 +379,25 @@ def test_one_recall_per_partition_for_twenty_epochs(tmp_path, monkeypatch):
         embedding_space=SPACE, classifier_parameters=params)
     store = ActiveLearningClassifierStore(tmp_path / 'models.sqlite')
     store.save((definition,))
-    from src.LearningMetrics import PositiveSet
+    from src.LearningMetrics import TestSample
     calls = []
-    original = PositiveSet.detected
+    original = TestSample.evaluate
     def counted(self, *args):
         calls.append(self.key)
         return original(self, *args)
-    monkeypatch.setattr(PositiveSet, 'detected', counted)
+    monkeypatch.setattr(TestSample, 'evaluate', counted)
     run_and_commit_round(store, (definition,), definition, learner, train=True, find_examples=False,
                          progress_callback=None, test_partitions=catalog.tests)
     metrics = store.load()[0].learning_history[0].tests
     assert len(metrics) == 2
     assert calls == [m.key for m in metrics]
-    for sample, result in zip(positive_sets(catalog.tests), metrics):
+    for sample, result in zip(evaluation_sets(catalog.tests), metrics):
         assert result.key == sample.key and result.total == 2
         assert len(result.hits) == 1
-        assert result.hits[-1] == sample.detected(learner.corpus, learner.classifier)
+        assert result == original(sample, learner.corpus, learner.classifier, .5)
+        assert result.negatives == 1 and result.specificity in (0, 1)
     source.refs = source.refs[1:]
-    assert positive_sets(catalog.tests)[0].detected(learner.corpus, learner.classifier) is None
+    assert evaluation_sets(catalog.tests)[0].evaluate(learner.corpus, learner.classifier, .5).recall is None
 
 
 @pytest.mark.parametrize('threshold', [.5, .73])
@@ -449,7 +450,7 @@ def test_find_recall_requires_fitted_model_and_preserves_weights(tmp_path):
     from src.ActiveLearningClassifierStore import ActiveLearningClassifierStore
     from src.BinaryEmbeddingClassifier import BinaryEmbeddingClassifier, BinaryClassifierParameters
     from src.ClassifierOperations import run_and_commit_round
-    from src.LearningMetrics import positive_sets
+    from src.LearningMetrics import evaluation_sets
 
     ctx = context()
     catalog = PartitionCatalog().create(ctx, 'Lion', recording_ids=['a'], start=0, end=10)
@@ -473,6 +474,7 @@ def test_find_recall_requires_fitted_model_and_preserves_weights(tmp_path):
 
     item = find(item)
     assert not item.learning_history[-1].tests
+    assert not item.learning_history[-1].confidence_counts
     vectors = np.array([[1., 0.]], dtype=np.float32)
     learner.classifier.fit(vectors, -vectors)
     store.commit_model((item,), 'id', learner.classifier.export_state())
@@ -481,7 +483,49 @@ def test_find_recall_requires_fitted_model_and_preserves_weights(tmp_path):
     assert store.cached_model_revision('id') == revision
     row = store.load()[0].learning_history[-1]
     assert row.epochs == 0 and row.entropy is not None
+    assert row.confidence_counts == item.learning_history[-1].confidence_counts
+    eligible = set(source.refs) - set(part.refs) - set(item.learning_probes.global_refs)
+    assert sum(row.confidence_counts) == len(eligible)
     metric, = row.tests
-    sample, = positive_sets(catalog.tests)
-    assert metric.hits == (sample.detected(learner.corpus, learner.classifier),)
+    sample, = evaluation_sets(catalog.tests)
+    assert metric == sample.evaluate(learner.corpus, learner.classifier, .5)
     assert metric.hits[0] is not None
+
+
+def test_metrics_use_confirmed_labels_per_target_and_keep_older_recall():
+    from src.LearningMetrics import evaluation_sets
+
+    part = PartitionCatalog().create(context(), 'Cats', recording_ids=['a'], start=0, end=50).get(1)
+    part = part.label(part.refs[:3], 'Lion', 'present').label(part.refs[3:7], 'Lion', 'absent')
+    part = part.label([part.refs[7]], 'Lion', 'uncertain').label([part.refs[8]], 'Lion', 'assumed absent')
+    part = part.label([part.refs[9]], 'Leopard', 'absent')
+    lion, leopard = sorted(evaluation_sets([part]), key=lambda s: len(s.positives), reverse=True)
+    assert (len(lion.positives), len(lion.negatives)) == (3, 4)
+    assert (len(leopard.positives), len(leopard.negatives)) == (0, 1)
+    scores = [.5, .9, .2, .1, .4, .5, .3, .99, .99, .1]
+    source = SimpleNamespace(load_refs=lambda refs: SimpleNamespace(
+        vectors=np.array([scores[ref.chunk_index] for ref in refs])))
+    classifier = SimpleNamespace(embedding_dimension=1, predict_proba=lambda x: x)
+    result = lion.evaluate(source, classifier, .5)
+    assert (result.hits, result.false_positives) == ((2,), 1)
+    assert (result.recall, result.precision, result.specificity) == (2 / 3, 2 / 3, 3 / 4)
+    no_hits = lion.evaluate(source, classifier, .95)
+    assert (no_hits.recall, no_hits.precision, no_hits.specificity) == (0, None, 1)
+    negative_only = leopard.evaluate(source, classifier, .5)
+    assert (negative_only.recall, negative_only.precision, negative_only.specificity) == (None, None, 1)
+
+    row = LearningRound('one', 0, 0, 0, 1, tests=(result,))
+    data = json.loads(json.dumps(row.to_dict()))
+    assert LearningRound.from_dict(data) == row
+    for field in ('negatives', 'false_positives', 'negative_key', 'positive_counts', 'negative_counts'):
+        del data['tests'][0][field]
+    legacy = lion.result_for(LearningRound.from_dict(data))
+    assert legacy.at_cutoff(.6) is None
+    assert legacy.at_cutoff(.5) is legacy
+    assert (legacy.recall, legacy.precision, legacy.specificity) == (2 / 3, None, None)
+
+    # Swap two labels without changing either cohort size.
+    part = part.label([part.refs[4]], 'Lion', 'uncertain').label([part.refs[7]], 'Lion', 'absent')
+    revised = next(sample for sample in evaluation_sets([part]) if sample.positives)
+    previous = revised.result_for(row)
+    assert (previous.recall, previous.precision, previous.specificity) == (2 / 3, None, None)

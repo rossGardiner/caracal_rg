@@ -7,7 +7,9 @@ Projects own their workers, working classifiers and detections.
 import argparse
 import os
 from pathlib import Path
+import subprocess
 import sys
+
 
 def _initialise_training_runtime():
     """Load Adam's lazy native dependencies before Qt and multimedia.
@@ -26,7 +28,54 @@ def _initialise_training_runtime():
     print("PyTorch training runtime ready", flush=True)
 
 
+def _start_source_splash():
+    if getattr(sys, "frozen", False) or os.environ.get("QT_QPA_PLATFORM") in ("offscreen", "minimal"):
+        return None
+    try:
+        return subprocess.Popen(
+            [sys.executable, "-m", "src.StartupSplash"],
+            cwd=Path(__file__).resolve().parents[1], stdin=subprocess.PIPE,
+        )
+    except OSError:
+        return None  # A missing splash should never prevent startup.
+
+
+def _close_startup_splash(helper=None):
+    if helper is not None:
+        if not helper.stdin.closed:
+            from threading import Thread
+            helper.stdin.close()
+            # Reap the helper without delaying the main window's first paint.
+            Thread(target=helper.wait, daemon=True).start()
+        return
+    if not getattr(sys, "frozen", False) or sys.platform == "darwin":
+        return
+    try:
+        import pyi_splash
+    except ImportError:
+        return
+    if pyi_splash.is_alive():
+        pyi_splash.close()
+
+
 def main():
+    if not getattr(sys, "frozen", False) and not __package__:
+        # Direct execution (python src/main.py) puts src/ on sys.path.
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    helper = _start_source_splash()
+    try:
+        return _run_application(helper)
+    finally:
+        if helper is not None:
+            helper.stdin.close()
+            try:
+                helper.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                helper.kill()
+                helper.wait()
+
+
+def _run_application(helper):
     # Keep all Qt and application imports below this call. Importing the
     # GUI modules at module scope defeats the required native load order.
     _initialise_training_runtime()
@@ -60,6 +109,10 @@ def main():
 
     closing = False
     transition_pending = False
+
+    def show_window():
+        window.show()
+        _close_startup_splash(helper)
 
     def poll_retired():
         """Retire resources only after their explicitly owned workers exit."""
@@ -104,7 +157,7 @@ def main():
             session = ProjectSession(window, project_path)
         except Exception as exc:
             transition_pending = False
-            window.show()
+            show_window()
             show_error(window, "Could not open project", str(exc))
             return
 
@@ -120,7 +173,7 @@ def main():
                 progress.deleteLater()
             transition_pending = False
             if not window.isVisible():
-                window.show()
+                show_window()
 
         def failed(message):
             retire(session)
@@ -252,7 +305,7 @@ def main():
     elif options.new_project or not smoke:
         QTimer.singleShot(0, activate_project)
     else:
-        window.show()
+        show_window()
     if smoke:
         QTimer.singleShot(250, window.close)
     return app.exec()

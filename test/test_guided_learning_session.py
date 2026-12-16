@@ -139,3 +139,28 @@ def test_final_fit_uses_real_weights_without_rescoring(tmp_path, monkeypatch):
     assert learner.classifier.is_fitted
     assert any(p.stage is ActiveLearningStage.TRAINING for p in progress)
     assert not any(p.stage is ActiveLearningStage.SCORING for p in progress)
+
+
+@pytest.mark.parametrize('positive, fitted, stale, expected', [
+    (False, False, False, 'random'),
+    (False, True, False, 'find'),
+    (False, True, True, 'find'),  # Negative labels only, pre-trained model.
+    (True, False, False, 'train'),
+    (True, True, True, 'train'),
+    (True, True, False, 'train'),
+])
+@pytest.mark.parametrize('ready', [False, True])
+def test_next_round_choice(positive, fitted, stale, expected, ready):
+    from src.LearningActions import learning_actions
+
+    model = workspace()
+    model.is_ready = ready
+    model.learner = SimpleNamespace(classifier=SimpleNamespace(is_fitted=fitted)) if ready else None
+    model.selected_classifier = replace(ActiveLearningClassifierDefinition.create('Lion'), weights_stale=stale)
+    model.positive_label_count = int(positive)
+    model.review_queue = ()
+    model.library_operation_running = False
+    options = dict(can_prepare=True, saved=fitted)
+    assert learning_actions(model, **options).next_round == expected
+    assert learning_actions(model, busy=True, **options).next_round is None
+    assert learning_actions(model, compatible=False, **options).next_round is None

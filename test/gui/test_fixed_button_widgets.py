@@ -11,25 +11,33 @@ from src.LearningActions import LearningActions
 from src.LearningControls import LearningControls
 
 
-def test_learning_actions_keep_the_same_text(qapp):
-    controls = LearningControls(train=lambda: None, find=lambda: None,
-                                review=lambda: None, scan=lambda: None)
+def test_next_round_keeps_its_name_and_highlights_pending_labels(qapp):
+    next_round = Mock()
+    controls = LearningControls(next_round=next_round, review=lambda: None)
     try:
-        buttons = (controls.train_button, controls.find_button, controls.review_button, controls.scan_button)
-        expected = ('Train && find examples', 'Find examples', 'Review examples', 'Go to detections →')
-        assert tuple(button.text() for button in buttons) == expected
-        seed = LearningActions(False, True, False, True, 0, '', 'Confirm a target', '', True)
-        for state, fitted, stale, navigate in (
-            (seed, True, False, True),
-            (replace(seed, review=True, remaining=25), True, False, True),
-            (replace(seed, train=True, find=False, scan=False, needs_target=False,
-                     scan_reason='Retrain before scanning'), True, True, True),
-            (replace(seed, train=False, find=False, review=False, scan=False), False, False, False),
+        button = controls.next_round_button
+        seed = LearningActions('find', False, 0, '')
+        for state, hint in (
+            (seed, 'current weights'),
+            (replace(seed, next_round='random'), 'random'),
+            (replace(seed, review=True, remaining=25), 'current weights'),
+            (replace(seed, next_round='train', label_changes=3, new_examples=3), '7 epochs'),
+            (replace(seed, next_round='train'), '7 epochs'),
+            (replace(seed, next_round=None, round_reason='Wait'), 'Wait'),
         ):
-            controls.render(state, fitted=fitted, stale=stale, can_navigate=navigate)
-            assert tuple(button.text() for button in buttons) == expected
-            assert tuple(button.isEnabled() for button in buttons) == (state.train, state.find, state.review, navigate)
-            assert controls.review_status.text() == f'Unreviewed examples: {state.remaining:,}'
+            controls.render(state, epochs=7)
+            assert button.text() == 'Next round' and button.menu() is None
+            assert button.isEnabled() == bool(state.next_round)
+            assert button.property('primary') == bool(state.label_changes)
+            assert controls.label_status.property('pending') == bool(state.label_changes)
+            assert controls.label_status.text() == f'{state.new_examples} newly labelled examples'
+            controls.render_review(selected=False, enabled=state.review)
+            assert controls.review_button.isEnabled() == state.review
+            assert controls.review_status.text() == 'Random sample'
+            assert controls.review_button.text() == 'Review'
+            assert hint in button.toolTip()
+            button.click()
+        assert next_round.call_count == 5
     finally:
         controls.close()
 

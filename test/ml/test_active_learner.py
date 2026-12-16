@@ -361,3 +361,69 @@ def test_labelling_a_review_candidate_invalidates_last_result_and_excludes_it_ne
     assert len(second.review_queue) <= learner.parameters.review_queue_size
     assert chosen not in {candidate.ref for candidate in second.review_queue}
     assert second.scored_unlabelled_count == 9
+
+
+def test_confidence_counts_and_range_exclude_reserved_refs(learner_factory):
+    from src.LearningMetrics import ProbeRefs
+
+    learner, classifier, refs = learner_factory(
+        (0., .125, .25, .5, .5, .5, .51, .52, .75, 1.), config=parameters(size=4))
+    learner.label_negative(refs[3])
+    learner.excluded_refs = {refs[4]}
+    probe = ProbeRefs((refs[5],))
+    result = learner.run_round(probe_refs=probe, preferred_bins=range(25, 26))
+    counts = result.confidence_counts
+    assert len(counts) == 50
+    assert sum(counts) == result.scored_unlabelled_count == 7
+    assert counts[0] == counts[-1] == counts[25] == 1
+    assert result.review_queue[0].ref == refs[6]
+    assert not {c.ref for c in result.review_queue}.intersection(refs[3:6])
+    assert len({c.ref for c in result.review_queue}) == 4
+    assert len(classifier.fit_calls) == 1
+
+
+def test_preferred_range_sample_is_bounded_reproducible_and_one_batch(learner_factory):
+    config = parameters(size=5)
+    entries = scored_refs([.7] * 1000 + [.5] * 10)
+    def sample():
+        selector = _ReviewSelector(config, preferred_bins=range(30, 40))
+        for ref, score in entries:
+            selector.add(ref, score)
+        assert len(selector._preferred.best_first()) == 5
+        return selector.build_queue()
+
+    first = sample()
+    assert sample() == first
+    assert len({c.ref for c in first}) == 5
+    assert all(c.probability == .7 for c in first)
+    assert max(c.ref.chunk_index for c in first) > 5
+
+    learner, _, refs = learner_factory(config=parameters(size=3))
+    result = learner.run_round(preferred_bins=range(0, 10))
+    assert {c.ref for c in result.review_queue[:2]} == set(refs[:2])
+    assert result.review_queue[-1].ref == refs[4]
+    default = learner.run_round()
+    assert [c.ref for c in default.review_queue] == [refs[4], refs[5], refs[3]]
+    empty = learner.run_round(preferred_bins=range(49, 50))
+    assert empty.review_queue == default.review_queue
+    assert empty.confidence_counts == default.confidence_counts == result.confidence_counts
+
+
+def test_confidence_histories_are_backward_compatible_and_validate_bins():
+    import json
+    from src.LearningMetrics import LearningRound, confidence_bin
+
+    assert [confidence_bin(p) for p in (0, .019, .02, .5, .98, 1)] == [0, 0, 1, 25, 49, 49]
+    for i in range(50):
+        assert confidence_bin(float(np.float32(i / 50))) == i
+    for p in (-.1, 1.1, float('nan')):
+        with pytest.raises(ValueError):
+            confidence_bin(p)
+    row = LearningRound('first', 1, 2, 0, 1, confidence_counts=tuple(range(50)))
+    payload = json.loads(json.dumps(row.to_dict()))
+    assert LearningRound.from_dict(payload) == row
+    payload.pop('confidence_counts')
+    assert LearningRound.from_dict(payload).confidence_counts == ()
+    for counts in ([1], [-1] * 50, [0.1] * 50):
+        with pytest.raises(ValueError):
+            LearningRound.from_dict(dict(payload, confidence_counts=counts))

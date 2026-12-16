@@ -2,6 +2,9 @@ from dataclasses import dataclass
 
 import numpy as np
 
+# At 32 kHz each frame covers 32 ms and advances by 8 ms.
+DEFAULT_FFT_SIZE = 1024
+
 
 @dataclass(frozen=True)
 class SpectrogramResult:
@@ -15,12 +18,13 @@ class SpectrogramResult:
     image: np.ndarray
     duration_s: float
     max_frequency_hz: float
+    frame_step_s: float = 0.0
 
 
 def calculate_spectrogram(
     waveform,
     sample_rate: int,
-    n_fft: int = 1024,
+    n_fft: int = DEFAULT_FFT_SIZE,
     hop_length: int = 256,
 ):
     """
@@ -62,14 +66,10 @@ def calculate_spectrogram(
             "waveform must be one- or two-dimensional"
         )
 
-    if len(samples) < n_fft:
-        samples = np.pad(
-            samples,
-            (
-                0,
-                n_fft - len(samples),
-            ),
-        )
+    # Centre each window on its timestamp, including the clip boundaries.
+    # Even a short clip contributes near the peak of a long Hann window.
+    half = n_fft // 2
+    samples = np.pad(samples, (half, n_fft - half + hop_length - 1))
 
     window = np.hanning(
         n_fft
@@ -129,4 +129,5 @@ def calculate_spectrogram(
         image=image,
         duration_s=duration_s,
         max_frequency_hz=max_frequency_hz,
+        frame_step_s=hop_length / sample_rate,
     )
